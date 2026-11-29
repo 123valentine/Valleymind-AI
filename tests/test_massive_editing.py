@@ -355,6 +355,25 @@ class RunApiTestCase(_AuthHelpersMixin, unittest.TestCase):
         stored = list(sj.studio_jobs_collection().docs.values())[0]
         self.assertEqual(stored["sticker_pos"], "tr")
 
+    def test_jit_overrides_are_parsed_for_the_edit_job(self):
+        client = self._auth("run_jit@example.com")
+        data = self._upload() | {
+            "jit": '{"reactions":true,"per_beat":5,"max_reactions":2,'
+                   '"music":"off","duck_db":-99,"semantic":"yes"}',
+        }
+        resp = client.post("/api/editing/run", data=data,
+                           content_type="multipart/form-data")
+        self.assertEqual(resp.status_code, 200)
+        stored = list(sj.studio_jobs_collection().docs.values())[0]
+        self.assertEqual(stored["jit"], {
+            "reactions": True,
+            "semantic": True,
+            "per_beat": 3,
+            "max_reactions": 2,
+            "music": False,
+            "duck_db": -40.0,
+        })
+
     def test_rejects_remote_sticker_url(self):
         client = self._auth("run_ssrf@example.com")
         data = self._upload() | {"sticker_url": "https://evil.example.com/x.png"}

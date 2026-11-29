@@ -491,7 +491,8 @@ def new_autoedit_job(user_id: str, source_video_url: str, *, test_mode: bool = F
                      voice_note: str = "", media_assets: list | None = None,
                      sticker_source: str = "", sticker_name: str = "",
                      sticker_pos: str = "br", manual: dict | None = None,
-                     keep_plan: bool = False, prev_plan: dict | None = None) -> dict:
+                     keep_plan: bool = False, prev_plan: dict | None = None,
+                     jit: dict | None = None) -> dict:
     """Massive Editing: auto-edit ONE uploaded video into a vertical short.
 
     The heavy work (transcribe → trim → B-roll → captions → render) is pure
@@ -522,6 +523,7 @@ def new_autoedit_job(user_id: str, source_video_url: str, *, test_mode: bool = F
         "sticker_name": str(sticker_name or ""),
         "sticker_pos": normalize_sticker_position(sticker_pos),
         "manual": manual or {},                         # professional sidebar overrides
+        "jit": jit or {},                               # just-in-time autocut settings
         "keep_plan": bool(keep_plan),                   # replay prev AI plan
         "prev_plan": prev_plan or {},                   # the plan to replay
         "edit_plan": [],                                # AI Edit Plan checklist for the UI
@@ -659,7 +661,8 @@ def _run_autoedit(job_id: str) -> None:
             manual=job.get("manual") or None,
             keep_plan=bool(job.get("keep_plan")),
             prev_plan=job.get("prev_plan") or None,
-            on_plan=_save_plan)
+            on_plan=_save_plan,
+            jit=job.get("jit") or None)
     finally:
         stop.set()
 

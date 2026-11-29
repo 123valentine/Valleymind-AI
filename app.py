@@ -5883,6 +5883,8 @@ def api_editing_run():
       sticker_url       — a /static/... sticker asset to actually overlay
       sticker_name      — human label for that sticker
       manual            — optional JSON of real sidebar/timeline overrides
+      jit               — optional JSON of just-in-time/autocut overrides
+                          (reactions, per_beat, music, duck_db, semantic)
       test_mode         — "1" for a free dry run (no B-roll spend)
 
     No paid video-generation spend (Groq Whisper + a free B-roll provider +
@@ -5944,7 +5946,13 @@ def api_editing_run():
     # Default/no-op manual payloads are ignored so the prompt-driven render
     # remains hands-free; only real sidebar/timeline overrides reach the job.
     manual = massive_storage.parse_manual_overrides(request.form.get("manual"))
-    job_kwargs = {"manual": manual} if manual else {}
+    jit_cfg = massive_storage.parse_jit_overrides(
+        request.form.get("jit") or request.form.get("autocut"))
+    job_kwargs = {}
+    if manual:
+        job_kwargs["manual"] = manual
+    if jit_cfg:
+        job_kwargs["jit"] = jit_cfg
     job = sj.new_autoedit_job(
         user_id, primary["local_path"], test_mode=test_mode,
         instruction=instruction, voice_transcript=voice_transcript,

@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import re
 
+from core import video_editor as jit_editor
 from core.video_editor import normalize_sticker_position, sticker_overlay_expressions
 
 # ── Config (env-overridable) ────────────────────────────────────────────────
@@ -356,7 +357,8 @@ def _color_token(bg: str) -> str:
 def render_edit(src_path: str, plan: dict, ass_text: str, brolls: list, out_path: str,
                 *, fps: int = 30, on_progress=None, timeout: int = 900,
                 width: int | None = None, height: int | None = None,
-                fit: bool = False, bg: str = "#000000", focus: float = 0.5) -> tuple[bool, str]:
+                fit: bool = False, bg: str = "#000000", focus: float = 0.5,
+                reactions: list | None = None) -> tuple[bool, str]:
     """Two-pass render:
       1. trim to keep-segments (select/aselect + compacting setpts) + smart crop
          to the canvas (``width`` × ``height``, default vertical 1080×1920).
@@ -368,7 +370,6 @@ def render_edit(src_path: str, plan: dict, ass_text: str, brolls: list, out_path
     Returns (ok, error). Never raises.
     """
     import shutil
-    import tempfile
     from core.video_assembly import ffmpeg_exe
 
     exe = ffmpeg_exe()
@@ -391,7 +392,8 @@ def render_edit(src_path: str, plan: dict, ass_text: str, brolls: list, out_path
     if w < 16 or h < 16:
         return False, "invalid canvas size"
     ar = f"({w}/{h})"
-    work = tempfile.mkdtemp(prefix="edit_")
+    work_ctx = jit_editor.temporary_edit_dir("edit_")
+    work = work_ctx.name
     try:
         # ── Pass 1: trim + canvas ─────────────────────────────────────────
         sel = _select_expr(keep)
@@ -427,15 +429,40 @@ def render_edit(src_path: str, plan: dict, ass_text: str, brolls: list, out_path
             f.write(ass_text)
 
         rb = remap_brolls(brolls or [], keep)
+        reacts = []
+        for r in reactions or []:
+            if not isinstance(r, dict) or not r.get("path") or not os.path.exists(r["path"]):
+                continue
+            try:
+                out_s, out_e = float(r["out_start"]), float(r["out_end"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if out_e > out_s:
+                reacts.append(dict(r, out_start=out_s, out_end=out_e))
         inputs = ["-i", edited]
         for b in rb:
             inputs += ["-loop", "1", "-i", b["image"]]
+        for r in reacts:
+            inputs += ["-i", r["path"]]
         parts, prev = [], "0:v"
         for i, b in enumerate(rb, start=1):
             parts.append(f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
                          f"crop={w}:{h},setsar=1[b{i}]")
             parts.append(f"[{prev}][b{i}]overlay=0:0:enable='between(t,{b['out_start']},{b['out_end']})'[v{i}]")
             prev = f"v{i}"
+        # Just-in-time reaction cutaways: full-frame, aspect-safe and muted so the
+        # original voice track remains the only dialogue. Captions are burned
+        # AFTER these overlays, so word pop-ups stay readable on top.
+        for i, r in enumerate(reacts, start=len(rb) + 1):
+            label = f"r{i}"
+            parts.extend(jit_editor.reaction_frame_filter(
+                w, h, f"{i}:v", label,
+                trim_start=float(r.get("trim_start") or 0.0),
+                trim_end=float(r["trim_end"]) if r.get("trim_end") is not None else None))
+            parts.append(
+                f"[{prev}][{label}]overlay=0:0:enable="
+                f"'between(t,{r['out_start']:.3f},{r['out_end']:.3f})'[v{label}]")
+            prev = f"v{label}"
         parts.append(f"[{prev}]ass=subs.ass:fontsdir=.[vout]")
         fc = ";".join(parts)
         cmd2 = [exe, "-y", *inputs, "-filter_complex", fc,
@@ -450,7 +477,7 @@ def render_edit(src_path: str, plan: dict, ass_text: str, brolls: list, out_path
     except Exception as exc:
         return False, f"render error: {exc}"
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        work_ctx.cleanup()
 
 
 # ── Full pipeline: source video → transcribe → trim → B-roll → captions → store
@@ -579,8 +606,9 @@ def _gen_broll(cues: list, workdir: str) -> list:
 
 
 def overlay_sticker(video_path: str, sticker_path: str, out_path: str, *,
-                    position: str = "br", scale: float = 0.28, start: float = 0.0,
+                    position: str = "br", scale: float = 0.22, start: float = 0.0,
                     end: float | None = None, fade_in: float = 0.0, angle: float = 0.0,
+                    face_box=None, caption_safe: bool = True,
                     timeout: int = 600) -> tuple[bool, str]:
     """Overlay a transparent sticker (PNG/alpha) onto a video at a corner/center
     for an optional time window. Alpha is preserved by the overlay filter. When
@@ -599,9 +627,11 @@ def overlay_sticker(video_path: str, sticker_path: str, out_path: str, *,
         return False, "ffmpeg not available"
     p = probe_params(video_path)
     w = int(p.get("width", 1280) or 1280)
-    sw = max(48, int(w * max(0.05, min(0.9, scale))))
-    m = max(8, int(w * 0.03))
-    pos = sticker_overlay_expressions(normalize_sticker_position(position), m)
+    h = int(p.get("height", 1920) or 1920)
+    geometry = jit_editor.semantic_sticker_geometry(
+        w, h, position, scale=scale, face_box=face_box, caption_safe=caption_safe)
+    sw = max(48, int(w * geometry["scale"]))
+    pos = (geometry["x"], geometry["y"])
     enable = ""
     if end is not None:
         enable = f":enable='between(t,{start},{end})'"
@@ -643,7 +673,6 @@ def run_sticker_apply(user_id: str, source: str, sticker_url: str, *,
                       position: str = "br", on_progress=None) -> dict:
     """Apply a sticker to a video and store the result. {video_url} or {error}."""
     import shutil
-    import tempfile
     from core.media_manager import get_media_manager, fetch_media_bytes
 
     def beat():
@@ -653,7 +682,8 @@ def run_sticker_apply(user_id: str, source: str, sticker_url: str, *,
             except Exception:
                 pass
 
-    work = tempfile.mkdtemp(prefix="sticker_")
+    work_ctx = jit_editor.temporary_edit_dir("sticker_")
+    work = work_ctx.name
     try:
         srcfile = os.path.join(work, "src.mp4")
         if os.path.exists(source):
@@ -698,7 +728,7 @@ def run_sticker_apply(user_id: str, source: str, sticker_url: str, *,
     except Exception as exc:
         return {"error": f"sticker apply error: {exc}"}
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        work_ctx.cleanup()
 
 
 # ── Instruction-driven edit planning ──────────────────────────────────────
@@ -759,8 +789,9 @@ def build_instruction_plan(*, instruction: str = "", voice_transcript: str = "",
     instruction gives no explicit timestamp. Never raises — falls back to the
     default plan on any failure so an instruction can never break an edit.
     """
-    from core.brain import _call_llm_cluster
+    from core.brain import _call_llm_cluster, video_edit_autocut_directive
 
+    autocut_directive = video_edit_autocut_directive()
     lines = _cue_lines(words, keep)
     brief = "\n".join(p for p in (instruction, voice_transcript) if str(p).strip())
 
@@ -801,6 +832,7 @@ def build_instruction_plan(*, instruction: str = "", voice_transcript: str = "",
         "shake, freeze and transition must land on a real reason (a joke lands, a reveal, "
         "a loud peak, a reaction). Do NOT pile effects everywhere — use them sparingly and "
         "with intent. Fewer, motivated effects beat ten random ones.\n"
+        "\nAUTO CUT DIRECTIVE: " + autocut_directive + "\n"
         "\nRules:\n"
         "- Timestamps in 'at', 'start', 'end' MUST be copied (as a number) from the transcript "
         "lines OR the CLIP ANALYSIS high-energy moments. Never invent seconds that are on neither.\n"
@@ -1127,13 +1159,16 @@ def apply_slowmo(src_path: str, out_path: str, *, start: float, end: float,
 
 def apply_music(video_path: str, music_path: str, out_path: str, *,
                 volume: float = 0.3, fade_in: float = 0.0, fade_out: float = 0.0,
-                duck: bool = False, timeout: int = 900) -> tuple[bool, str]:
+                duck: bool = False, duck_windows: list | None = None,
+                duck_db: float = -20.0, timeout: int = 900) -> tuple[bool, str]:
     """Mix an uploaded music/SFX track under the video's own audio, trimmed to
     the video length. Real audio mix (amix), no placeholder. ``volume`` is the
     mix gain; ``fade_in``/``fade_out`` (seconds) apply afade envelopes on the
     mixed bus so the backing track enters/exits cleanly. With ``duck`` the music
     is sidechain-compressed under the video's own dialogue so speech stays
-    intelligible (music swell under the talk, big when it stops)."""
+    intelligible (music swell under the talk, big when it stops). With
+    ``duck_windows`` the music also drops by ``duck_db`` (default -20dB) exactly
+    while speech is present; the original voice track is never replaced."""
     from core.video_assembly import ffmpeg_exe, _probe_duration
     exe = ffmpeg_exe()
     if not exe:
@@ -1157,9 +1192,14 @@ def apply_music(video_path: str, music_path: str, out_path: str, *,
             dur = 0.0
         if dur and dur - fo > 0.1:
             posts.append(f"afade=t=out:st={max(0.0, dur - fo):.3f}:d={fo}")
+    music_chain = f"[1:a]volume={vol},aresample=44100"
+    if duck and duck_windows:
+        gain_filter = jit_editor.music_duck_filter(duck_windows, duck_db)
+        if gain_filter != "volume=1.0":
+            music_chain += "," + gain_filter
     if duck:
         fc = (
-            f"[1:a]volume={vol},aresample=44100[m];"
+            music_chain + "[m];"
             f"[0:a]asplit=2[vd][vc];"
             f"[m][vc]sidechaincompress=threshold=0.005:ratio=5:attack=10:release=280:makeup=1[mduck];"
             f"[vd][mduck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
@@ -1167,7 +1207,7 @@ def apply_music(video_path: str, music_path: str, out_path: str, *,
         )
     else:
         fc = (
-            f"[1:a]volume={vol},aresample=44100[m];"
+            music_chain + "[m];"
             f"[0:a][m]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
             f"alimiter=limit=0.97" + (",".join(posts) if posts else "") + "[aout]"
         )
@@ -1271,8 +1311,9 @@ def apply_camera_effects(src_path: str, out_path: str, windows: list, *,
         fps = 30.0
     cur = src_path
     total = 0.0
-    import tempfile, os as _os, shutil as _shutil
-    tmpdir = tempfile.mkdtemp(prefix="cameff_")
+    import os as _os, shutil as _shutil
+    tmp_ctx = jit_editor.temporary_edit_dir("cameff_")
+    tmpdir = tmp_ctx.name
     try:
         windows = [x for x in (windows or []) if isinstance(x, dict)]
         for i, win in enumerate(windows):
@@ -1310,7 +1351,7 @@ def apply_camera_effects(src_path: str, out_path: str, windows: list, *,
             _shutil.copy2(cur, out_path)
         return True, "", total
     finally:
-        _shutil.rmtree(tmpdir, ignore_errors=True)
+        tmp_ctx.cleanup()
 
 
 def apply_flash(src_path: str, out_path: str, *, at: float, duration: float = 0.12,
@@ -1342,7 +1383,7 @@ def apply_transitions(src_path: str, out_path: str, transitions: list, *,
     """Apply contextual transition markers (cut/zoom/flash/fade) at OUTPUT
     times. Cut and zoom share the punch-in window shape; flash/fade are white
     pulses. Chained so each marker lands on the evolving timeline."""
-    import tempfile, os as _os, shutil as _shutil
+    import os as _os, shutil as _shutil
     from core.video_assembly import ffmpeg_exe, probe_params
     exe = ffmpeg_exe()
     if not exe:
@@ -1359,7 +1400,8 @@ def apply_transitions(src_path: str, out_path: str, transitions: list, *,
                    and str(t.get("type", "cut")) != "cut"]
     if not transitions:
         return True, ""
-    tmpdir = tempfile.mkdtemp(prefix="edit_trans_")
+    tmp_ctx = jit_editor.temporary_edit_dir("edit_trans_")
+    tmpdir = tmp_ctx.name
     try:
         for i, t in enumerate(transitions):
             at = max(0.15, float(t.get("at", 0.0)))
@@ -1382,7 +1424,7 @@ def apply_transitions(src_path: str, out_path: str, transitions: list, *,
             _shutil.copy2(cur, out_path)
         return True, ""
     finally:
-        _shutil.rmtree(tmpdir, ignore_errors=True)
+        tmp_ctx.cleanup()
 
 
 def polish_audio(src_path: str, out_path: str, *, normalize: bool = True,
@@ -1412,11 +1454,11 @@ def polish_audio(src_path: str, out_path: str, *, normalize: bool = True,
     return True, out_path
 
 
-def _pick_sfx(assets: list, kind: str) -> str | None:
+def _pick_sfx(assets: list, kind: str, work: str) -> str | None:
     """Best-effort match of an sfx cue to an uploaded audio asset (by name
-    keyword, else the first audio). Returns a local path or None."""
+    keyword, else the first audio). Downloads live in the caller's temporary
+    workspace, so no audio file outlives the edit."""
     from core.media_manager import fetch_media_bytes
-    import tempfile
     audios = [a for a in (assets or [])
               if str(a.get("type", "")).lower() == "audio" and a.get("url")]
     if not audios:
@@ -1427,7 +1469,7 @@ def _pick_sfx(assets: list, kind: str) -> str | None:
     rec_url = str(pick.get("url", ""))
     if os.path.exists(rec_url):
         return rec_url
-    tmp = os.path.join(tempfile.mkdtemp(prefix="sfx_"), "sfx.bin")
+    tmp = os.path.join(work, f"sfx_source_{kind[:20]}.bin")
     try:
         data = fetch_media_bytes(rec_url)
         if not data:
@@ -1451,8 +1493,8 @@ def apply_sfx(src_path: str, out_path: str, cues: list, assets: list, *,
     if not cues:
         return True, ""
     import shutil as _shutil
-    import tempfile as _tmp
-    work = _tmp.mkdtemp(prefix="edit_sfx_")
+    work_ctx = jit_editor.temporary_edit_dir("edit_sfx_")
+    work = work_ctx.name
     inputs = ["-i", src_path]
     parts = []
     used = []
@@ -1461,7 +1503,8 @@ def apply_sfx(src_path: str, out_path: str, cues: list, assets: list, *,
         for ck, cue in enumerate(cues):
             at = max(0.0, float(cue.get("at", 0.0)))
             kind = str(cue.get("type") or "pop")
-            path = _pick_sfx([a for a in assets if str(a.get("url", "")) not in used], kind)
+            path = _pick_sfx([a for a in assets if str(a.get("url", "")) not in used],
+                             kind, work)
             if not path:
                 continue
             if str(path) not in used:
@@ -1495,7 +1538,7 @@ def apply_sfx(src_path: str, out_path: str, cues: list, assets: list, *,
             return False, err or "sfx mix failed"
         return True, ""
     finally:
-        _shutil.rmtree(work, ignore_errors=True)
+        work_ctx.cleanup()
 
 
 # ── Manual overrides (professional sidebar) ────────────────────────────────
@@ -1856,7 +1899,8 @@ def _analysis_notice(analysis: dict) -> str:
 
 def build_timeline_meta(*, plan, kept_words, brolls, sticker_windows, slow_motion,
                         music, total_out, camera_windows=None,
-                        transitions=None, sfx=None, emphasis=None) -> dict:
+                        transitions=None, sfx=None, emphasis=None,
+                        reactions=None) -> dict:
     """Output-time placement map the frontend draws on its layered timeline:
     Video (kept segments), Captions (word-block spans), Stickers, B-roll,
     Slow-mo, Camera effects, Transitions, SFX, Contextual text, Music.
@@ -1899,6 +1943,13 @@ def build_timeline_meta(*, plan, kept_words, brolls, sticker_windows, slow_motio
         "captions": cap_blocks,
         "stickers": sw_blocks,
         "broll": blocks(brolls, "out_start", "out_end"),
+        "reactions": [{
+            "start": round(float(r.get("out_start", 0.0)), 2),
+            "end": round(float(r.get("out_end", 0.0)), 2),
+            "kind": str(r.get("kind") or "reaction"),
+            "reason": str(r.get("reason") or "")[:120],
+            "full_clip": bool(r.get("full_clip")),
+        } for r in (reactions or [])],
         "slow_motion": [{"start": round(sw["start"], 2), "end": round(sw["end"], 2)}
                         for sw in [slow_motion] if sw.get("start") is not None
                         and sw.get("end") is not None],
@@ -1914,7 +1965,8 @@ def run_autoedit(user_id: str, source: str, *, on_progress=None, test_mode: bool
                  instruction: str = "", voice_transcript: str = "",
                  media_assets: list | None = None, sticker: dict | None = None,
                  manual: dict | None = None, keep_plan: bool = False, title: str = "",
-                 prev_plan: dict | None = None, on_plan=None) -> dict:
+                 prev_plan: dict | None = None, on_plan=None,
+                 jit: dict | None = None) -> dict:
     """Full Massive-Edit pipeline for one source video. The user's typed/voice
     instruction (when provided) is parsed into a concrete editing plan that this
     pipeline then executes — trimming, captions, B-roll from uploaded images,
@@ -1926,7 +1978,6 @@ def run_autoedit(user_id: str, source: str, *, on_progress=None, test_mode: bool
     {"video_url", "stats", "timeline", "edit_plan_meta"} or {"error"}. Never
     raises. B-roll is skipped in test_mode (keeps a dry run free + fast)."""
     import shutil
-    import tempfile
     from core.media_manager import get_media_manager, fetch_media_bytes
     from core.video_assembly import ffmpeg_exe, _probe_duration
     import core.transcription as tr
@@ -1943,7 +1994,9 @@ def run_autoedit(user_id: str, source: str, *, on_progress=None, test_mode: bool
             except Exception:
                 pass
 
-    work = tempfile.mkdtemp(prefix="autoedit_")
+    jit_cfg = jit_editor.normalize_jit_overrides(jit)
+    work_ctx = jit_editor.temporary_edit_dir("autoedit_")
+    work = work_ctx.name
     try:
         # 1. Resolve source to a local file.
         srcfile = os.path.join(work, "source.mp4")
@@ -2058,6 +2111,55 @@ def run_autoedit(user_id: str, source: str, *, on_progress=None, test_mode: bool
             except Exception:
                 pass
 
+        # 5b. Just-in-Time reaction cutaways. The director picks semantic anchors
+        # (dialogue pauses / nearby beat drops), generates context-specific
+        # queries for each beat, and downloads at most 1-3 short clips straight
+        # into this edit's temporary directory. A <=3.5s clip plays in full; a
+        # longer one is trimmed to its best 2-3s window. Nothing is cached.
+        brief = " ".join(str(p or "").strip() for p in (instruction, voice_transcript) if str(p or "").strip())
+        reaction_cutaways = []
+        reaction_anchors = []
+        if not test_mode and jit_cfg.get("semantic") and jit_cfg.get("reactions"):
+            beats = jit_editor.reaction_windows(
+                words, analysis, limit=int(jit_cfg.get("max_reactions") or 0))
+            if jit_editor.reactions_requested(brief, analysis, beats,
+                                              jit_cfg.get("reactions")):
+                for beat in beats:
+                    if len(reaction_cutaways) >= int(jit_cfg.get("max_reactions") or 0):
+                        break
+                    queries = jit_editor.director_reaction_queries(
+                        brief, beat, analysis, limit=int(jit_cfg.get("per_beat") or 1))
+                    clips = jit_editor.fetch_reaction_clips(
+                        queries, work, per_query=1,
+                        max_total=int(jit_cfg.get("per_beat") or 1))
+                    if not clips:
+                        continue
+                    clip = clips[0]
+                    trim = jit_editor.clip_trim_window(
+                        jit_editor.media_duration(clip["path"]))
+                    out_s = round(map_to_output(float(beat["anchor"]), plan["keep"]), 3)
+                    out_e = round(min(plan["total_out"], out_s + trim["duration"]), 3)
+                    if out_e - out_s < 1.0:
+                        continue
+                    if any(abs(out_s - used) < 0.8 for used in reaction_anchors):
+                        continue
+                    reaction_cutaways.append({
+                        "path": clip["path"], "out_start": out_s, "out_end": out_e,
+                        "trim_start": trim["start"], "trim_end": trim["end"],
+                        "anchor": beat["anchor"], "kind": beat["kind"],
+                        "reason": beat["reason"], "query": clip["query"],
+                        "full_clip": bool(trim["full"]),
+                    })
+                    reaction_anchors.append(out_s)
+                    if on_plan:
+                        try:
+                            on_plan({"plan": user_plan["steps"], "stage": "reaction",
+                                     "message": f"Fetched a reaction cutaway at {out_s:.1f}s "
+                                                f"({beat['kind']})."})
+                        except Exception:
+                            pass
+        beat()
+
         # 6. B-roll: prefer the user's OWN uploaded images when the instruction
         # names them (mapped to the trimmed timeline); otherwise the classic AI
         # B-roll cues. Skipped in test mode.
@@ -2112,7 +2214,8 @@ def run_autoedit(user_id: str, source: str, *, on_progress=None, test_mode: bool
             emphasis=mapped.get("sticker_captions"))
         out = os.path.join(work, "final.mp4")
         ok, err = render_edit(work_src, plan, ass, brolls, out, width=w, height=h,
-                              fit=fit, bg=bg, focus=focus, on_progress=on_progress)
+                              fit=fit, bg=bg, focus=focus, on_progress=on_progress,
+                              reactions=reaction_cutaways)
         if not ok:
             return {"error": err}
         beat()
@@ -2125,6 +2228,9 @@ def run_autoedit(user_id: str, source: str, *, on_progress=None, test_mode: bool
         applied_sticker_windows = []
         t_off = 0.0
         sticker_src = None
+        face_box = ((analysis or {}).get("face_box") or
+                    ((analysis or {}).get("vision") or {}).get("face_box")
+                    if isinstance(analysis, dict) else None)
         if sticker and sticker.get("url") and sticker.get("path"):
             sticker_src = sticker["path"]
         if sticker and sticker.get("url") and not sticker_src and _download_to(sticker["url"], os.path.join(work, "plan_sticker.png")):
@@ -2159,6 +2265,8 @@ def run_autoedit(user_id: str, source: str, *, on_progress=None, test_mode: bool
                     start=out_s, end=out_e,
                     scale=m_scale if m_scale > 0 else float(sw_.get("scale") or 0.0),
                     angle=m_angle,
+                    face_box=face_box,
+                    caption_safe=jit_cfg.get("semantic", True),
                     fade_in=float(m_anim if str(m_anim).lower() == "pop" else
                                   sw_.get("fade", 0.0) or 0.0))
                 if ok2 and os.path.exists(os.path.join(work, f"stickered_{i}.mp4")):
@@ -2275,10 +2383,20 @@ def run_autoedit(user_id: str, source: str, *, on_progress=None, test_mode: bool
                         pass
         beat()
 
-        # 10. Music mix: an uploaded audio track / music override — the audio is
-        # really mixed in. Manual volume and fade-in/out envelopes apply on top.
+        # 10. Music mix: uploaded/overridden audio, or a just-in-time royalty-free
+        # track only when the clip has no music and the vibe calls for it. The
+        # backing track ducks -20dB under detected speech; the original voice is
+        # always kept as the dominant audio.
         music_applied = False
-        if user_plan.get("music") or manual.get("music_url"):
+        music_source = ""
+        speech_windows = jit_editor.merge_windows(
+            [{"start": kw["out_start"], "end": kw["out_end"]}
+             for kw in (plan.get("kept_words") or [])])
+        want_music = bool(user_plan.get("music") or manual.get("music_url"))
+        if not want_music and not test_mode:
+            want_music = jit_editor.needs_royalty_free_music(
+                brief, analysis, media_assets, jit_cfg.get("music", "auto"))
+        if want_music:
             upload_audio = next((a for a in (media_assets or [])
                                  if str(a.get("type", "")).lower() == "audio" and a.get("url")), None)
             mvol = float(manual.get("music_volume") or 0.0) or 1.0
@@ -2286,10 +2404,10 @@ def run_autoedit(user_id: str, source: str, *, on_progress=None, test_mode: bool
             mfade_out = float(manual.get("music_fade_out") or 0.0)
             murl = manual.get("music_url") or (upload_audio.get("url") if upload_audio else None)
             mname = manual.get("music_name") or (upload_audio.get("name") if upload_audio else "") or "music"
+            mf = os.path.join(work, "plan_music_mixed.mp4")
+            mpath = os.path.join(work, "plan_music.bin")
+            got = False
             if murl:
-                mf = os.path.join(work, "plan_music_mixed.mp4")
-                mpath = os.path.join(work, "plan_music.bin")
-                got = False
                 if os.path.exists(murl):
                     shutil.copy(murl, mpath)
                     got = True
@@ -2299,21 +2417,30 @@ def run_autoedit(user_id: str, source: str, *, on_progress=None, test_mode: bool
                         with open(mpath, "wb") as f:
                             f.write(data)
                         got = True
-                if got:
-                    ok4, err4 = apply_music(out, mpath, mf, volume=mvol,
-                                            fade_in=mfade_in, fade_out=mfade_out,
-                                            duck=user_plan.get("intensity") in ("medium", "high"))
-                    if ok4 and os.path.exists(mf):
-                        out = mf
-                        music_applied = True
-                if on_plan:
-                    try:
-                        on_plan({"plan": user_plan["steps"], "stage": "music",
-                                 "message": f"Mixed {mname} under the edit."
-                                            if music_applied else
-                                            "Music requested but the audio track could not be mixed."})
-                    except Exception:
-                        pass
+            elif not test_mode:
+                fetched = jit_editor.fetch_royalty_free_music(brief, work)
+                if fetched:
+                    shutil.copy(fetched["path"], mpath)
+                    mname = fetched["title"]
+                    music_source = "royalty-free"
+                    got = True
+            if got:
+                ok4, err4 = apply_music(
+                    out, mpath, mf, volume=mvol,
+                    fade_in=mfade_in, fade_out=mfade_out,
+                    duck=True, duck_windows=speech_windows,
+                    duck_db=float(jit_cfg.get("duck_db", -20.0)))
+                if ok4 and os.path.exists(mf):
+                    out = mf
+                    music_applied = True
+            if on_plan:
+                try:
+                    on_plan({"plan": user_plan["steps"], "stage": "music",
+                             "message": f"Mixed {mname} under the edit, ducking under speech."
+                                        if music_applied else
+                                        "Music was requested but no suitable track was available."})
+                except Exception:
+                    pass
         beat()
 
         # 10.3 Automatic audio polish (levels + denoise) after every mix pass so
@@ -2344,8 +2471,9 @@ def run_autoedit(user_id: str, source: str, *, on_progress=None, test_mode: bool
             plan=plan, kept_words=plan["kept_words"], brolls=brolls,
             sticker_windows=applied_sticker_windows,
             slow_motion=user_plan.get("slow_motion") or {},
-            music=bool(user_plan.get("music")),
+            music=music_applied,
             total_out=final_dur,
+            reactions=reaction_cutaways,
             camera_windows=mapped.get("camera_windows"),
             transitions=mapped.get("transitions"),
             sfx=mapped.get("sfx"),
@@ -2369,10 +2497,13 @@ def run_autoedit(user_id: str, source: str, *, on_progress=None, test_mode: bool
             "output_seconds": final_dur,
             "removed_words": plan["removed"],
             "brolls": len(brolls),
+            "reactions": len(reaction_cutaways),
+            "full_reactions": sum(1 for r in reaction_cutaways if r.get("full_clip")),
             "caption_words": len(plan["kept_words"]),
             "sticker_applied": sticker_applied,
             "slow_motion": slow_applied,
             "music": music_applied,
+            "music_source": music_source,
             "camera": cam_applied,
             "transitions": trs_applied,
             "sfx": sfx_applied,
@@ -2384,4 +2515,4 @@ def run_autoedit(user_id: str, source: str, *, on_progress=None, test_mode: bool
     except Exception as exc:
         return {"error": f"auto-edit error: {exc}"}
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        work_ctx.cleanup()

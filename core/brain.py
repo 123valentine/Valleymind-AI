@@ -3162,11 +3162,35 @@ def video_edit_clarification_message(message: str = "") -> str:
         "Lower Right, or Center?",
         "3. Camera treatment: zoom punches, slow-motion, angle changes, captions, "
         "or a mix?",
+        "AutoCut tightens dead air, adds beat-synced speed ramps, zoom punches, "
+        "bold word-by-word captions and tasteful stingers — all on your original voice.",
         "I won't add an AI voiceover unless you explicitly ask for one.",
         'Reply with your choices, or say "edit it now" / "make it viral now" '
         "and I'll use my suggested defaults.",
     ]
     return _privacy_guard("\n\n".join(parts))
+
+
+def video_edit_autocut_directive() -> str:
+    """Shared planner directive for CapCut/TikTok-style AutoCut composition.
+
+    Kept here (not in the renderer) so the chat's clarification copy and the
+    editing brain's JSON prompt describe exactly the same hands-free behaviour.
+    It never introduces generated narration: the user's real voice is the
+    through-line and the only voice in the finished edit.
+    """
+    return _privacy_guard(
+        "AutoCut composition: tighten dead-air pauses between kept words; keep "
+        "speed ramps beat-synced (slow-mo on highlights, fast-forward transitions "
+        "into the next joke or reveal); use dynamic zoom-punches only on real "
+        "beats; burn bold word-by-word pop captions locked to speech; and add "
+        "laugh/whoosh/impact stingers sparingly at matching moments. Reaction "
+        "cutaways are fetched just in time and anchored only to detected "
+        "dialogue pauses or beat drops — never a mid-word cut. Stickers and "
+        "educational pop-ups stay small and safe from faces and bottom captions. "
+        "Preserve the user's original video and original audio; never generate "
+        "an AI voiceover."
+    )
 
 
 def asset_generation_copy(kind: str, message: str = "", fmt: str = "", reference: bool = False) -> tuple[str, str]:
