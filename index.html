@@ -319,7 +319,7 @@
 
   /* Shared icon-only download buttons and circular loading spinner. */
   .vm-icon-download {
-    width:34px; height:34px; min-width:34px; padding:0;
+    width:36px; height:36px; min-width:36px; padding:0;
     display:inline-flex; align-items:center; justify-content:center;
     border-radius:50%; cursor:pointer; text-decoration:none;
     transition:background 0.2s, border-color 0.2s, color 0.2s, transform 0.2s;
@@ -2401,7 +2401,7 @@
   .vm-edit-card-name{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#64748b; font-size:11px; }
   .vm-edit-card-video{ display:block; width:100%; max-height:min(60vh,520px); border-radius:12px; background:#000; }
   .vm-edit-card-actions{ display:flex; align-items:center; gap:8px; margin-top:10px; }
-  .vm-edit-icon-btn{ width:32px; height:32px; border-radius:9999px; display:flex; align-items:center; justify-content:center;
+  .vm-edit-icon-btn{ width:36px; height:36px; border-radius:50%; display:flex; align-items:center; justify-content:center;
     cursor:pointer; border:1px solid rgba(0,212,255,0.32); background:rgba(0,212,255,0.1); color:#7dd3fc; padding:0; }
   .vm-edit-icon-btn:hover{ border-color:rgba(0,212,255,0.6); background:rgba(0,212,255,0.18); color:#e0f2fe; }
   .vm-edit-icon-btn svg{ width:16px; height:16px; }
@@ -4991,11 +4991,26 @@ function _vmAddImageAttachment(file) {
   return att;
 }
 
+/* Only real File/Blob objects may enter the editor or a data URL reader.
+   A blob: URL, a persisted string or a removed attachment cannot be uploaded
+   as multipart bytes, so reject them with an actionable message instead. */
+function _vmIsRealFile(value) {
+  if (!value || typeof value !== "object") return false;
+  if (typeof File !== "undefined" && value instanceof File) return true;
+  if (typeof Blob !== "undefined" && value instanceof Blob) {
+    return Number(value.size) > 0 && typeof value.arrayBuffer === "function";
+  }
+  return Number(value.size) > 0 && typeof value.arrayBuffer === "function" &&
+    typeof value.slice === "function" && typeof value.name === "string";
+}
+
 /* Read a video File as a data:video/...;base64 URI on demand.
    Called lazily at send time (not at selection time) so that large videos
    do not block the composer UI while the user is still picking files. */
 function _vmReadVideoAsDataUrl(att) {
-  if (!att || !att.file) return Promise.reject(new Error("No video file."));
+  if (!att || !_vmIsRealFile(att.file)) {
+    return Promise.reject(new Error("This video is no longer available. Please attach it again."));
+  }
   if (att.dataUrl) return Promise.resolve(att.dataUrl);
   return new Promise(function(resolve, reject) {
     var reader = new FileReader();
@@ -5004,9 +5019,61 @@ function _vmReadVideoAsDataUrl(att) {
       resolve(att.dataUrl);
     };
     reader.onerror = function(){
-      reject(new Error("Failed to read this video file."));
+      reject(new Error("This video could not be read. Please attach it again."));
     };
-    reader.readAsDataURL(att.file);
+    try {
+      reader.readAsDataURL(att.file);
+    } catch (e) {
+      reject(new Error("This video could not be read. Please attach it again."));
+    }
+  });
+}
+
+/* Compact poster frame used only for the saved chat attachment thumbnail.
+   The original File stays in memory for the real /api/editing/run upload. */
+function _vmVideoThumbnailDataUrl(att) {
+  if (!att || !_vmIsRealFile(att.file) || typeof document === "undefined") {
+    return Promise.resolve("");
+  }
+  return new Promise(function(resolve) {
+    var createdUrl = "";
+    var url = att.previewUrl || "";
+    if (!url) {
+      try { url = URL.createObjectURL(att.file); createdUrl = url; } catch (e) { return resolve(""); }
+    }
+    var video = document.createElement("video");
+    var finished = false;
+    function finish(value) {
+      if (finished) return;
+      finished = true;
+      try { video.pause(); } catch (e) {}
+      try { video.removeAttribute("src"); video.load(); } catch (e) {}
+      if (createdUrl) { try { URL.revokeObjectURL(createdUrl); } catch (e) {} }
+      resolve(value || "");
+    }
+    function draw() {
+      try {
+        var canvas = document.createElement("canvas");
+        canvas.width = 160; canvas.height = 90;
+        var ctx = canvas.getContext && canvas.getContext("2d");
+        if (!ctx) return finish("");
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        finish(canvas.toDataURL("image/jpeg", 0.55));
+      } catch (e) { finish(""); }
+    }
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "metadata";
+    video.onloadeddata = function() {
+      try {
+        var target = Math.min(0.1, Math.max(0, (Number(video.duration) || 1) / 4));
+        if (target > 0.01) { video.currentTime = target; } else { draw(); }
+      } catch (e) { draw(); }
+    };
+    video.onseeked = draw;
+    video.onerror = function() { finish(""); };
+    setTimeout(function() { finish(""); }, 1800);
+    try { video.src = url; } catch (e) { finish(""); }
   });
 }
 
@@ -7508,7 +7575,112 @@ function VMAddAssistantDisclaimer(wrapper, toolbar) {
     return note;
 }
 
-function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, sourceMetadata, files) {
+/* [[IMAGE_CARD: ...]] is the single authoritative rich card. When the saved
+   reply already contains that marker, do not also append a standalone card. */
+function _vmHasRichMediaCard(text, url) {
+  return !!text && !!url && String(text).indexOf("[[IMAGE_CARD:") !== -1 &&
+    String(text).indexOf(url) !== -1;
+}
+
+/* Standalone SSE video player. Kept separate from the stream loop so the
+   card can be deferred until the final reply text is available for dedup. */
+function renderStreamVideoResultCard(media, displayText) {
+  if (!media || !media.url || typeof document === "undefined") return null;
+  var url = String(media.url);
+  var vidDiv = document.createElement("div");
+  vidDiv.className = "assistant-message";
+  var vidBubble = document.createElement("div");
+  vidBubble.className = "bubble";
+  vidBubble.style.cssText = "padding:12px 16px;width:100%;";
+
+  if (typeof window.vmNotify === "function") {
+    window.vmNotify("Your video is ready", String(displayText || "").slice(0, 110),
+      { url: url, type: "video" });
+  }
+  var video = document.createElement("video");
+  video.src = url;
+  video.controls = true;
+  video.preload = "metadata";
+  video.style.cssText = "width:100%;max-height:480px;border-radius:8px;background:#000;";
+  if (media.thumbnailUrl) video.poster = media.thumbnailUrl;
+  vidBubble.appendChild(video);
+
+  var btnRow = document.createElement("div");
+  btnRow.className = "vm-media-card-actions";
+  btnRow.style.cssText = "display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;justify-content:flex-end;";
+
+  var downloadIcon = typeof window.VMDownloadIconSvg === "function"
+    ? window.VMDownloadIconSvg() : "";
+  var regenerateIcon = typeof window.VMRegenerateIconSvg === "function"
+    ? window.VMRegenerateIconSvg() : "";
+
+  var dlBtn = document.createElement("button");
+  dlBtn.type = "button";
+  dlBtn.className = "vm-icon-download vm-media-download";
+  dlBtn.title = "Download";
+  dlBtn.setAttribute("aria-label", "Download");
+  dlBtn.innerHTML = downloadIcon;
+  dlBtn.style.cssText = "background:rgba(0,212,255,0.18);color:#00d4ff;border:1px solid rgba(0,212,255,0.3);";
+  dlBtn.onclick = function () {
+    var link = document.createElement("a");
+    link.href = url;
+    link.download = "valleymind_video.mp4";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  };
+  btnRow.appendChild(dlBtn);
+
+  var regenBtn = document.createElement("button");
+  regenBtn.type = "button";
+  regenBtn.className = "vm-icon-download vm-media-regenerate";
+  regenBtn.title = "Regenerate";
+  regenBtn.setAttribute("aria-label", "Regenerate");
+  regenBtn.innerHTML = regenerateIcon;
+  regenBtn.style.cssText = "background:rgba(148,163,184,0.14);color:#94a3b8;border:1px solid rgba(148,163,184,0.25);";
+  regenBtn.onclick = function () {
+    var input = document.getElementById("chatInput") || document.getElementById("chat-input");
+    if (input) { input.value = media.query || "Regenerate this video"; input.focus(); }
+  };
+  btnRow.appendChild(regenBtn);
+  vidBubble.appendChild(btnRow);
+
+  vidDiv.appendChild(vidBubble);
+  var host = document.getElementById("messages");
+  if (!host) return null;
+  host.appendChild(vidDiv);
+  host.scrollTop = host.scrollHeight;
+  if (typeof vmScrollToFinishedCard === "function") vmScrollToFinishedCard(vidDiv);
+  return vidDiv;
+}
+
+/* Flush queued SSE media once the whole reply is known. A rich marker wins:
+   rendering both would show the same generated asset twice. */
+function _vmFlushPendingStreamMedia(pending, finalText, displayText) {
+  (pending || []).forEach(function (media) {
+    if (!media || !media.url) return;
+    if (_vmHasRichMediaCard(finalText, media.url)) {
+      console.log("[stream] suppressed duplicate standalone media card for rich reply");
+      return;
+    }
+    if (media.kind === "image") {
+      renderImageResultCard(media.url, displayText || "", media.revisedPrompt || "");
+      if (typeof window.vmNotify === "function") {
+        window.vmNotify("Your image is ready", String(displayText || "").slice(0, 110),
+          { url: media.url, type: "image" });
+      }
+      var galOvl = document.getElementById("galleryOverlay");
+      if (galOvl && galOvl.classList && galOvl.classList.contains("open") &&
+          typeof loadGalleryImages === "function") {
+        loadGalleryImages(true);
+      }
+    } else if (media.kind === "video") {
+      renderStreamVideoResultCard(media, displayText);
+    }
+  });
+}
+
+function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, sourceMetadata, files, attachments) {
     const container = document.getElementById("messages");
     const welcome = document.getElementById("welcome");
     if (!container) return;
@@ -7522,6 +7694,7 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
     if (videoUrl) msgObj.video_url = videoUrl;
     if (images && images.length) msgObj.images = images;
     if (sourceMetadata && sourceMetadata.length) msgObj.source_metadata = sourceMetadata;
+    if (attachments && attachments.length) msgObj.attachments = attachments;
     messageStore.push(msgObj);
 
     // Every assistant reply notifies when you're not looking at the app €” so a
@@ -7579,9 +7752,52 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
         }
     }
 
+    // Structured attachment metadata (clean text + thumbnails after reload).
+    // It never carries analysis notes; only type/url/name survived persistence.
+    if (attachments && attachments.length && type === "user") {
+      var attachedUrls = [];
+      if (imageData) {
+        var _savedImgs = Array.isArray(imageData) ? imageData : [imageData];
+        _savedImgs.forEach(function(src){ if (src) attachedUrls.push(src); });
+      }
+      if (finalVideoUrl) attachedUrls.push(finalVideoUrl);
+      attachments.forEach(function(a){
+        if (!a || !a.url || attachedUrls.indexOf(a.url) !== -1) return;
+        var cell = document.createElement("div");
+        cell.className = "vm-chat-attach-thumb";
+        cell.title = a.name || (a.type === "video" ? "Attached video" : "Attachment");
+        if (a.type === "image" || (a.type === "video" && /^data:image\//i.test(a.url))) {
+          var img = document.createElement("img");
+          img.src = a.url;
+          img.alt = a.name || (a.type === "video" ? "Attached video" : "Attached image");
+          img.loading = "lazy";
+          if (a.type === "video") {
+            var overlay = document.createElement("div");
+            overlay.className = "vm-chat-attach-play";
+            overlay.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>';
+            cell.appendChild(overlay);
+            cell.title = "Video: " + (a.name || "attached video");
+          } else {
+            img.onclick = function(ev){ ev.stopPropagation(); if (typeof openImageViewer === "function") openImageViewer(a.url); };
+            cell.onclick = img.onclick;
+          }
+          cell.appendChild(img);
+        } else {
+          var chip = document.createElement("div");
+          chip.className = "vm-chat-file-chip";
+          chip.textContent = a.name || a.type || "attachment";
+          cell.appendChild(chip);
+        }
+        attachRow.appendChild(cell);
+        attachedUrls.push(a.url);
+        hasAttachments = true;
+      });
+    }
+
     // AI-generated / history-restored image URL. Render the full card once;
     // the old small thumbnail above it produced a duplicate bubble on reload.
-    if (finalImageUrl && type !== "user" && !imageData) {
+    if (finalImageUrl && type !== "user" && !imageData &&
+        !_vmHasRichMediaCard(displayText, finalImageUrl)) {
         if (typeof renderImageResultCard === "function") {
             renderImageResultCard(finalImageUrl, displayText, "", true);
         }
@@ -7887,7 +8103,11 @@ function renderChatHistory(messages) {
         // preserving existing behaviour.
         var historicalFiles = message.documents || message.files || null;
 
-        addMessage(content, role, imageData, mediaUrl, videoUrl, message.images || null, sourceMetadata, historicalFiles);
+        addMessage(
+            content, role, imageData, mediaUrl, videoUrl,
+            message.images || null, sourceMetadata, historicalFiles,
+            message.attachments || null,
+        );
         if (message.reaction) {
             const idx = messageStore.length - 1;
             messageStore[idx].reaction = message.reaction;
@@ -13891,30 +14111,33 @@ async function logout() {
     logSidebarState("logout");
 }
 
-window.onVmChoiceSelected = function (value, label, el) {
+function _vmSubmitChoice(value, label, el) {
     if (window._vmChoiceSubmitting) return;
     if (typeof isThinking !== "undefined" && isThinking) return;
-    var input = document.getElementById("chatInput");
-    if (!input) return;
     window._vmChoiceSubmitting = true;
-    input.value = label || value || "";
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    try { if (typeof autoGrowInput === "function") autoGrowInput(); } catch (e) {}
-    window.send();
+    var visible = String(label || value || "").trim();
+    var node = el || null;
+    var context = node && typeof node.getAttribute === "function"
+        ? String(node.getAttribute("data-context") || "") : "";
+    var confirmGeneration = !!(node && typeof node.getAttribute === "function" &&
+        String(node.getAttribute("data-confirm-generation") || "").toLowerCase() === "true");
+    // Send the exact chip wording as the visible/persisted text. The original
+    // brief and confirmation travel as separate structured fields.
+    window.send({
+        message: visible,
+        displayMessage: visible,
+        context: context,
+        confirmGeneration: confirmGeneration
+    });
     setTimeout(function () { window._vmChoiceSubmitting = false; }, 500);
+}
+
+window.onVmChoiceSelected = function (value, label, el) {
+    _vmSubmitChoice(value, label, el);
 };
 
 window.onVmCircleSelected = function (value, label, el) {
-    if (window._vmChoiceSubmitting) return;
-    if (typeof isThinking !== "undefined" && isThinking) return;
-    var input = document.getElementById("chatInput");
-    if (!input) return;
-    window._vmChoiceSubmitting = true;
-    input.value = label || value || "";
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    try { if (typeof autoGrowInput === "function") autoGrowInput(); } catch (e) {}
-    window.send();
-    setTimeout(function () { window._vmChoiceSubmitting = false; }, 500);
+    _vmSubmitChoice(value, label, el);
 };
 
 window.handleSendClick = function () {
@@ -13930,6 +14153,11 @@ window.handleSendClick = function () {
 
 window.send = async function () {
     if (!authCheckComplete || isThinking) return;
+    // Choice chips may carry the original brief out-of-band. Only the short
+    // visible wording is shown/persisted; context/confirmation go to the API.
+    var _vmSendOpts = (arguments[0] && typeof arguments[0] === "object") ? arguments[0] : {};
+    var _vmChoiceContext = String(_vmSendOpts.context || "").trim();
+    var _vmConfirmGeneration = !!_vmSendOpts.confirmGeneration;
     // The browser owns the authoritative attempt token. Regeneration keeps the
     // wrapper's existing turn ID so it updates the same bubble; every other send
     // is a genuinely new turn.
@@ -13967,7 +14195,8 @@ window.send = async function () {
     } else {
         stopListening();
     }
-    var text = input.value.trim();
+    var text = String(_vmSendOpts.message || _vmSendOpts.displayMessage || input.value || "").trim();
+    var _vmDisplayMessage = String(_vmSendOpts.displayMessage || _vmSendOpts.message || text || "").trim();
     // Detect pasted conversations and offer contextual actions (explain, suggest reply, rewrite, summarise).
     try { VMSuggestConversationalActions(text); } catch (e) {}
     // Read this reply aloud only when the turn came from voice (opt-in, never default).
@@ -13996,12 +14225,14 @@ window.send = async function () {
     window._regenCtx = null;
     if (_regenCtx && _regenCtx.userText) {
         text = String(_regenCtx.userText || "").trim();
+        _vmDisplayMessage = text;
         // ensure we have the text; input state left untouched
     }
     // Trim/cap and collapse repeated whitespace (safety net; does not alter meaning).
     if (text) {
         text = String(text).replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
         if (text.length > 16000) text = text.slice(0, 16000);
+        _vmDisplayMessage = text;
     }
     // Stage 2: every attachment kind is gated here, not just documents. The
     // guards run AFTER the abort controller was created above. When a send is
@@ -14042,6 +14273,12 @@ window.send = async function () {
         (_hasVideo || _hasImage || (window.VMChatEdit.state && window.VMChatEdit.state.awaiting))) {
         _vmEditPlan = window.VMChatEdit.prepare(text, vmChatAttachments);
     }
+    if (_vmEditPlan && _vmEditPlan.error) {
+        try { alert(_vmEditPlan.error); } catch (e) {}
+        if (_regenCtx) window._regenCtx = null;
+        _releaseRefusedSend();
+        return;
+    }
 
     // Vision analysis results accumulator (images + videos), populated below.
     var _vmVisionResults = { images: 0, videos: 0, combined: "", errors: [] };
@@ -14064,7 +14301,9 @@ window.send = async function () {
     // block the others, and successful analyses are preserved.
     var _vmVisionQuestion = text || "";
 
-    if (_hasVideo || _fileAtts.some(function(a){return a.kind === 'image' && a.status === 'ready';})) {
+    var _vmSkipVisionForEdit = !!(_vmEditPlan && (_vmEditPlan.active || _vmEditPlan.photoEdit));
+    if (!_vmSkipVisionForEdit &&
+        (_hasVideo || _fileAtts.some(function(a){return a.kind === 'image' && a.status === 'ready';}))) {
         // Build image data URL list from ready images.
         var _vmVisionImages = _fileAtts.filter(function(a){
             return a.kind === 'image' && a.status === 'ready' && a.dataUrl;
@@ -14199,23 +14438,45 @@ window.send = async function () {
     if (_vmVisionResults.combined) {
         textToSend += "\n\n[Visual Analysis Findings]\n" + _vmVisionResults.combined;
     }
-    if (_vmVisionResults.errors && _vmVisionResults.errors.length > 0) {
-        textToSend += "\n\n[Media Analysis Notes]\n" + _vmVisionResults.errors.join("\n") +
-            "\n(Analyzed " + _vmVisionResults.images + " image(s) and " + _vmVisionResults.videos + " video(s).)";
+    // Vision errors are diagnostic only. Never append them to the outbound
+    // prompt: raw provider/HTTP text must not reach the model or chat history.
+
+    // Structured metadata for the saved bubble. Only display-safe URLs/names
+    // are included; the browser keeps the real File for /api/editing/run.
+    var _vmStructuredAttachments = [];
+    for (var _ai = 0; _ai < _liveAtts.length; _ai++) {
+        var _a = _liveAtts[_ai];
+        if (!_a || _a.status === "failed" || _a.status === "removed") continue;
+        var _type = (_a.kind === "image" || _a.kind === "video" || _a.kind === "audio")
+            ? _a.kind : "file";
+        var _url = "";
+        if (_type === "image") {
+            _url = _a.dataUrl || "";
+        } else if (_type === "video") {
+            try { _url = await _vmVideoThumbnailDataUrl(_a); } catch (e) { _url = ""; }
+        } else {
+            _url = _a.url || "";
+        }
+        _vmStructuredAttachments.push({
+            type: _type,
+            url: _url,
+            name: _a.name || ""
+        });
     }
+
     // do NOT add a user message in regen mode
     if (_regenCtx) {
         if (textToSend) window._lastUserText = textToSend;
         try { var _rw = _regenCtx.wrapper; if (_rw) { var _rb = _rw.querySelector(".bubble"); if (_rb) { _rb.innerHTML = ""; _rb.textContent = ""; } } } catch (e) {}
     } else {
-        if (text && sentDocs.length) {
-            addMessage(text, "user", sentImage, null, null, null, null, sentDocs);
-        } else if (text) {
-            addMessage(text, "user", sentImage);
+        if (_vmDisplayMessage && sentDocs.length) {
+            addMessage(_vmDisplayMessage, "user", sentImage, null, null, null, null, sentDocs, _vmStructuredAttachments);
+        } else if (_vmDisplayMessage) {
+            addMessage(_vmDisplayMessage, "user", sentImage, null, null, null, null, null, _vmStructuredAttachments);
         } else if (sentDocs.length) {
-            addMessage("", "user", sentImage, null, null, null, null, sentDocs);
+            addMessage("", "user", sentImage, null, null, null, null, sentDocs, _vmStructuredAttachments);
         } else if (sentImage && sentImage.length > 0) {
-            addMessage("Image attached", "user", sentImage);
+            addMessage("Image attached", "user", sentImage, null, null, null, null, null, _vmStructuredAttachments);
         }
         input.value = ""; clearImageUpload(); if (typeof clearDocumentUpload === "function") clearDocumentUpload(); resetComposerHeight(); updateSendButtonDim();
         if (currentChatId) clearChatDraft(currentChatId);
@@ -14272,7 +14533,14 @@ window.send = async function () {
             if (_sendAborted) break;
         }
     try {
-        var body = { message: text || "(image attached)", persona: currentPersona };
+        var body = {
+            message: text || "(image attached)",
+            display_message: _vmDisplayMessage || "",
+            attachments: _vmStructuredAttachments,
+            context: _vmChoiceContext,
+            confirm_generation: _vmConfirmGeneration,
+            persona: currentPersona
+        };
         if (currentChatId) body.chat_id = currentChatId;
         if (_vmTurnGuard) {
             body.request_id = _vmTurnGuard.requestId;
@@ -14305,6 +14573,9 @@ window.send = async function () {
         var decoder = new TextDecoder("utf-8");
         var buffer = "";
         var fullReply = "";
+        // Media frames can arrive before the final [[IMAGE_CARD: ...]] text.
+        // Queue them and render only after the complete reply is known.
+        var _vmPendingStreamMedia = [];
         var bubbleEl = null;
         var streamDone = false;
         var streamMeta = {};
@@ -14491,88 +14762,24 @@ window.send = async function () {
 
                 /* ---- IMAGE URL FROM IMAGE GEN FAST PATH ---- */
                 if (evt.image_url) {
-                    console.log("[TRACE FE] SSE image_url received:", evt.image_url);
-                    removeThinkingIndicator(thinking);
-                    if (statusIndicator) {
-                        statusIndicator = null;
-                    }
-                    renderImageResultCard(evt.image_url, lastSentMessage || "", evt.revised_prompt || "");
-                    window.vmNotify("Your image is ready", (lastSentMessage || "").slice(0, 110),
-                                    { url: evt.image_url, type: "image" });
-                    var galOvl = document.getElementById("galleryOverlay");
-                    if (galOvl && galOvl.classList.contains("open")) loadGalleryImages(true);
+                    console.log("[TRACE FE] SSE image_url received (queued):", evt.image_url);
+                    _vmPendingStreamMedia.push({
+                        kind: "image",
+                        url: String(evt.image_url),
+                        revisedPrompt: evt.revised_prompt || "",
+                    });
                     continue;
                 }
 
-                /* ---- VIDEO URL €” RENDER PLAYER ---- */
+                /* ---- VIDEO URL — QUEUE PLAYER UNTIL FINAL TEXT IS KNOWN ---- */
                 if (evt.video_url) {
-                    console.log("[TRACE FE] SSE video_url received:", evt.video_url);
-                    removeThinkingIndicator(thinking);
-                    if (statusIndicator) {
-                        statusIndicator.remove();
-                        statusIndicator = null;
-                    }
-                    var vidDiv = document.createElement("div");
-                    vidDiv.className = "assistant-message";
-                    var vidBubble = document.createElement("div");
-                    vidBubble.className = "bubble";
-                    vidBubble.style.cssText = "padding:12px 16px;width:100%;";
-
-                    window.vmNotify("Your video is ready", (lastSentMessage || "").slice(0, 110),
-                                    { url: evt.video_url, type: "video" });
-                    var video = document.createElement("video");
-                    video.src = evt.video_url;
-                    video.controls = true;
-                    video.preload = "metadata";
-                    video.style.cssText = "width:100%;max-height:480px;border-radius:8px;background:#000;";
-                    if (evt.thumbnail_url) video.poster = evt.thumbnail_url;
-                    vidBubble.appendChild(video);
-
-                    /* Action buttons row: circular icon-only controls. */
-                    var btnRow = document.createElement("div");
-                    btnRow.className = "vm-media-card-actions";
-                    btnRow.style.cssText = "display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;justify-content:flex-end;";
-
-                    var downloadIcon = typeof window.VMDownloadIconSvg === "function"
-                        ? window.VMDownloadIconSvg() : "";
-                    var regenerateIcon = typeof window.VMRegenerateIconSvg === "function"
-                        ? window.VMRegenerateIconSvg() : "";
-
-                    var dlBtn = document.createElement("button");
-                    dlBtn.type = "button";
-                    dlBtn.className = "vm-icon-download vm-media-download";
-                    dlBtn.title = "Download";
-                    dlBtn.setAttribute("aria-label", "Download");
-                    dlBtn.innerHTML = downloadIcon;
-                    dlBtn.style.cssText = "background:rgba(0,212,255,0.18);color:#00d4ff;border:1px solid rgba(0,212,255,0.3);";
-                    dlBtn.onclick = function () {
-                        var link = document.createElement("a");
-                        link.href = evt.video_url;
-                        link.download = "valleymind_video.mp4";
-                        document.body.appendChild(link);
-                        link.click();
-                        link.remove();
-                    };
-                    btnRow.appendChild(dlBtn);
-
-                    var regenBtn = document.createElement("button");
-                    regenBtn.type = "button";
-                    regenBtn.className = "vm-icon-download vm-media-regenerate";
-                    regenBtn.title = "Regenerate";
-                    regenBtn.setAttribute("aria-label", "Regenerate");
-                    regenBtn.innerHTML = regenerateIcon;
-                    regenBtn.style.cssText = "background:rgba(148,163,184,0.14);color:#94a3b8;border:1px solid rgba(148,163,184,0.25);";
-                    regenBtn.onclick = function () {
-                        var input = document.getElementById("chatInput") || document.getElementById("chat-input");
-                        if (input) { input.value = evt.query || "Regenerate this video"; input.focus(); }
-                    };
-                    btnRow.appendChild(regenBtn);
-                    vidBubble.appendChild(btnRow);
-
-                    vidDiv.appendChild(vidBubble);
-                    document.getElementById("messages").appendChild(vidDiv);
-                    document.getElementById("messages").scrollTop = document.getElementById("messages").scrollHeight;
-                    if (typeof vmScrollToFinishedCard === "function") vmScrollToFinishedCard(vidDiv);
+                    console.log("[TRACE FE] SSE video_url received (queued):", evt.video_url);
+                    _vmPendingStreamMedia.push({
+                        kind: "video",
+                        url: String(evt.video_url),
+                        thumbnailUrl: evt.thumbnail_url || "",
+                        query: evt.query || "",
+                    });
                     continue;
                 }
 
@@ -14739,6 +14946,18 @@ window.send = async function () {
                 if (_vmActivityRoot) _bub.insertBefore(_vmActivityRoot, _bub.firstChild);
             }
             if (bubbleEl.dataset) bubbleEl.dataset.vmEnriched = "1";
+        }
+
+        /* Render queued SSE media only now that the complete assistant reply is
+           known. The rich marker in fullReply is authoritative; duplicate
+           standalone cards are dropped. */
+        if (!streamError && _vmPendingStreamMedia.length && _vmTurnIsActive()) {
+            if (statusIndicator) {
+                try { statusIndicator.remove(); } catch (e) {}
+                statusIndicator = null;
+            }
+            _vmFlushPendingStreamMedia(_vmPendingStreamMedia, fullReply, lastSentMessage || "");
+            _vmPendingStreamMedia.length = 0;
         }
 
         /* Collapse the unified activity indicator into a clickable gray summary

@@ -2824,7 +2824,7 @@ window.VMRichRender = (function () {
     th: { colspan:1, rowspan:1 },
     td: { colspan:1, rowspan:1 },
     // Data attributes carry labels/values for interactive components (safe, non-executable).
-    "vm-choice": { "data-value":1, "data-label":1, "data-selected":1 },
+    "vm-choice": { "data-value":1, "data-label":1, "data-selected":1, "data-context":1, "data-confirm-generation":1 },
     "vm-circle": { "data-value":1, "data-label":1, "data-selected":1 },
     "vm-card": { "data-href":1 },
     "vm-copybox": {},
@@ -3812,11 +3812,30 @@ window.VMRichRender = (function () {
       });
     }
 
-    // Choice chips: [choice: Label] or [choice: Label | value]
-    t = t.replace(/\[choice:\s*([^|\]]+?)(?:\s*\|\s*([^\]]+?))?\]/gi, function (m, label, value) {
-      label = escapeHtml(label.trim());
-      value = (value || "").trim();
-      return '<vm-choice' + (value ? ' data-value="' + escapeHtml(value) + '"' : '') + ' data-label="' + label + '">' + label + '</vm-choice>';
+    // Choice chips: [choice: Label | value | context=... | confirm]
+    // The original brief can ride on data-context so the visible chip label
+    // stays exactly what the user clicked ("Create it now").
+    t = t.replace(/\[choice:\s*([^\]]+?)\]/gi, function (m, raw) {
+      var parts = String(raw || "").split("|").map(function (part) { return String(part || "").trim(); });
+      var label = escapeHtml(parts[0] || "");
+      var value = parts[1] || "";
+      var context = "";
+      var confirm = /^create\s+it\s+now$/i.test(parts[0] || "") || /^create\s+it\s+now$/i.test(value);
+      for (var i = 2; i < parts.length; i++) {
+        var part = parts[i];
+        if (/^context\s*=/i.test(part)) {
+          context = part.replace(/^context\s*=\s*/i, "");
+        } else if (/^(?:confirm|confirm_generation|confirm-generation)$/i.test(part) ||
+                   /^(?:confirm_generation|confirm-generation)\s*=\s*(?:true|1|yes)$/i.test(part)) {
+          confirm = true;
+        }
+      }
+      return '<vm-choice' +
+        (value ? ' data-value="' + escapeHtml(value) + '"' : '') +
+        ' data-label="' + label + '"' +
+        (context ? ' data-context="' + escapeHtml(context) + '"' : '') +
+        (confirm ? ' data-confirm-generation="true"' : '') +
+        '>' + label + '</vm-choice>';
     });
 
     // Circular controls: [circle: Label] or [circle: Label | value]

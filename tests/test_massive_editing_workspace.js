@@ -218,12 +218,13 @@ async function runTests() {
     html.indexOf('.vm-sticker-place.active') >= 0);
   check('result card buttons are circular and icon-only',
     html.indexOf('.vm-edit-icon-btn{') >= 0 &&
-    /border-radius:9999px/.test((html.match(/\.vm-edit-icon-btn\{[\s\S]*?\}/) || [''])[0]));
+    /width:36px;\s*height:36px;/.test((html.match(/\.vm-edit-icon-btn\{[\s\S]*?\}/) || [''])[0]) &&
+    /border-radius:50%/.test((html.match(/\.vm-edit-icon-btn\{[\s\S]*?\}/) || [''])[0]));
   check('send flow prepares the edit before cleanup',
     html.indexOf('_vmEditPlan = window.VMChatEdit.prepare(text, vmChatAttachments)') >= 0 &&
     html.indexOf('textToSend += "\\n" + _vmEditPlan.marker') >= 0);
-  check('send flow shows the marker only in the outbound text',
-    html.indexOf('addMessage(text, "user", sentImage);') >= 0 &&
+  check('send flow shows clean visible text while marker stays outbound',
+    html.indexOf('addMessage(_vmDisplayMessage, "user", sentImage') >= 0 &&
     html.indexOf('text = textToSend;') >= 0);
   check('confirmed edit launches after the stream finishes',
     html.indexOf('window.VMChatEdit.start().catch(') >= 0 &&
@@ -353,6 +354,38 @@ async function runTests() {
   plan = API.prepare('just this', [{ kind: 'video', name: 'clip [1]\n.mp4', file: { name: 'x' }, status: 'ready' }]);
   check('attachment marker is safe for the log and line protocol',
     !/\[[^\]]*\]/.test(plan.marker.slice(13, -1)) && !/[\r\n]/.test(plan.marker), plan.marker);
+
+  // ── Invalid/expired attachment sources never become multipart bytes ────────
+  API.reset();
+  plan = API.prepare('edit it now', [
+    { kind: 'video', name: 'clip.mp4', file: 'blob:https://chat/uuid', status: 'ready' }
+  ]);
+  check('a blob URL string cannot arm the video editor',
+    !plan.active && !!plan.error && API.state.video === null, plan);
+  API.state.video = 'blob:https://chat/uuid';
+  let buildError = null;
+  try { API.buildFormData(); } catch (e) { buildError = e; }
+  check('buildFormData refuses a stale video source with an actionable error',
+    !!buildError && /no longer available/i.test(String(buildError.message)), buildError);
+
+  API.reset();
+  plan = API.prepare('edit this', [
+    { kind: 'image', name: 'ref.png', file: 'data:image/png;base64,AAAA', status: 'ready' }
+  ]);
+  check('a data URL string is not treated as an uploaded photo',
+    !plan.photoEdit && !plan.kind && !plan.error, plan);
+
+  API.reset();
+  API.prepare('auto edit', [
+    { kind: 'video', name: 'main.mp4', file: { name: 'main.mp4' }, status: 'ready' },
+    { kind: 'image', name: 'expired.png', file: 'blob:https://chat/old', status: 'ready' }
+  ]);
+  const guardedFd = API.buildFormData();
+  check('invalid companion media is excluded from the upload',
+    !guardedFd.entries.some(function (e) { return e.key === 'media'; }), guardedFd.entries);
+  check('guarded payload still posts the real video file',
+    guardedFd.entries.some(function (e) { return e.key === 'video' && e.value && e.value.name === 'main.mp4'; }),
+    guardedFd.entries);
 
   // ── Sticker picker ──────────────────────────────────────────────────────────
   API.reset();

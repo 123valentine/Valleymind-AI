@@ -284,8 +284,26 @@ class ProviderManager:
             self._providers.get(capability, []),
             key=lambda p: (p.priority, p.avg_latency_ms),
         )
-        if prefer:
-            want = str(prefer).strip().lower()
+        want = str(prefer or "").strip().lower()
+        hf_names = {"huggingface", "hugging face", "hf"}
+        edit_modes = {"i2i", "image_to_image", "image-to-image", "edit", "edit_image"}
+        is_reference_edit = bool(kwargs.get("reference_image")) or str(
+            kwargs.get("mode") or ""
+        ).strip().lower() in edit_modes
+        # Identity-preserving edits must never be attempted by a text-only or
+        # hosted backup provider, even when OpenRouter/Gemini is the active chat
+        # provider. Only the Hugging Face Kontext/Qwen path may receive the
+        # original reference bytes.
+        if want in ("hf_only", "hf-only") or (
+            capability == Capability.IMAGE and is_reference_edit and not want
+        ):
+            providers = [p for p in providers if p.name.lower() in hf_names]
+        elif want in hf_names:
+            providers = (
+                [p for p in providers if p.name.lower() in hf_names]
+                + [p for p in providers if p.name.lower() not in hf_names]
+            )
+        elif want:
             providers = (
                 [p for p in providers if p.name.lower() == want]
                 + [p for p in providers if p.name.lower() != want]

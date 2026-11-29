@@ -70,10 +70,11 @@ MAX_REFERENCE_BYTES = 12 * 1024 * 1024
 
 IDENTITY_PRESERVATION_INSTRUCTIONS = (
     "Using the attached photo as the identity reference, preserve the subject's "
-    "exact facial identity, natural skin texture, complexion, facial structure "
-    "and likeness. Do not artificially smooth, reshape, beautify or change their "
-    "face; they must remain recognisably the same person. Change only the "
-    "requested outfit, pose, lighting or background."
+    "exact facial identity, natural skin texture, complexion, facial structure, "
+    "facial proportions and front-facing likeness. Do not artificially smooth, "
+    "reshape, beautify, rotate, turn, age or change their face or skin tone; they "
+    "must remain recognisably the same person looking toward the camera. Change "
+    "only the requested outfit, pose, lighting or background."
 )
 
 
@@ -174,7 +175,14 @@ def _parse_size(size, default=(1024, 1024)) -> tuple[int, int]:
 
 
 def _reference_parts(reference_image):
-    """Return ``(bytes, url, mime)`` for a data/base64/URL reference image."""
+    """Return ``(bytes, url, mime)`` for raw bytes/data/base64/URL references."""
+    if isinstance(reference_image, (bytes, bytearray, memoryview)):
+        image_bytes = bytes(reference_image)
+        if not image_bytes:
+            raise RuntimeError("The attached reference image could not be read.")
+        if len(image_bytes) > MAX_REFERENCE_BYTES:
+            raise RuntimeError("The attached reference image is too large.")
+        return image_bytes, "", "image/jpeg"
     if isinstance(reference_image, dict):
         raw = str(reference_image.get("data") or "").strip()
         mime = str(reference_image.get("mimeType") or reference_image.get("mime_type") or "").strip()
@@ -575,6 +583,11 @@ def generate_image(
             break
 
     preference = str(prefer or "").strip().lower()
+    # Reference edits are identity-sensitive: never let a text-only or hosted
+    # backup path substitute an unrelated face. The original bytes go straight
+    # to FLUX.1-Kontext (Router or free ZeroGPU/Qwen-Image-Edit Spaces).
+    if is_edit:
+        preference = "hf_only"
     forced_only = None
     if preference in ("gemini_only", "gemini-only"):
         forced_only = start_engine = "gemini"

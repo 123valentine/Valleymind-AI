@@ -28,6 +28,13 @@ from core.config import get_config
 from core.activity_adapters import MediaAnalysisAdapter
 
 
+# Vision failures are internal. A provider mismatch or a remote outage must
+# never leak raw HTTP bodies/JSON into the user's prompt or saved chat history.
+VISION_UNAVAILABLE_MESSAGE = (
+    "Visual analysis is unavailable right now. Please try again."
+)
+
+
 @dataclass
 class VisionResult:
     """Structured result from vision analysis."""
@@ -438,13 +445,12 @@ class VisionService:
             )
 
         if provider_name != "nvidia":
+            # OpenRouter/Groq cannot analyse several images in one request, and
+            # a photo edit must use the uploaded bytes directly instead. Keep
+            # this failure quiet; the caller simply continues without notes.
             return VisionResult(
                 success=False,
-                error=(
-                    f"Multi-image analysis requires NVIDIA provider, "
-                    f"but active provider is '{provider_name}'. "
-                    "Configure NVIDIA_API_KEY to enable multi-image analysis."
-                ),
+                error=VISION_UNAVAILABLE_MESSAGE,
             )
 
         valid, err, validated = self.validate_images(image_data_list)
@@ -926,9 +932,12 @@ class VisionService:
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=120)
             if resp.status_code != 200:
+                # Log provider detail server-side only; never pass raw response
+                # bodies (e.g. a 503 JSON payload) into the model prompt.
+                print(f"[Vision] multimodal provider returned HTTP {resp.status_code}")
                 return VisionResult(
                     success=False,
-                    error=f"NVIDIA HTTP {resp.status_code}: {resp.text[:200]}",
+                    error=VISION_UNAVAILABLE_MESSAGE,
                 )
 
             data = resp.json()

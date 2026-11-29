@@ -166,7 +166,8 @@ def test_gemini_is_first_and_clean_copy_has_no_provider_names(monkeypatch):
         assert name not in result["revised_prompt"].lower()
 
 
-def test_gemini_reference_edit_sends_inline_reference_with_guardrail(monkeypatch):
+def test_reference_edit_uses_hf_bytes_with_guardrail_even_with_google_key(monkeypatch):
+    """A photo edit never starts with Gemini; original bytes go to HF I2I."""
     captured = _mock_chain(monkeypatch)
 
     result = image_gen.generate_image(
@@ -176,9 +177,9 @@ def test_gemini_reference_edit_sends_inline_reference_with_guardrail(monkeypatch
         reference_image={"data": TINY_REFERENCE, "mimeType": "image/png"},
     )
 
-    parts = captured["gemini"]["payload"]["contents"][0]["parts"]
-    assert base64.b64decode(parts[1]["inline_data"]["data"]) == b"reference-image-bytes"
-    sent_prompt = parts[0]["text"]
+    assert captured["gemini"] is None
+    assert captured["hf"]["image_bytes"] == b"reference-image-bytes"
+    sent_prompt = captured["hf"]["prompt"]
     for phrase in ("exact facial identity", "natural skin texture", "facial structure", "likeness"):
         assert phrase in sent_prompt
     assert "Change only the requested outfit" in sent_prompt
@@ -258,8 +259,8 @@ def test_hf_kontext_edit_and_schnell_text_when_google_key_absent(monkeypatch):
 
 
 @pytest.mark.parametrize("zerogpu_failure", [None, {"status": 402, "text": "quota exhausted"}])
-def test_router_credit_edit_fails_over_to_zerogpu_then_authenticated_backup(monkeypatch, zerogpu_failure):
-    """Router 402 -> ZeroGPU gradio_client -> authenticated kontext -> done."""
+def test_router_credit_edit_fails_over_to_zerogpu_only(monkeypatch, zerogpu_failure):
+    """Router 402 -> ZeroGPU gradio_client -> clean retry, never a text-only host."""
     _disable_google(monkeypatch)
     monkeypatch.setenv("HF_TOKEN", "hf_test_token")
     monkeypatch.setenv("POLLINATIONS_API_KEY", "test-backup-key")
@@ -269,23 +270,27 @@ def test_router_credit_edit_fails_over_to_zerogpu_then_authenticated_backup(monk
         zerogpu=zerogpu_failure,
     )
 
-    result = image_gen.generate_image(
-        "Change my outfit to a red dress",
-        enhance=False,
-        reference_image={"data": TINY_REFERENCE, "mimeType": "image/png"},
-    )
+    if zerogpu_failure:
+        with pytest.raises(RuntimeError) as exc:
+            image_gen.generate_image(
+                "Change my outfit to a red dress",
+                enhance=False,
+                reference_image={"data": TINY_REFERENCE, "mimeType": "image/png"},
+            )
+        assert str(exc.value) == image_gen.REFERENCE_EDIT_RETRY_MESSAGE
+    else:
+        result = image_gen.generate_image(
+            "Change my outfit to a red dress",
+            enhance=False,
+            reference_image={"data": TINY_REFERENCE, "mimeType": "image/png"},
+        )
+        assert result["mode"] == "image_to_image"
 
     assert captured["hf"]["image_bytes"] == b"reference-image-bytes"
     assert captured["zerogpu"] is not None
     assert captured["zerogpu"]["image_bytes"] == b"reference-image-bytes"
     assert "exact facial identity" in captured["zerogpu"]["prompt"]
-    if zerogpu_failure:
-        assert captured["pollinations"]["params"]["model"] == "kontext"
-        assert captured["pollinations"]["url"].startswith(image_gen.POLLINATIONS_GEN_BASE)
-        assert captured["pollinations"]["headers"]["Authorization"] == "Bearer test-backup-key"
-    else:
-        assert captured["pollinations"] is None
-    assert result["mode"] == "image_to_image"
+    assert captured["pollinations"] is None
 
 
 def test_text_only_model_never_replaces_reference_photo(monkeypatch):

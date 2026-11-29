@@ -41,7 +41,9 @@ from core.brain import (
     asset_clarification_message,
     asset_generation_copy,
     asset_request_key,
+    clean_user_display_text,
     get_pending_asset_request,
+    has_video_edit_attachment,
     merge_pending_asset_request,
     needs_asset_clarification,
     needs_reference_edit_clarification,
@@ -2542,6 +2544,10 @@ def chat():
 
         chat_id = str(data.get("chat_id") or "").strip()
         image_data = str(data.get("image") or "").strip()
+        display_message = _request_display_message(data, message)
+        attachments = _request_attachments(data, image_data)
+        context = str(data.get("context") or "").strip()
+        confirm_generation = bool(data.get("confirm_generation"))
         reference_image = _chat_reference_image(message, image_data)
         source = str(data.get("source") or "").strip() or None
         persona = normalize_persona(data.get("persona"))
@@ -2566,7 +2572,10 @@ def chat():
 
             # ── Route ─────────────────────────────────────────────────────
             router = get_router()
-            decision = router.classify(message, has_image=bool(image_data), source=source)
+            attached_video = has_video_edit_attachment(message)
+            decision = router.classify(
+                message, has_image=bool(image_data), has_video=attached_video, source=source
+            )
             # vm-fix19: never generate fake images for real-world logos/products/people/places
             _filtered_caps = _vm_filter_fake_image_gen(message, decision.capabilities)
 
@@ -2584,6 +2593,12 @@ def chat():
                 has_video = str(pending_asset.get("kind")) == "video"
                 has_text = False
 
+            # Deterministic override: an uploaded clip is edited in place by the
+            # browser's /api/editing/run bridge. It must never become a prompt for
+            # text-to-video generation, even when a stale pending asset says so.
+            if attached_video:
+                has_image, has_text, has_video = False, True, False
+
             # An attached photo plus edit language is an image-edit request even
             # when the semantic router would otherwise call it a vision question.
             if reference_image:
@@ -2594,21 +2609,33 @@ def chat():
                 message, clarification = _prepare_asset_request(
                     user_id, chat_id, message, asset_kind,
                     reference_image=reference_image,
+                    context=context, confirm_generation=confirm_generation,
                 )
                 if clarification:
-                    return _asset_clarification_json(user_id, chat_id, clarification)
+                    return _asset_clarification_json(
+                        user_id, chat_id, clarification,
+                        display_message=display_message, attachments=attachments,
+                    )
 
+            _request_meta = {
+                "display_message": display_message,
+                "attachments": attachments,
+            }
             if has_video and has_text:
-                return _dispatch_video_text_json(user_id, message, chat_id, image_data)
+                return _dispatch_video_text_json(user_id, message, chat_id, image_data, **_request_meta)
             if has_video:
-                return _dispatch_video_json(user_id, message, chat_id, image_data)
+                return _dispatch_video_json(user_id, message, chat_id, image_data, **_request_meta)
             if has_text and has_image:
-                return _dispatch_multi_json(user_id, message, chat_id, image_data)
+                return _dispatch_multi_json(user_id, message, chat_id, image_data, **_request_meta)
             if has_image:
                 return _dispatch_image_json(
-                    user_id, message, chat_id, image_data, reference_image=reference_image
+                    user_id, message, chat_id, image_data, reference_image=reference_image,
+                    **_request_meta,
                 )
-            return _dispatch_chat_json(user_id, message, chat_id, image_data, persona=persona, activity_session=activity_session)
+            return _dispatch_chat_json(
+                user_id, message, chat_id, image_data, persona=persona,
+                activity_session=activity_session, **_request_meta,
+            )
 
         finally:
             # Attach accumulated activity events to JSON response and clear session.
@@ -2631,9 +2658,55 @@ def chat():
 # directly — no duplication of business logic.
 
 
+def _request_display_message(data: dict, fallback: str = "") -> str:
+    """The exact user-visible text, with no hidden model context attached."""
+    data = data or {}
+    if "display_message" in data:
+        value = str(data.get("display_message") or "")
+    else:
+        value = str(fallback or "")
+    return clean_user_display_text(value)
+
+
+def _request_attachments(data: dict, image_data: str = "") -> list:
+    """Normalize structured attachment metadata sent by the browser.
+
+    Only display metadata is stored: attachment kind, a preview URL (usually a
+    compact data URI) and the original file name. Raw analysis text never gets
+    a place here, so a reload can never leak it into a chat bubble.
+    """
+    raw = (data or {}).get("attachments")
+    items = raw if isinstance(raw, list) else []
+    allowed = {"image", "video", "audio", "document", "file"}
+    clean = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("type") or item.get("kind") or "").strip().lower()
+        if kind not in allowed:
+            continue
+        entry = {
+            "type": kind,
+            "url": str(item.get("url") or "").strip(),
+            "name": str(item.get("name") or "").strip(),
+        }
+        if not any(entry.values()):
+            continue
+        fingerprint = (entry["type"], entry["url"], entry["name"])
+        if fingerprint in seen:
+            continue
+        seen.add(fingerprint)
+        clean.append(entry)
+    if image_data and not any(item["type"] == "image" for item in clean):
+        clean.insert(0, {"type": "image", "url": image_data, "name": "Uploaded photo"})
+    return clean
+
+
 def _persist_chat_message(
     user_id: str, chat_id: str, role: str, content: str,
     image_url: str = "", video_url: str = "", image_data: str = "",
+    attachments: list = None,
 ):
     """Persist a single message to Marcus memory (best-effort).
 
@@ -2644,11 +2717,13 @@ def _persist_chat_message(
     if not marcus:
         return
     resolved = chat_id or f"{marcus.profile.key}_main_chat"
+    persist_kwargs = {
+        "image_data": image_data, "image_url": image_url, "video_url": video_url,
+    }
+    if attachments:
+        persist_kwargs["attachments"] = attachments
     try:
-        marcus.memory.add_message(
-            resolved, role, content,
-            image_data=image_data, image_url=image_url, video_url=video_url,
-        )
+        marcus.memory.add_message(resolved, role, content, **persist_kwargs)
     except Exception as exc:
         print(f"[Dispatch] Failed to persist {role} message: {exc}")
 
@@ -2684,7 +2759,11 @@ def _image_reply_copy(message: str, image_url: str, revised_prompt: str = "", re
 
 
 def _chat_reference_image(message: str, image_data: str):
-    """Treat a chat attachment as an identity reference when edit intent is clear."""
+    """Treat a chat attachment as an identity reference when edit intent is clear.
+
+    The original uploaded bytes/data URI are handed straight to the HF image
+    editor; no vision description or hosted copy is substituted for them.
+    """
     if not image_data or not wants_reference_image_edit(message, True):
         return None
     mime = "image/jpeg"
@@ -2694,25 +2773,46 @@ def _chat_reference_image(message: str, image_data: str):
     return {"data": image_data, "mimeType": mime}
 
 
-def _prepare_asset_request(user_id: str, chat_id: str, message: str, kind: str, reference_image=None):
-    """Merge a clarification answer or ask 2-3 questions before generating."""
+def _prepare_asset_request(
+    user_id: str, chat_id: str, message: str, kind: str, reference_image=None,
+    context: str = "", confirm_generation: bool = False,
+):
+    """Merge a clarification answer or ask 2-3 questions before generating.
+
+    ``context``/``confirm_generation`` carry a follow-up chip's original brief
+    out-of-band so the visible message stays exactly what the user sent.
+    """
     key = asset_request_key(user_id, chat_id)
     pending = pop_pending_asset_request(key)
+    visible = str(message or "").strip()
+    carried_context = str(context or "").strip()
     if pending and str(pending.get("kind")) == kind:
-        return merge_pending_asset_request(pending, message), None
+        detail = visible
+        if confirm_generation and carried_context:
+            detail = f"{carried_context}\nAdditional direction from the user: {detail or 'create it now'}"
+        return merge_pending_asset_request(pending, detail), None
+    # A chip can confirm generation out-of-band even when the pending request
+    # was lost (page reload/session change). The visible bubble still shows only
+    # the short words the user actually clicked.
+    effective = visible
+    if confirm_generation and carried_context:
+        effective = f"{carried_context}\n{visible or 'create it now'}"
     history = _asset_chat_history(user_id, chat_id)
-    vague = needs_asset_clarification(message, kind, history)
+    vague = needs_asset_clarification(effective, kind, history)
     if reference_image and str(kind).lower() == "image":
-        vague = vague or needs_reference_edit_clarification(message, history)
+        vague = vague or needs_reference_edit_clarification(effective, history)
     if vague:
-        reply = asset_clarification_message(message, kind, reference=bool(reference_image))
-        remember_pending_asset_request(key, kind, message)
+        reply = asset_clarification_message(effective, kind, reference=bool(reference_image))
+        remember_pending_asset_request(key, kind, effective)
         return None, reply
-    return message, None
+    return effective, None
 
 
-def _asset_clarification_json(user_id: str, chat_id: str, reply: str):
-    _persist_chat_message(user_id, chat_id, "user", "(asset brief awaiting details)")
+def _asset_clarification_json(user_id: str, chat_id: str, reply: str, display_message: str = "", attachments: list = None):
+    _persist_chat_message(
+        user_id, chat_id, "user", clean_user_display_text(display_message),
+        attachments=attachments,
+    )
     _persist_chat_message(user_id, chat_id, "assistant", reply)
     return jsonify({
         "status": "success",
@@ -2723,8 +2823,11 @@ def _asset_clarification_json(user_id: str, chat_id: str, reply: str):
     })
 
 
-def _asset_clarification_stream(user_id: str, chat_id: str, reply: str, request_id="", turn_id="", attempt_id=""):
-    _persist_chat_message(user_id, chat_id, "user", "(asset brief awaiting details)")
+def _asset_clarification_stream(user_id: str, chat_id: str, reply: str, request_id="", turn_id="", attempt_id="", display_message: str = "", attachments: list = None):
+    _persist_chat_message(
+        user_id, chat_id, "user", clean_user_display_text(display_message),
+        attachments=attachments,
+    )
     _persist_chat_message(user_id, chat_id, "assistant", reply)
 
     def generate():
@@ -2863,10 +2966,13 @@ def _video_generation_enabled() -> bool:
     return os.getenv("VIDEO_GENERATION_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _video_disabled_json(user_id, message, chat_id):
+def _video_disabled_json(user_id, message, chat_id, display_message=None, attachments=None):
     """JSON response for a blocked video request. No provider is ever called."""
     resolved = chat_id or f"marcus_main_chat"
-    _persist_chat_message(user_id, resolved, "user", message)
+    _persist_chat_message(
+        user_id, resolved, "user", clean_user_display_text(display_message or message),
+        attachments=attachments,
+    )
     _persist_chat_message(user_id, resolved, "assistant", VIDEO_DISABLED_MESSAGE)
     return jsonify({
         "status": "success",
@@ -2877,11 +2983,14 @@ def _video_disabled_json(user_id, message, chat_id):
     })
 
 
-def _video_disabled_stream(user_id, message, chat_id, request_id="", turn_id="", attempt_id=""):
+def _video_disabled_stream(user_id, message, chat_id, request_id="", turn_id="", attempt_id="", display_message=None, attachments=None):
     """SSE response for a blocked video request. No provider is ever called."""
     marcus = load_marcus(user_id)
     resolved = chat_id or (f"{marcus.profile.key}_main_chat" if marcus else chat_id)
-    _persist_chat_message(user_id, resolved, "user", message)
+    _persist_chat_message(
+        user_id, resolved, "user", clean_user_display_text(display_message or message),
+        attachments=attachments,
+    )
     _persist_chat_message(user_id, resolved, "assistant", VIDEO_DISABLED_MESSAGE)
 
     def generate():
@@ -2939,11 +3048,14 @@ def _vm_filter_fake_image_gen(message: str, capabilities):
         return capabilities
 
 
-def _dispatch_image_json(user_id, message, chat_id, image_data, reference_image=None):
+def _dispatch_image_json(user_id, message, chat_id, image_data, reference_image=None, display_message=None, attachments=None):
     """IMAGE → non-streaming JSON.  Reuses the existing ProviderManager image pipeline."""
     print(f"[Router]   Dispatch: IMAGE (json) — prompt={message[:120]!r}")
 
-    _persist_chat_message(user_id, chat_id, "user", message, image_data=image_data)
+    _persist_chat_message(
+        user_id, chat_id, "user", clean_user_display_text(display_message or message),
+        image_data=image_data, attachments=attachments,
+    )
 
     config = get_config()
     prompt = _build_image_user_context(user_id, message)
@@ -2954,6 +3066,7 @@ def _dispatch_image_json(user_id, message, chat_id, image_data, reference_image=
         enhance=True,
         reference_image=reference_image,
         mode="image_to_image" if reference_image else "text_to_image",
+        prefer="hf_only" if reference_image else None,
     )
 
     if not result.success:
@@ -2990,7 +3103,7 @@ def _dispatch_image_json(user_id, message, chat_id, image_data, reference_image=
     })
 
 
-def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_session=None, request_id="", turn_id="", attempt_id="", reference_image=None):
+def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_session=None, request_id="", turn_id="", attempt_id="", reference_image=None, display_message=None, attachments=None):
     """IMAGE → SSE stream.  Reuses the existing ProviderManager image pipeline."""
     print(f"[Router]   Dispatch: IMAGE (stream) — prompt={message[:120]!r}")
 
@@ -3000,7 +3113,8 @@ def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_sessi
     if marcus:
         try:
             marcus.memory.add_message(
-                resolved_chat_id, "user", message, image_data=image_data
+                resolved_chat_id, "user", clean_user_display_text(display_message or message),
+                image_data=image_data, attachments=attachments,
             )
         except Exception:
             pass
@@ -3049,6 +3163,7 @@ def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_sessi
             enhance=True,
             reference_image=reference_image,
             mode="image_to_image" if reference_image else "text_to_image",
+            prefer="hf_only" if reference_image else None,
         )
 
         if not result.success:
@@ -3096,7 +3211,7 @@ def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_sessi
     )
 
 
-def _dispatch_chat_json(user_id, message, chat_id, image_data, persona="marcus", activity_session=None):
+def _dispatch_chat_json(user_id, message, chat_id, image_data, persona="marcus", activity_session=None, display_message=None, attachments=None):
     """TEXT → non-streaming JSON, in the selected persona's voice."""
     marcus = load_persona_brain(user_id, persona)
     if not marcus:
@@ -3105,7 +3220,10 @@ def _dispatch_chat_json(user_id, message, chat_id, image_data, persona="marcus",
     auth = _current_auth()
     _initialize_user_memory(marcus, auth.get("email", ""))
 
-    reply = marcus.respond(message, chat_id=chat_id, image_data=image_data)
+    reply = marcus.respond(
+        message, chat_id=chat_id, image_data=image_data,
+        display_message=display_message, attachments=attachments,
+    )
     meta = getattr(marcus, "last_response_meta", {}) or {}
     voice = (
         {"enabled": True, "spoken": False, "engine": "browser", "reason": "reply too long for blocking server TTS"}
@@ -3191,7 +3309,7 @@ def _tag_sse_frames(payload, request_id="", turn_id="", attempt_id=""):
     return "".join(frame + "\n\n" for frame in frames)
 
 
-def _dispatch_chat_stream(user_id, message, chat_id, image_data, persona="marcus", activity_session=None, request_id="", turn_id="", attempt_id=""):
+def _dispatch_chat_stream(user_id, message, chat_id, image_data, persona="marcus", activity_session=None, request_id="", turn_id="", attempt_id="", display_message=None, attachments=None):
     """TEXT → SSE stream, in the selected persona's voice."""
     marcus = load_persona_brain(user_id, persona)
     if not marcus:
@@ -3231,7 +3349,10 @@ def _dispatch_chat_stream(user_id, message, chat_id, image_data, persona="marcus
             # reply payload would make the client render the same answer twice
             # (summary + follow-up, then another essay), so ignore late duplicates.
             final_reply_emitted = False
-            for token in marcus.stream_respond(message, chat_id=resolved_chat_id, image_data=image_data):
+            for token in marcus.stream_respond(
+                message, chat_id=resolved_chat_id, image_data=image_data,
+                display_message=display_message, attachments=attachments,
+            ):
                 if token is None:
                     continue
                 if isinstance(token, dict):
@@ -3265,19 +3386,20 @@ def _dispatch_chat_stream(user_id, message, chat_id, image_data, persona="marcus
 # dispatch logic internally — zero duplication of ProviderManager calls.
 
 
-def _dispatch_multi_json(user_id, message, chat_id, image_data):
+def _dispatch_multi_json(user_id, message, chat_id, image_data, display_message=None, attachments=None):
     """TEXT + IMAGE → non-streaming JSON.  Returns both text reply and image URL."""
     print(f"[Router]   Dispatch: TEXT+IMAGE (json) — prompt={message[:120]!r}")
 
-    _persist_chat_message(user_id, chat_id, "user", message)
-
-    # ── 1. Generate text via Marcus Brain ─────────────────────────────
+    # ── 1. Generate text via Marcus Brain (it owns user persistence) ───
     marcus = load_marcus(user_id)
     text_reply = ""
     if marcus:
         auth = _current_auth()
         _initialize_user_memory(marcus, auth.get("email", ""))
-        text_reply = marcus.respond(message, chat_id=chat_id, image_data=image_data)
+        text_reply = marcus.respond(
+            message, chat_id=chat_id, image_data=image_data,
+            display_message=display_message, attachments=attachments,
+        )
     meta = getattr(marcus, "last_response_meta", {}) or {} if marcus else {}
 
     # ── 2. Generate image via ProviderManager ─────────────────────────
@@ -3336,7 +3458,7 @@ def _dispatch_multi_json(user_id, message, chat_id, image_data):
     })
 
 
-def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_session=None, request_id="", turn_id="", attempt_id=""):
+def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_session=None, request_id="", turn_id="", attempt_id="", display_message=None, attachments=None):
     """TEXT + IMAGE → SSE stream.  Streams text tokens first, then sends image URL.
 
     The frontend already handles both token events and image_url events in the
@@ -3350,10 +3472,6 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
 
     if marcus:
         _initialize_user_memory(marcus, auth.get("email", ""))
-        try:
-            marcus.memory.add_message(resolved_chat_id, "user", message)
-        except Exception:
-            pass
 
     config = get_config()
 
@@ -3385,7 +3503,10 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
             try:
                 # Match the text-only stream: one final reply per assistant turn.
                 final_reply_emitted = False
-                for token in marcus.stream_respond(message, chat_id=resolved_chat_id, image_data=image_data):
+                for token in marcus.stream_respond(
+                    message, chat_id=resolved_chat_id, image_data=image_data,
+                    display_message=display_message, attachments=attachments,
+                ):
                     if token is None:
                         continue
                     if isinstance(token, dict):
@@ -3457,14 +3578,17 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
 # All ProviderManager interaction is encapsulated in the video providers.
 
 
-def _dispatch_video_json(user_id, message, chat_id, image_data):
+def _dispatch_video_json(user_id, message, chat_id, image_data, display_message=None, attachments=None):
     """VIDEO → non-streaming JSON.  Blocks until video is ready or failed."""
     if not _video_generation_enabled():
         print("[Router]   VIDEO blocked — generation disabled (kill switch)")
-        return _video_disabled_json(user_id, message, chat_id)
+        return _video_disabled_json(user_id, message, chat_id, display_message=display_message, attachments=attachments)
     print(f"[Router]   Dispatch: VIDEO (json) — prompt={message[:120]!r}")
 
-    _persist_chat_message(user_id, chat_id, "user", message)
+    _persist_chat_message(
+        user_id, chat_id, "user", clean_user_display_text(display_message or message),
+        attachments=attachments,
+    )
 
     dispatcher = get_video_dispatcher()
     task = dispatcher.generate(message, reference_image=image_data)
@@ -3502,12 +3626,15 @@ def _dispatch_video_json(user_id, message, chat_id, image_data):
     })
 
 
-def _dispatch_video_stream(user_id, message, chat_id, image_data, activity_session=None, request_id="", turn_id="", attempt_id=""):
+def _dispatch_video_stream(user_id, message, chat_id, image_data, activity_session=None, request_id="", turn_id="", attempt_id="", display_message=None, attachments=None):
     """VIDEO → SSE stream. Generation runs in a background thread (survives
     client disconnect); the stream just tails its progress."""
     if not _video_generation_enabled():
         print("[Router]   VIDEO blocked — generation disabled (kill switch)")
-        return _video_disabled_stream(user_id, message, chat_id, request_id, turn_id, attempt_id)
+        return _video_disabled_stream(
+            user_id, message, chat_id, request_id, turn_id, attempt_id,
+            display_message=display_message, attachments=attachments,
+        )
     print(f"[Router]   Dispatch: VIDEO (stream) — prompt={message[:120]!r}")
 
     marcus = load_marcus(user_id)
@@ -3515,7 +3642,10 @@ def _dispatch_video_stream(user_id, message, chat_id, image_data, activity_sessi
 
     if marcus:
         try:
-            marcus.memory.add_message(resolved_chat_id, "user", message)
+            marcus.memory.add_message(
+                resolved_chat_id, "user", clean_user_display_text(display_message or message),
+                attachments=attachments,
+            )
         except Exception:
             pass
 
@@ -3579,22 +3709,26 @@ def _build_image_user_context(user_id: str, prompt: str) -> str:
     )
 
 
-def _dispatch_video_text_json(user_id, message, chat_id, image_data):
+def _dispatch_video_text_json(user_id, message, chat_id, image_data, display_message=None, attachments=None):
     """TEXT + VIDEO → non-streaming JSON.  Returns both text reply and video URL."""
     if not _video_generation_enabled():
         print("[Router]   TEXT+VIDEO blocked — generation disabled (kill switch)")
-        return _video_disabled_json(user_id, message, chat_id)
+        return _video_disabled_json(
+            user_id, message, chat_id,
+            display_message=display_message, attachments=attachments,
+        )
     print(f"[Router]   Dispatch: TEXT+VIDEO (json) — prompt={message[:120]!r}")
 
-    _persist_chat_message(user_id, chat_id, "user", message)
-
-    # ── 1. Generate text via Marcus Brain ─────────────────────────────
+    # ── 1. Generate text via Marcus Brain (it owns user persistence) ───
     marcus = load_marcus(user_id)
     text_reply = ""
     if marcus:
         auth = _current_auth()
         _initialize_user_memory(marcus, auth.get("email", ""))
-        text_reply = marcus.respond(message, chat_id=chat_id, image_data=image_data)
+        text_reply = marcus.respond(
+            message, chat_id=chat_id, image_data=image_data,
+            display_message=display_message, attachments=attachments,
+        )
     meta = getattr(marcus, "last_response_meta", {}) or {} if marcus else {}
 
     # ── 2. Generate video via VideoDispatcher ─────────────────────────
@@ -3651,11 +3785,14 @@ def _dispatch_video_text_json(user_id, message, chat_id, image_data):
     })
 
 
-def _dispatch_video_text_stream(user_id, message, chat_id, image_data, activity_session=None, request_id="", turn_id="", attempt_id=""):
+def _dispatch_video_text_stream(user_id, message, chat_id, image_data, activity_session=None, request_id="", turn_id="", attempt_id="", display_message=None, attachments=None):
     """TEXT + VIDEO → SSE stream.  Streams text first, then video progress + URL."""
     if not _video_generation_enabled():
         print("[Router]   TEXT+VIDEO blocked — generation disabled (kill switch)")
-        return _video_disabled_stream(user_id, message, chat_id, request_id, turn_id, attempt_id)
+        return _video_disabled_stream(
+            user_id, message, chat_id, request_id, turn_id, attempt_id,
+            display_message=display_message, attachments=attachments,
+        )
     print(f"[Router]   Dispatch: TEXT+VIDEO (stream) — prompt={message[:120]!r}")
 
     marcus = load_marcus(user_id)
@@ -3664,10 +3801,6 @@ def _dispatch_video_text_stream(user_id, message, chat_id, image_data, activity_
 
     if marcus:
         _initialize_user_memory(marcus, auth.get("email", ""))
-        try:
-            marcus.memory.add_message(resolved_chat_id, "user", message)
-        except Exception:
-            pass
 
     dispatcher = get_video_dispatcher()
 
@@ -3699,7 +3832,10 @@ def _dispatch_video_text_stream(user_id, message, chat_id, image_data, activity_
             try:
                 # Match the text-only stream: one final reply per assistant turn.
                 final_reply_emitted = False
-                for token in marcus.stream_respond(message, chat_id=resolved_chat_id, image_data=image_data):
+                for token in marcus.stream_respond(
+                    message, chat_id=resolved_chat_id, image_data=image_data,
+                    display_message=display_message, attachments=attachments,
+                ):
                     if token is None:
                         continue
                     if isinstance(token, dict):
@@ -3745,6 +3881,10 @@ def chat_stream():
 
         chat_id = str(data.get("chat_id") or "").strip()
         image_data = str(data.get("image") or "").strip()
+        display_message = _request_display_message(data, message)
+        attachments = _request_attachments(data, image_data)
+        context = str(data.get("context") or "").strip()
+        confirm_generation = bool(data.get("confirm_generation"))
         reference_image = _chat_reference_image(message, image_data)
         source = str(data.get("source") or "").strip() or None
         persona = normalize_persona(data.get("persona"))
@@ -3773,7 +3913,10 @@ def chat_stream():
 
         # ── Route ─────────────────────────────────────────────────────
         router = get_router()
-        decision = router.classify(message, has_image=bool(image_data), source=source)
+        attached_video = has_video_edit_attachment(message)
+        decision = router.classify(
+            message, has_image=bool(image_data), has_video=attached_video, source=source
+        )
         # vm-fix19: never generate fake images for real-world logos/products/people/places
         _filtered_caps = _vm_filter_fake_image_gen(message, decision.capabilities)
 
@@ -3791,6 +3934,11 @@ def chat_stream():
             has_video = str(pending_asset.get("kind")) == "video"
             has_text = False
 
+        # An uploaded clip is edited in place by the browser's /api/editing/run
+        # bridge. It must never be routed to text-to-video generation.
+        if attached_video:
+            has_image, has_text, has_video = False, True, False
+
         # Chat photo + edit language must reach the identity-preserving pipeline.
         if reference_image:
             has_image, has_text, has_video = True, False, False
@@ -3800,38 +3948,44 @@ def chat_stream():
             message, clarification = _prepare_asset_request(
                 user_id, chat_id, message, asset_kind,
                 reference_image=reference_image,
+                context=context, confirm_generation=confirm_generation,
             )
             if clarification:
                 return _asset_clarification_stream(
                     user_id, chat_id, clarification,
                     request_id=request_id, turn_id=turn_id, attempt_id=attempt_id,
+                    display_message=display_message, attachments=attachments,
                 )
 
         _turn_ids = {"request_id": request_id, "turn_id": turn_id, "attempt_id": attempt_id}
+        _request_meta = {
+            "display_message": display_message,
+            "attachments": attachments,
+        }
         if has_video and has_text:
             return _dispatch_video_text_stream(
                 user_id, message, chat_id, image_data,
-                activity_session=activity_session, **_turn_ids,
+                activity_session=activity_session, **_turn_ids, **_request_meta,
             )
         if has_video:
             return _dispatch_video_stream(
                 user_id, message, chat_id, image_data,
-                activity_session=activity_session, **_turn_ids,
+                activity_session=activity_session, **_turn_ids, **_request_meta,
             )
         if has_text and has_image:
             return _dispatch_multi_stream(
                 user_id, message, chat_id, image_data,
-                activity_session=activity_session, **_turn_ids,
+                activity_session=activity_session, **_turn_ids, **_request_meta,
             )
         if has_image:
             return _dispatch_image_stream(
                 user_id, message, chat_id, image_data,
                 activity_session=activity_session, **_turn_ids,
-                reference_image=reference_image,
+                reference_image=reference_image, **_request_meta,
             )
         return _dispatch_chat_stream(
             user_id, message, chat_id, image_data, persona=persona,
-            activity_session=activity_session, **_turn_ids,
+            activity_session=activity_session, **_turn_ids, **_request_meta,
         )
 
     except Exception as e:
@@ -3902,6 +4056,8 @@ def api_generate_image():
         size = data.get("size")
         mode = str(data.get("mode") or "").strip() or None
         prefer = str(data.get("prefer") or "").strip() or None
+        if reference_image:
+            prefer = "hf_only"
         requested_model = str(data.get("model") or "").strip() or None
 
         if not prompt:

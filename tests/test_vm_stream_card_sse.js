@@ -88,5 +88,32 @@ ${filterSrc}
   assert('brackets in ordinary prose are accepted', acceptsToken('See [ refined text') === true);
 }
 
+// ── Deferred media dedup: [[IMAGE_CARD: ...]] is authoritative ──────────────
+const dedupStart = html.indexOf('function _vmHasRichMediaCard(text, url) {');
+const dedupClose = dedupStart >= 0 ? /\r?\n\}\r?\n/.exec(html.slice(dedupStart)) : null;
+const dedupEnd = dedupClose ? dedupStart + dedupClose.index + dedupClose[0].length - 1 : -1;
+assert('rich media dedup helper exists', dedupStart >= 0 && dedupEnd > dedupStart);
+if (dedupStart >= 0 && dedupEnd > dedupStart) {
+  const hasCard = new Function(
+    html.slice(dedupStart, dedupEnd) + '\nreturn _vmHasRichMediaCard;'
+  )();
+  const imageUrl = '/static/generated/portrait.png';
+  const richReply = 'Done. [[IMAGE_CARD: ' + imageUrl + ' | Same face | image.png]]';
+  assert('matching rich card suppresses standalone media',
+    hasCard(richReply, imageUrl) === true);
+  assert('different URL in rich card does not suppress media',
+    hasCard(richReply, '/static/generated/other.png') === false);
+  assert('plain text without a marker does not suppress media',
+    hasCard('Done.', imageUrl) === false);
+}
+
+assert('SSE image/video frames are queued, not rendered immediately',
+  (html.match(/_vmPendingStreamMedia\.push\(\{/g) || []).length === 2 &&
+  html.indexOf('renderImageResultCard(evt.image_url') < 0 &&
+  html.indexOf('renderStreamVideoResultCard(evt.video_url') < 0);
+assert('queued media is flushed after the final reply is known',
+  html.indexOf('_vmFlushPendingStreamMedia(_vmPendingStreamMedia, fullReply,') >= 0 &&
+  html.indexOf('function _vmFlushPendingStreamMedia(') >= 0);
+
 console.log('\nVM_STREAM_CARD_SSE_TESTS: ' + ok + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

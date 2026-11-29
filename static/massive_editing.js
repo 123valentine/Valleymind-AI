@@ -242,11 +242,40 @@
     return a + "\nAdditional direction from the user: " + b;
   }
 
+  /* A multipart upload needs the actual File/Blob bytes. A persisted URL or a
+     blob: preview string is not a file and previously produced "Failed to read
+     this video file." Reject those before they reach prepare()/buildFormData(). */
+  function isUploadableFile(value) {
+    if (!value || typeof value !== "object") return false;
+    var scope = win();
+    var nativeFile = typeof scope.File === "function" && scope.File.prototype &&
+      typeof scope.File.prototype.arrayBuffer === "function";
+    var nativeBlob = typeof scope.Blob === "function" && scope.Blob.prototype &&
+      typeof scope.Blob.prototype.arrayBuffer === "function";
+    if (nativeFile && value instanceof scope.File) return true;
+    if (nativeBlob && value instanceof scope.Blob) return true;
+    if (typeof value.arrayBuffer === "function") return true;
+    // Node/test shims have no native File/Blob constructors. Accept only a
+    // filename-shaped descriptor there; URL strings were rejected above.
+    return !nativeFile && !nativeBlob &&
+      typeof value.name === "string" && !!value.name &&
+      !/^(?:blob|data|https?):/i.test(value.name) && !/[\r\n]/.test(value.name);
+  }
+
+  function hasInvalidVideo(atts) {
+    for (var i = 0; i < atts.length; i++) {
+      var a = atts[i];
+      if (a && a.kind === "video" && a.status !== "failed" && a.status !== "removed" &&
+          !isUploadableFile(a.file)) return true;
+    }
+    return false;
+  }
+
   function pickVideo(atts, preferredId) {
     var fallback = null;
     for (var i = 0; i < atts.length; i++) {
       var a = atts[i];
-      if (!a || a.kind !== "video" || !a.file ||
+      if (!a || a.kind !== "video" || !isUploadableFile(a.file) ||
           a.status === "failed" || a.status === "removed") continue;
       if (preferredId != null && String(a.id) === String(preferredId)) return a;
       if (!fallback) fallback = a;
@@ -257,7 +286,7 @@
   function pickImage(atts) {
     for (var i = 0; i < atts.length; i++) {
       var a = atts[i];
-      if (!a || a.kind !== "image" || !a.file ||
+      if (!a || a.kind !== "image" || !isUploadableFile(a.file) ||
           a.status === "failed" || a.status === "removed") continue;
       return a;
     }
@@ -280,6 +309,9 @@
     var auto = !!opts.autoEdit || isAutoEdit(said);
     var natural = isNaturalEdit(said);
     var shouldRun = false;
+
+    var invalidVideo = hasInvalidVideo(atts);
+    if (video && !isUploadableFile(video.file)) invalidVideo = true;
 
     if (video) {
       state.video = video.file;
@@ -314,7 +346,7 @@
       var media = state.media.slice();
       for (var j = 0; j < atts.length; j++) {
         var m = atts[j];
-        if (m && m.file && (m.kind === "image" || m.kind === "audio") &&
+        if (m && isUploadableFile(m.file) && (m.kind === "image" || m.kind === "audio") &&
             m.status !== "failed" && m.status !== "removed") {
           if (!media.some(function (existing) { return existing.file === m.file; })) {
             media.push({ file: m.file, name: cleanName(m.name), kind: m.kind });
@@ -337,7 +369,10 @@
         intent: state.photoEdit ? said : "",
         edit: !!state.photoEdit
       } : null,
-      photoEdit: !!state.photoEdit
+      photoEdit: !!state.photoEdit,
+      error: invalidVideo
+        ? "This video is no longer available. Please attach it again."
+        : ""
     };
   }
 
@@ -470,10 +505,18 @@
   }
 
   function buildFormData() {
+    if (typeof state.video === "string") {
+      throw new Error("This video is no longer available. Please attach it again.");
+    }
     if (!state.video) throw new Error("Attach a video first.");
+    if (!isUploadableFile(state.video)) {
+      throw new Error("This video is no longer available. Please attach it again.");
+    }
     var fd = new FormData();
     fd.append("video", state.video, state.fileName || "video.mp4");
-    state.media.forEach(function (m) { fd.append("media", m.file, m.name || "asset"); });
+    state.media.forEach(function (m) {
+      if (isUploadableFile(m.file)) fd.append("media", m.file, m.name || "asset");
+    });
     fd.append("instruction", state.instruction ||
       "Make this viral with bold word-synced captions, a zoom punch and a reaction cutaway");
     if (state.sticker && state.sticker.url) {
@@ -606,6 +649,7 @@
       autoEdit: true,
       preferAttachmentId: attachmentId
     });
+    if (plan.error) return Promise.reject(new Error(plan.error));
     if (!plan.active) return Promise.reject(new Error("Attach a video to edit."));
     return start();
   }

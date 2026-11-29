@@ -517,10 +517,21 @@ class MemorySystem:
             self._cache[chat_id] = self.load_chat(chat_id)
         return self._cache[chat_id]
 
-    def add_message(self, chat_id: str, role: str, content: str, timestamp=None, image_data: str = "", image_url: str = "", video_url: str = "", images: list = None, source_metadata: list = None, dedup_id: str = ""):
+    def add_message(self, chat_id: str, role: str, content: str, timestamp=None, image_data: str = "", image_url: str = "", video_url: str = "", images: list = None, source_metadata: list = None, dedup_id: str = "", attachments: list = None):
         role = str(role or "user").strip()
         content = str(content or "").strip()
-        if not content and not image_data and not image_url and not video_url and not images and not source_metadata:
+        clean_attachments = []
+        for item in attachments or []:
+            if not isinstance(item, dict):
+                continue
+            entry = {
+                "type": str(item.get("type") or "").strip(),
+                "url": str(item.get("url") or "").strip(),
+                "name": str(item.get("name") or "").strip(),
+            }
+            if any(entry.values()):
+                clean_attachments.append(entry)
+        if not content and not image_data and not image_url and not video_url and not images and not source_metadata and not clean_attachments:
             print(f"[WARNING] add_message: empty content and no media for role '{role}'; skipping.")
             return
 
@@ -577,6 +588,8 @@ class MemorySystem:
                     msg["source_metadata"] = clean_meta
             if dedup_id:
                 msg["dedup_id"] = dedup_id
+            if clean_attachments:
+                msg["attachments"] = clean_attachments
             messages.append(msg)
             self.save_chat(chat_id, messages)
 

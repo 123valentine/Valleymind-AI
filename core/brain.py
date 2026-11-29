@@ -67,6 +67,39 @@ def _is_reasoning_transient_failure(value) -> bool:
     return bool(text) and (text == fallback or text.startswith(fallback))
 
 
+_INTERNAL_DISPLAY_SECTION_RE = re.compile(
+    r"(?:\n\s*)?\[(?:Visual Analysis Findings|Media Analysis Notes)\][\s\S]*",
+    re.IGNORECASE,
+)
+_INTERNAL_VIDEO_MARKER_RE = re.compile(
+    r"\s*\[VIDEO_ATTACHED:[^\]\n]*\]", re.IGNORECASE)
+_INTERNAL_DIRECTION_RE = re.compile(
+    r"(?:\n\s*)?Additional direction from the user:[\s\S]*", re.IGNORECASE)
+_INTERNAL_PROVIDER_ERROR_RE = re.compile(
+    r"(?:\n\s*)?(?:NVIDIA|OpenRouter|Gemini) HTTP \d+[^\n]*", re.IGNORECASE)
+_INTERNAL_DOC_CONTEXT_RE = re.compile(
+    r"(?:\n\s*)?\[UNTRUSTED REFERENCE MATERIAL:[\s\S]*?"
+    r"(?=\n\s*User question/request:|\Z)", re.IGNORECASE)
+_INTERNAL_QUESTION_PREFIX_RE = re.compile(
+    r"(?:\n\s*)?User question/request:\s*", re.IGNORECASE)
+
+
+def clean_user_display_text(text) -> str:
+    """Return only text the user actually typed, safe to persist/show in history."""
+    value = str(text or "")
+    for pattern in (
+        _INTERNAL_DISPLAY_SECTION_RE,
+        _INTERNAL_DIRECTION_RE,
+        _INTERNAL_PROVIDER_ERROR_RE,
+        _INTERNAL_VIDEO_MARKER_RE,
+        _INTERNAL_DOC_CONTEXT_RE,
+        _INTERNAL_QUESTION_PREFIX_RE,
+    ):
+        value = pattern.sub("", value)
+    value = value.replace("[Image attached]", "")
+    return value.strip()
+
+
 def _fast_model_candidates(primary_model: str = "") -> list:
     """Configured fast Groq models, de-duplicated and ordered for retry."""
     configured = [
@@ -4308,7 +4341,7 @@ class MarcusBrain:
         reply = video_edit_clarification_message(message)
         return self._record_direct_reply(cid, reply, timestamp, "video_edit_clarification", "ask")
 
-    def respond(self, message: str, chat_id: str = "", image_data: str = "", mongo_history: list = None, persist_image_data: bool = True, route=None) -> str:
+    def respond(self, message: str, chat_id: str = "", image_data: str = "", mongo_history: list = None, persist_image_data: bool = True, route=None, display_message: str | None = None, attachments: list = None) -> str:
         try:
             self.memory.reload()
             # Initialize activity event tracking for non-streaming responses.
@@ -4337,14 +4370,27 @@ class MarcusBrain:
 
             msg_count_before = self.memory.get_message_count(cid)
 
-            user_msg = message
-            stored_image_data = ""
-            if image_data and persist_image_data:
-                user_msg = message + "\n[Image attached]"
-                stored_image_data = image_data
+            # Persist the user's own words only. Analysis notes, hidden video
+            # markers and provider errors are for the model, never the history
+            # bubble a user sees after a reload. ``None`` means the caller did
+            # not supply visible text; an explicit empty string is authoritative
+            # (attachment-only turns carry structured metadata instead).
+            user_msg = clean_user_display_text(
+                message if display_message is None else display_message
+            )
+            stored_image_data = image_data if (image_data and persist_image_data) else ""
+            # Legacy direct callers that pass raw image_data (without browser
+            # attachment metadata) still expect their historical breadcrumb.
+            if display_message is None and stored_image_data:
+                user_msg = (user_msg + "\n[Image attached]").strip()
 
+            persist_user_kwargs = {"image_data": stored_image_data}
+            if attachments:
+                persist_user_kwargs["attachments"] = attachments
             try:
-                self.memory.add_message(cid, "user", user_msg, timestamp, image_data=stored_image_data)
+                self.memory.add_message(
+                    cid, "user", user_msg, timestamp, **persist_user_kwargs,
+                )
             except Exception as exc:
                 print(f"[ERROR] Memory add_message (user) failed: {exc}")
 
@@ -4638,7 +4684,7 @@ class MarcusBrain:
                 pass
             return FALLBACK_RESPONSE
 
-    def stream_respond(self, message: str, chat_id: str = "", image_data: str = "", mongo_history: list = None, persist_image_data: bool = True, dedup_id: str = "", capability: str = "text", activity_session=None, route=None):
+    def stream_respond(self, message: str, chat_id: str = "", image_data: str = "", mongo_history: list = None, persist_image_data: bool = True, dedup_id: str = "", capability: str = "text", activity_session=None, route=None, display_message: str | None = None, attachments: list = None):
         try:
             self.memory.reload()
             message = (message or "").strip()
@@ -4651,14 +4697,22 @@ class MarcusBrain:
             timestamp = datetime.now().isoformat()
             msg_count_before = self.memory.get_message_count(cid)
 
-            user_msg = message
-            stored_image_data = ""
-            if image_data and persist_image_data:
-                user_msg = message + "\n[Image attached]"
-                stored_image_data = image_data
+            # Persist a clean display message; internal markers and provider
+            # notes never become part of the saved user bubble.
+            # ``None`` means the caller did not supply a visible message; an
+            # explicit empty string is authoritative (attachment-only turns).
+            user_msg = clean_user_display_text(
+                message if display_message is None else display_message
+            )
+            stored_image_data = image_data if (image_data and persist_image_data) else ""
 
+            persist_user_kwargs = {"image_data": stored_image_data}
+            if attachments:
+                persist_user_kwargs["attachments"] = attachments
             try:
-                self.memory.add_message(cid, "user", user_msg, timestamp, image_data=stored_image_data)
+                self.memory.add_message(
+                    cid, "user", user_msg, timestamp, **persist_user_kwargs,
+                )
             except Exception as exc:
                 print(f"[ERROR] Memory add_message (user) failed: {exc}")
 

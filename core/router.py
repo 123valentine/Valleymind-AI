@@ -269,6 +269,7 @@ class CapabilityRouter:
         message: str,
         *,
         has_image: bool = False,
+        has_video: bool = False,
         source: Optional[str] = None,
         history: Optional[list] = None,
     ) -> RouteDecision:
@@ -288,6 +289,21 @@ class CapabilityRouter:
         RouteDecision — capabilities, confidence, reasoning.
         """
         start = time.perf_counter()
+
+        # An attached video is source footage for the chat-side edit bridge,
+        # never a prompt for text-to-video generation. The private marker is
+        # appended only to the outbound message, so it is authoritative here.
+        attached_video = has_video or bool(
+            re.search(r"\[VIDEO_ATTACHED:", str(message or ""), re.IGNORECASE)
+        )
+        if attached_video:
+            decision = RouteDecision(
+                capabilities=(Capability.TEXT,),
+                confidence=1.0,
+                reasoning="Attached video is edited in place by /api/editing/run",
+            )
+            self._log(decision, start)
+            return decision
 
         with track_activity("request_understanding"):
             # ── Priority 1: explicit UI hints (zero latency) ──────────────
