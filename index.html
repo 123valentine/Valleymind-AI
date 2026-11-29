@@ -14025,19 +14025,21 @@ window.send = async function () {
     var _failedVideoAtt = _videoAtts.find(function(a){return a.status === 'failed';}) || null;
     var _hasVideo = _videoAtts.some(function(a){return a.status !== 'failed';})
       || (typeof pendingVideoFile !== 'undefined' && !!pendingVideoFile);
+    var _hasImage = _fileAtts.some(function(a){return a.kind === 'image' && a.status !== 'failed';})
+      || (typeof pendingImageData !== 'undefined' && pendingImageData && pendingImageData.length > 0);
     var _hasAudio = _audioAtts.length > 0
       || (typeof pendingAudioFiles !== 'undefined' && pendingAudioFiles.length > 0);
     var _hasFiles = _fileAtts.length > 0
       || (typeof pendingImageData !== 'undefined' && pendingImageData && pendingImageData.length > 0)
       || (typeof pendingDocumentFiles !== 'undefined' && pendingDocumentFiles && pendingDocumentFiles.length > 0);
 
-    // Capture the source video/asset files before any composer cleanup. Typed
-    // "auto edit" and concrete custom prompts arm the render immediately; a
-    // vague first turn only stores state until the user answers. The preview
-    // chip bypasses this turn and calls VMChatEdit.autoEdit() directly.
+    // Capture the source media before any composer cleanup. The attachment type
+    // selects the pipeline: videos arm the render bridge, photos with natural
+    // edit language keep their image bytes for the server-side editor. The
+    // preview chip bypasses this turn and calls VMChatEdit.autoEdit() directly.
     var _vmEditPlan = null;
     if (window.VMChatEdit && typeof window.VMChatEdit.prepare === 'function' &&
-        (_hasVideo || (window.VMChatEdit.state && window.VMChatEdit.state.awaiting))) {
+        (_hasVideo || _hasImage || (window.VMChatEdit.state && window.VMChatEdit.state.awaiting))) {
         _vmEditPlan = window.VMChatEdit.prepare(text, vmChatAttachments);
     }
 
@@ -14280,9 +14282,11 @@ window.send = async function () {
         // Images/videos are pre-analyzed via /api/vision/analyze above; their
         // findings are appended to message text. Do NOT also send raw image
         // data to /chat/stream (which only accepts a single image anyway).
-        // If no vision analysis ran (e.g. no attachments), fall back to
-        // sending the first image for backward compatibility.
-        if (!_vmVisionResults || (_vmVisionResults.images === 0 && _vmVisionResults.videos === 0)) {
+        // If no vision analysis ran, fall back to sending the first image. A
+        // natural photo edit also needs the original bytes so the server can
+        // treat the attachment as an identity reference instead of a question.
+        var _vmPhotoEdit = !!(_vmEditPlan && _vmEditPlan.photoEdit);
+        if (!_vmVisionResults || (_vmVisionResults.images === 0 && _vmVisionResults.videos === 0) || _vmPhotoEdit) {
             if (sentImage && sentImage.length > 0) body.image = sentImage[0];
         }
 

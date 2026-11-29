@@ -53,6 +53,22 @@ var VM_VIDEO_EDIT_ENTRY_POINTS = [
 var VM_AUTO_EDIT_BRIEF = "Auto Edit: tighten dead air, add beat-synced speed ramps, " +
   "bold word-by-word captions, context-matched reaction cutaways and stickers, " +
   "and royalty-free music ducked under my voice when needed. Keep my original video and voice.";
+// Natural edit requests never have to name a command. The attached media type
+// decides the pipeline; these words only describe what the user wants changed.
+// VM_NATURAL_EDIT_PATTERN is mirrored in core/brain.py so the client and the
+// server gate agree on the same intent before any render starts.
+var VM_NATURAL_EDIT_PHRASES = [
+  "edit this", "fix this", "fix this up", "make it pop", "make this look better",
+  "polish this", "add vibes", "enhance this", "clean this up", "touch this up"
+];
+var VM_NATURAL_EDIT_PATTERN = "(?:" +
+  "\\b(?:edit|fix|enhance|polish|retouch|refine|improve|beautify|brighten|sharpen|" +
+  "clean|tidy|touch|clean\\s+up|tidy\\s+up|touch\\s+up)\\b[\\s\\S]{0,48}?" +
+  "\\b(?:this|it|that|here|video|clip|footage|photo|picture|image|selfie|shot)\\b|" +
+  "\\bmake\\s+(?:it|this|that|everything|my\\s+(?:video|clip|photo|picture|image|selfie))\\s+" +
+  "(?:pop|better|look\\s+better|stand\\s+out|shine|sparkle|slap)\\b|" +
+  "\\badd\\s+(?:some\\s+)?(?:vibes?|pizzazz|sparkle|life|energy|flair)\\b|" +
+  "\\bgive\\s+(?:it|this|that)\\s+(?:a\\s+)?(?:glow|pop|life|vibe)\\b)";
 var VM_MASSIVE_CAPTION_STYLES = ["Word-by-Word Pop", "Clean Subtitle", "Off"];
 var VM_MASSIVE_AUDIO_MODES = ["Keep Original Audio", "Add Background Track"];
 var VM_MASSIVE_TOOLS = [
@@ -143,6 +159,8 @@ if (typeof window !== "undefined") {
   window.VM_MASSIVE_STICKER_PLACEMENTS = VM_MASSIVE_STICKER_PLACEMENTS;
   window.VM_VIDEO_EDIT_ENTRY_POINTS = VM_VIDEO_EDIT_ENTRY_POINTS;
   window.VM_AUTO_EDIT_BRIEF = VM_AUTO_EDIT_BRIEF;
+  window.VM_NATURAL_EDIT_PHRASES = VM_NATURAL_EDIT_PHRASES;
+  window.VM_NATURAL_EDIT_PATTERN = VM_NATURAL_EDIT_PATTERN;
   window.VM_MASSIVE_CAPTION_STYLES = VM_MASSIVE_CAPTION_STYLES;
   window.VM_MASSIVE_AUDIO_MODES = VM_MASSIVE_AUDIO_MODES;
   window.VM_MASSIVE_TOOLS = VM_MASSIVE_TOOLS;

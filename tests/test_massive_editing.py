@@ -492,6 +492,17 @@ class VideoEditClarificationTestCase(unittest.TestCase):
                 self.assertFalse(brain_module.needs_video_edit_clarification(
                     f"{prompt} [VIDEO_ATTACHED: clip.mp4]"))
 
+    def test_natural_edit_phrases_skip_the_gate_without_command_words(self):
+        for prompt in (
+            "edit this", "fix this", "make it pop", "polish this", "add vibes",
+            "enhance this", "make this look better", "fix this up",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertTrue(brain_module.has_natural_edit_intent(prompt))
+                self.assertFalse(brain_module.needs_video_edit_clarification(
+                    f"{prompt} [VIDEO_ATTACHED: clip.mp4]"))
+        self.assertFalse(brain_module.has_natural_edit_intent("make this viral"))
+
     def test_concrete_custom_prompts_skip_the_gate(self):
         for prompt in (
             "add captions",

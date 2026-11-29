@@ -26,11 +26,13 @@
 
   var state = {
     video: null,
+    photo: null,
     fileName: "",
     media: [],
     instruction: "",
     awaiting: false,
     autoEdit: false,
+    photoEdit: false,
     sticker: null,
     placement: "br",
     stickers: [],
@@ -65,6 +67,36 @@
 
   function autoEditOverrides() {
     return { autocut: true, semantic: true, reactions: true, music: "auto" };
+  }
+
+  // Natural requests are recognised from the words, never from command names.
+  // settings.js owns the shared vocabulary; core/brain.py mirrors it server-side.
+  function naturalEditPattern() {
+    var shared = win().VM_NATURAL_EDIT_PATTERN;
+    if (typeof shared === "string" && shared) return shared;
+    return "(?:" +
+      "\\b(?:edit|fix|enhance|polish|retouch|refine|improve|beautify|brighten|sharpen|" +
+      "clean|tidy|touch|clean\\s+up|tidy\\s+up|touch\\s+up)\\b[\\s\\S]{0,48}?" +
+      "\\b(?:this|it|that|here|video|clip|footage|photo|picture|image|selfie|shot)\\b|" +
+      "\\bmake\\s+(?:it|this|that|everything|my\\s+(?:video|clip|photo|picture|image|selfie))\\s+" +
+      "(?:pop|better|look\\s+better|stand\\s+out|shine|sparkle|slap)\\b|" +
+      "\\badd\\s+(?:some\\s+)?(?:vibes?|pizzazz|sparkle|life|energy|flair)\\b|" +
+      "\\bgive\\s+(?:it|this|that)\\s+(?:a\\s+)?(?:glow|pop|life|vibe)\\b)";
+  }
+
+  function naturalEditPhrases() {
+    var shared = win().VM_NATURAL_EDIT_PHRASES;
+    return Array.isArray(shared) && shared.length ? shared : [
+      "edit this", "fix this", "fix this up", "make it pop", "make this look better",
+      "polish this", "add vibes", "enhance this"
+    ];
+  }
+
+  function isNaturalEdit(text) {
+    var brief = briefText(text);
+    if (!brief) return false;
+    try { return new RegExp(naturalEditPattern(), "i").test(brief); }
+    catch (e) { return false; }
   }
 
   function doc() {
@@ -196,6 +228,7 @@
   function isConcrete(text) {
     var brief = briefText(text);
     if (!brief || isAutoEdit(brief)) return false;
+    if (isNaturalEdit(brief)) return true;
     if (_ACTION_RE.test(brief) && _SPECIFIC_RE.test(brief)) return true;
     return brief.split(/\s+/).length >= 12 && _SPECIFIC_RE.test(brief);
   }
@@ -221,29 +254,55 @@
     return fallback;
   }
 
-  /* Capture the current composer attachments before send() clears them. Typed
-     Auto Edit prompts and the preview chip both arm the render immediately; a
-     vague first turn only stores state until the user answers the questions. */
+  function pickImage(atts) {
+    for (var i = 0; i < atts.length; i++) {
+      var a = atts[i];
+      if (!a || a.kind !== "image" || !a.file ||
+          a.status === "failed" || a.status === "removed") continue;
+      return a;
+    }
+    return null;
+  }
+
+  /* Capture the current composer attachments before send() clears them. The
+     attachment type picks the pipeline: videos arm the render bridge, photos
+     are handed to the server-side reference-image editor. Natural edit words
+     work for both; only the optional chip needs the Auto Edit command text. */
   function prepare(text, attachments, options) {
     var opts = options || {};
     var atts = Array.isArray(attachments) ? attachments : [];
     var video = pickVideo(atts, opts.preferAttachmentId);
+    var photo = video ? null : pickImage(atts);
 
     var wasAwaiting = state.awaiting;
     var said = String(text || "").trim();
     var confirmed = isConfirmation(said);
     var auto = !!opts.autoEdit || isAutoEdit(said);
+    var natural = isNaturalEdit(said);
     var shouldRun = false;
 
     if (video) {
       state.video = video.file;
+      state.photo = null;
+      state.photoEdit = false;
       state.fileName = cleanName(video.name);
       state.autoEdit = auto;
       state.instruction = auto ? autoEditBrief()
         : (wasAwaiting ? mergeInstruction(state.instruction, said) : said);
-      shouldRun = !!state.video && (auto || confirmed || isDetailed(said) || isConcrete(said));
+      shouldRun = !!state.video && (auto || confirmed || natural ||
+        isDetailed(said) || isConcrete(said));
       state.awaiting = !!state.video && !shouldRun;
+    } else if (photo) {
+      state.video = null;
+      state.fileName = "";
+      state.awaiting = false;
+      state.photo = { file: photo.file, name: cleanName(photo.name) };
+      state.photoEdit = natural;
+      state.autoEdit = false;
+      state.instruction = said;
     } else if (state.awaiting && said && !/\?$/.test(said)) {
+      state.photo = null;
+      state.photoEdit = false;
       state.autoEdit = auto;
       if (auto) state.instruction = autoEditBrief();
       else if (!confirmed) state.instruction = mergeInstruction(state.instruction, said);
@@ -251,7 +310,7 @@
       shouldRun = true;
     }
 
-    if (atts.length) {
+    if ((video || wasAwaiting) && atts.length) {
       var media = state.media.slice();
       for (var j = 0; j < atts.length; j++) {
         var m = atts[j];
@@ -271,7 +330,14 @@
       marker: state.video ? marker() : "",
       shouldRun: !!state.video && shouldRun,
       autoEdit: !!state.autoEdit,
-      instruction: state.instruction
+      instruction: state.instruction,
+      kind: state.video ? "video" : (photo ? "photo" : ""),
+      photo: state.photo ? {
+        fileName: state.photo.name,
+        intent: state.photoEdit ? said : "",
+        edit: !!state.photoEdit
+      } : null,
+      photoEdit: !!state.photoEdit
     };
   }
 
@@ -575,11 +641,13 @@
 
   function reset() {
     state.video = null;
+    state.photo = null;
     state.fileName = "";
     state.media = [];
     state.instruction = "";
     state.awaiting = false;
     state.autoEdit = false;
+    state.photoEdit = false;
     state.sticker = null;
     state.placement = "br";
     state.jobId = "";
@@ -613,11 +681,14 @@
     PLACEMENTS: PLACEMENTS,
     ENTRY_POINTS: entryPoints(),
     AUTO_EDIT_BRIEF: autoEditBrief(),
+    NATURAL_EDIT_PHRASES: naturalEditPhrases(),
+    NATURAL_EDIT_PATTERN: naturalEditPattern(),
     state: state,
     init: init,
     prepare: prepare,
     marker: marker,
     isAutoEdit: isAutoEdit,
+    isNaturalEdit: isNaturalEdit,
     isConfirmation: isConfirmation,
     isDetailed: isDetailed,
     isConcrete: isConcrete,

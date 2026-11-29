@@ -162,6 +162,7 @@ async function runTests() {
   const API = win.VMChatEdit;
   check('chat edit bridge exposes the expected API',
     !!API && ['VERSION', 'PLACEMENTS', 'init', 'prepare', 'marker', 'isAutoEdit',
+      'isNaturalEdit', 'NATURAL_EDIT_PHRASES', 'NATURAL_EDIT_PATTERN',
       'isConfirmation', 'isDetailed', 'isConcrete', 'autoEdit', 'normalizePlacement',
       'setPlacement', 'selectSticker', 'refreshStickers', 'uploadStickers',
       'openStickerPicker', 'buildFormData', 'resultCardHtml', 'start', 'poll',
@@ -250,6 +251,15 @@ async function runTests() {
       .every(function (part) { return autoBrief.indexOf(part) >= 0; }), autoBrief);
   check('bridge exposes the same entry vocabulary',
     API.ENTRY_POINTS.length === 2 && API.AUTO_EDIT_BRIEF === autoBrief);
+  const naturalPhrases = win.VM_NATURAL_EDIT_PHRASES || [];
+  const naturalPattern = String(win.VM_NATURAL_EDIT_PATTERN || '');
+  check('settings shares natural edit phrases for photos and videos',
+    ['edit this', 'fix this', 'make it pop', 'polish this', 'add vibes',
+      'enhance this', 'make this look better', 'fix this up']
+      .every(function (p) { return naturalPhrases.indexOf(p) >= 0; }), naturalPhrases);
+  check('natural edit pattern is shared with the bridge',
+    !!naturalPattern && API.NATURAL_EDIT_PATTERN === naturalPattern &&
+    API.NATURAL_EDIT_PHRASES.join('|') === naturalPhrases.join('|'));
   check('picker normalises human placement labels',
     ['Top Left', 'upper right', 'Lower-Left', 'bottom right', 'centre']
       .map(API.normalizePlacement).join('|') === 'tl|tr|bl|br|center');
@@ -303,6 +313,40 @@ async function runTests() {
     return !API.prepare('make this viral', [
       { kind: 'video', name: 'raw.mp4', file: { name: 'raw.mp4' }, status: 'ready' }
     ]).shouldRun;
+  })());
+
+  // ── Natural, attachment-aware edit intent (no command words) ───────────────
+  const naturalRequests = [
+    'edit this', 'fix this', 'make it pop', 'polish this', 'add vibes',
+    'enhance this', 'make this look better', 'fix this up'
+  ];
+  naturalRequests.forEach(function (phrase) {
+    API.reset();
+    const plan = API.prepare(phrase, [
+      { kind: 'video', name: 'natural.mp4', file: { name: 'natural.mp4' }, status: 'ready' }
+    ]);
+    check('natural video phrase runs the edit bridge: ' + phrase,
+      plan.shouldRun && plan.active && plan.kind === 'video' &&
+      !plan.autoEdit && plan.instruction === phrase &&
+      plan.marker === '[VIDEO_ATTACHED: natural.mp4]', plan);
+  });
+  check('a vague non-edit vibe is still not an edit request',
+    !API.isNaturalEdit('make this viral'));
+
+  const imageOnly = [
+    { kind: 'image', name: 'portrait.png', file: { name: 'portrait.png' }, status: 'ready' }
+  ];
+  naturalRequests.forEach(function (phrase) {
+    API.reset();
+    const plan = API.prepare(phrase, imageOnly);
+    check('natural photo phrase selects the photo editor: ' + phrase,
+      plan.photoEdit && plan.kind === 'photo' && !plan.active && !plan.shouldRun &&
+      !plan.marker && API.state.photoEdit && API.state.video === null, plan);
+  });
+  API.reset();
+  check('a photo question is not treated as an edit', (function () {
+    const plan = API.prepare('what is in this photo?', imageOnly);
+    return !plan.photoEdit && plan.kind === 'photo' && !plan.shouldRun;
   })());
 
   API.reset();

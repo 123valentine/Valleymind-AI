@@ -492,6 +492,22 @@ def test_reference_edit_detection_and_consultation():
     )
 
 
+def test_natural_photo_edit_phrases_enter_reference_edit_flow():
+    from app import _chat_reference_image
+
+    for phrase in (
+        "edit this", "enhance this", "make this look better", "fix this up",
+        "make it pop", "polish this", "add vibes",
+    ):
+        assert wants_reference_image_edit(phrase, True), phrase
+        assert needs_reference_edit_clarification(phrase), phrase
+        reference = _chat_reference_image(
+            phrase, "data:image/png;base64," + TINY_REFERENCE)
+        assert reference and reference["mimeType"] == "image/png", phrase
+
+    assert not wants_reference_image_edit("what is in this photo?", True)
+
+
 def test_chat_consultative_gate_keeps_identity_copy_and_confirmation(monkeypatch):
     from app import _chat_reference_image, _prepare_asset_request
 

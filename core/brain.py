@@ -2863,7 +2863,8 @@ _SKIP_QUESTIONS_RE = re.compile(
 )
 _CONFIRMATION_RE = re.compile(
     r"^\s*(?:yes|yeah|yep|yup|sure|ok|okay|go\s+ahead|proceed|please\s+do|"
-    r"that\s+works|looks\s+good|create\s+it|make\s+it|generate\s+it)\b",
+    r"that\s+works|looks\s+good|create\s+it|generate\s+it|"
+    r"make\s+it(?:\s+(?:now|already|happen))?$)\b",
     re.IGNORECASE,
 )
 _ASSET_DETAIL_RE = re.compile(
@@ -2879,6 +2880,30 @@ _ASSET_LABELS = {
     "csv": "CSV", "txt": "text file", "md": "Markdown file", "zip": "ZIP bundle",
     "file": "document", "image": "image", "video": "video",
 }
+
+# Attachment-aware edit intent. The media type chooses the pipeline; these
+# phrases only describe the desired change, so no rigid command is required.
+# Mirrored from static/settings.js (VM_NATURAL_EDIT_PHRASES / _PATTERN).
+NATURAL_EDIT_PHRASES = (
+    "edit this", "fix this", "fix this up", "make it pop", "make this look better",
+    "polish this", "add vibes", "enhance this", "clean this up", "touch this up",
+)
+NATURAL_EDIT_PATTERN = (
+    r"(?:\b(?:edit|fix|enhance|polish|retouch|refine|improve|beautify|brighten|sharpen|"
+    r"clean|tidy|touch|clean\s+up|tidy\s+up|touch\s+up)\b[\s\S]{0,48}?\b(?:this|it|that|here|video|clip|"
+    r"footage|photo|picture|image|selfie|shot)\b|"
+    r"\bmake\s+(?:it|this|that|everything|my\s+(?:video|clip|photo|picture|image|selfie))\s+"
+    r"(?:pop|better|look\s+better|stand\s+out|shine|sparkle|slap)\b|"
+    r"\badd\s+(?:some\s+)?(?:vibes?|pizzazz|sparkle|life|energy|flair)\b|"
+    r"\bgive\s+(?:it|this|that)\s+(?:a\s+)?(?:glow|pop|life|vibe)\b)"
+)
+_NATURAL_EDIT_RE = re.compile(NATURAL_EDIT_PATTERN, re.IGNORECASE)
+
+
+def has_natural_edit_intent(message: str) -> bool:
+    """True for everyday edit language on an attached photo or video."""
+    return bool(_NATURAL_EDIT_RE.search(str(message or "")))
+
 
 # Reference-photo editing is a distinct intent: the attached photo is an
 # identity anchor, not a generic image-generation prompt.
@@ -2918,7 +2943,7 @@ def wants_reference_image_edit(message: str, has_image: bool = False) -> bool:
     text = str(message or "").strip()
     if not text:
         return False
-    return bool(_REFERENCE_EDIT_RE.search(text))
+    return bool(_REFERENCE_EDIT_RE.search(text) or has_natural_edit_intent(text))
 
 
 def needs_reference_edit_clarification(message: str, history: list | None = None) -> bool:
@@ -3166,6 +3191,11 @@ def needs_video_edit_clarification(message: str, history: list | None = None) ->
     marker_match = _VIDEO_ATTACHED_RE.search(text)
     brief = text[:marker_match.start()] if marker_match else text
     brief = brief.strip()
+    # Everyday requests ("edit this", "fix this up", "make it pop") are edit
+    # intents, not questions. The attached video is enough to choose the
+    # pipeline; no Auto Edit / AutoCut / one-tap wording is needed.
+    if has_natural_edit_intent(brief):
+        return False
     if _VIDEO_EDIT_ACTION_RE.search(brief) and _VIDEO_EDIT_CONCRETE_RE.search(brief):
         return False
     if len(brief.split()) >= 12 and _VIDEO_EDIT_CONCRETE_RE.search(brief):
