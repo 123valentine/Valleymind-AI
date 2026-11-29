@@ -58,7 +58,8 @@ class ChatEditingStaticTestCase(unittest.TestCase):
 
     def test_chat_script_and_composer_inputs(self):
         html = self._index_html()
-        self.assertIn('<script src="/static/massive_editing.js?v=7"', html)
+        self.assertIn('<script src="/static/settings.js?v=24"', html)
+        self.assertIn('<script src="/static/massive_editing.js?v=8"', html)
         for field_id in ("chatVideoInput", "chatImageInput", "chatAudioInput",
                          "chatStickerInput"):
             self.assertRegex(
@@ -66,6 +67,16 @@ class ChatEditingStaticTestCase(unittest.TestCase):
         for label in ("Video to Edit", "Reference Pictures", "Funny Audio Clips",
                       "Studio Asset Stickers"):
             self.assertIn(label, html)
+
+    def test_video_preview_offers_one_tap_auto_edit(self):
+        html = self._index_html()
+        js = self._module_js()
+        self.assertIn(".vm-composer-auto-edit{", html)
+        self.assertIn("autoBtn.textContent = 'Auto Edit'", html)
+        self.assertIn("function vmAutoEditAttachment(id)", html)
+        self.assertIn("window.VMChatEdit.autoEdit(target.id, live)", html)
+        self.assertIn("function autoEdit(attachmentId, attachments)", js)
+        self.assertIn('fd.append("jit", JSON.stringify(autoEditOverrides()))', js)
 
     def test_composer_persona_avatar_is_locked_to_24px_circle(self):
         html = self._index_html()
@@ -475,6 +486,24 @@ class VideoEditClarificationTestCase(unittest.TestCase):
         self.assertFalse(brain_module.needs_video_edit_clarification(
             self.VAGUE, history))
 
+    def test_auto_edit_prompts_skip_the_gate(self):
+        for prompt in ("auto edit", "AutoCut", "auto-cut", "one tap edit"):
+            with self.subTest(prompt=prompt):
+                self.assertFalse(brain_module.needs_video_edit_clarification(
+                    f"{prompt} [VIDEO_ATTACHED: clip.mp4]"))
+
+    def test_concrete_custom_prompts_skip_the_gate(self):
+        for prompt in (
+            "add captions",
+            "Put a laughing sticker in the upper right, slow-mo the dribble, and "
+            "splice a Nigerian reaction meme at the pause",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertFalse(brain_module.needs_video_edit_clarification(
+                    f"{prompt} [VIDEO_ATTACHED: clip.mp4]"))
+        # A bare vibe with no action or concrete direction is still gated.
+        self.assertTrue(brain_module.needs_video_edit_clarification(self.VAGUE))
+
     def test_clarification_copy_is_brief_and_never_adds_a_voiceover(self):
         message = brain_module.video_edit_clarification_message(self.VAGUE)
         self.assertIn("Quick questions before I edit", message)
@@ -487,6 +516,8 @@ class VideoEditClarificationTestCase(unittest.TestCase):
             message)
         self.assertIn("edit it now", message)
         self.assertIn("make it viral now", message)
+        self.assertIn("Auto Edit", message)
+        self.assertIn("no extra typing needed", message)
 
     def test_respond_and_stream_respond_both_pause_for_questions(self):
         reply = _clarifying_brain().respond(

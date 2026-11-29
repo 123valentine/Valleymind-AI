@@ -161,10 +161,11 @@ if (settingsError || moduleError) {
 async function runTests() {
   const API = win.VMChatEdit;
   check('chat edit bridge exposes the expected API',
-    !!API && ['VERSION', 'PLACEMENTS', 'init', 'prepare', 'marker', 'isConfirmation',
-      'isDetailed', 'normalizePlacement', 'setPlacement', 'selectSticker',
-      'refreshStickers', 'uploadStickers', 'openStickerPicker', 'buildFormData',
-      'resultCardHtml', 'start', 'poll', 'download', 'regenerate', 'reset']
+    !!API && ['VERSION', 'PLACEMENTS', 'init', 'prepare', 'marker', 'isAutoEdit',
+      'isConfirmation', 'isDetailed', 'isConcrete', 'autoEdit', 'normalizePlacement',
+      'setPlacement', 'selectSticker', 'refreshStickers', 'uploadStickers',
+      'openStickerPicker', 'buildFormData', 'resultCardHtml', 'start', 'poll',
+      'download', 'regenerate', 'reset']
       .every(function (k) { return typeof API[k] !== 'undefined'; }));
 
   // ── Removed manual workspace ────────────────────────────────────────────────
@@ -172,13 +173,13 @@ async function runTests() {
     'data-ws="editing"', 'vmWsPanelEditing', 'id="meRoot"', '.me-root',
     'me-timeline', 'me-playhead', 'Properties - Velocity', 'Beat Sync',
     'VIDEO/AUDIO/FX/STICKERS', 'me-sidebar', 'me-composer-dock',
-    'massive_editing.js?v=6', 'settings.js?v=22'
+    'massive_editing.js?v=7', 'settings.js?v=23'
   ];
   forbidden.forEach(function (marker) {
     check('manual workspace marker removed: ' + marker, html.indexOf(marker) < 0);
   });
   check('script versions are bumped',
-    html.indexOf('settings.js?v=23') >= 0 && html.indexOf('massive_editing.js?v=7') >= 0);
+    html.indexOf('settings.js?v=24') >= 0 && html.indexOf('massive_editing.js?v=8') >= 0);
   check('openEditing returns the user to chat',
     /function openEditing\(\)\s*\{[^}]*closeStudio\(\);[^}]*focusChatInput\(\);/s.test(html));
   check('legacy VMEditing shim is a no-op',
@@ -202,6 +203,15 @@ async function runTests() {
   check('+ menu opens the Studio Asset Stickers picker',
     html.indexOf('VMChatEdit.openStickerPicker()') >= 0 &&
     html.indexOf('Studio Asset Stickers') >= 0);
+  check('video preview carries a one-tap Auto Edit chip',
+    html.indexOf('.vm-composer-auto-edit{') >= 0 &&
+    html.indexOf("className = 'vm-composer-auto-edit'") >= 0 &&
+    html.indexOf("autoBtn.textContent = 'Auto Edit'") >= 0 &&
+    html.indexOf('vmAutoEditAttachment(a.id)') >= 0);
+  check('one-tap chip calls the shared edit bridge',
+    html.indexOf('function vmAutoEditAttachment(id)') >= 0 &&
+    html.indexOf('window.VMChatEdit.autoEdit(target.id, live)') >= 0 &&
+    html.indexOf('a.kind !== \'video\' && a.kind !== \'audio\'') >= 0);
   check('picker DOM and placement controls are styled',
     html.indexOf('#vmStickerPicker{') >= 0 && html.indexOf('.vm-sticker-places{') >= 0 &&
     html.indexOf('.vm-sticker-place.active') >= 0);
@@ -228,6 +238,18 @@ async function runTests() {
     'Top Left|Upper Right|Lower Left|Lower Right|Center', placements);
   check('placement values are render-engine codes',
     placements.map(function (p) { return p.value; }).join('|') === 'tl|tr|bl|br|center', placements);
+  const entryPoints = win.VM_VIDEO_EDIT_ENTRY_POINTS || [];
+  const autoBrief = String(win.VM_AUTO_EDIT_BRIEF || '');
+  check('settings exports both main-chat edit entry points',
+    entryPoints.map(function (p) { return p.id; }).join('|') === 'auto|custom' &&
+    entryPoints.map(function (p) { return p.label; }).join('|') === 'Auto Edit|Custom Prompt',
+    entryPoints);
+  check('shared Auto Edit brief describes the full hands-off cut',
+    ['dead air', 'beat-synced speed ramps', 'word-by-word captions',
+      'reaction cutaways', 'stickers', 'ducked under my voice', 'original video and voice']
+      .every(function (part) { return autoBrief.indexOf(part) >= 0; }), autoBrief);
+  check('bridge exposes the same entry vocabulary',
+    API.ENTRY_POINTS.length === 2 && API.AUTO_EDIT_BRIEF === autoBrief);
   check('picker normalises human placement labels',
     ['Top Left', 'upper right', 'Lower-Left', 'bottom right', 'centre']
       .map(API.normalizePlacement).join('|') === 'tl|tr|bl|br|center');
@@ -260,6 +282,28 @@ async function runTests() {
   check('explicit confirmation arms the render immediately', plan.shouldRun, plan);
   check('confirmation text is recognised', API.isConfirmation('make it viral now'));
   check('detailed brief is recognised', API.isDetailed('cinematic reel with lower left sticker and slow motion captions'));
+
+  API.reset();
+  plan = API.prepare('auto edit', [
+    { kind: 'video', name: 'raw.mp4', file: { name: 'raw.mp4' }, status: 'ready' }
+  ]);
+  check('typed Auto Edit prompt arms the full AutoCut immediately',
+    plan.shouldRun && plan.autoEdit && plan.instruction === autoBrief, plan);
+  check('typed prompt variants are recognised as one-tap requests',
+    ['auto edit', 'AutoCut', 'auto-cut', 'one tap edit'].every(API.isAutoEdit));
+  check('concrete single-category prompt runs without clarification',
+    (function () {
+      const concrete = API.prepare('add captions', [
+        { kind: 'video', name: 'cap.mp4', file: { name: 'cap.mp4' }, status: 'ready' }
+      ]);
+      return concrete.shouldRun && !concrete.autoEdit && API.state.instruction === 'add captions';
+    })());
+  check('a bare vibe request still waits for direction', (function () {
+    API.reset();
+    return !API.prepare('make this viral', [
+      { kind: 'video', name: 'raw.mp4', file: { name: 'raw.mp4' }, status: 'ready' }
+    ]).shouldRun;
+  })());
 
   API.reset();
   plan = API.prepare('just this', [{ kind: 'video', name: 'clip [1]\n.mp4', file: { name: 'x' }, status: 'ready' }]);
@@ -334,8 +378,55 @@ async function runTests() {
     cardHtml.indexOf('VMChatEdit.download(this)') >= 0 &&
     cardHtml.indexOf('VMChatEdit.regenerate(this)') >= 0 &&
     cardHtml.indexOf('>Download<') < 0 && cardHtml.indexOf('>Regenerate<') < 0, cardHtml);
+
+  // ── Both entry points reach /api/editing/run ───────────────────────────────
+  API.reset();
+  const beforeAuto = captured.api.length;
+  const autoJob = await API.autoEdit('tap-video', [
+    { id: 'tap-video', kind: 'video', name: 'tap.mp4', file: { name: 'tap.mp4' }, status: 'ready' },
+    { id: 'tap-audio', kind: 'audio', name: 'funny.mp3', file: audio, status: 'ready' }
+  ]);
+  const autoCalls = captured.api.slice(beforeAuto);
+  const autoCall = autoCalls.find(function (c) { return c.url.indexOf('/api/editing/run') >= 0; });
+  const autoEntries = autoCall && autoCall.body && autoCall.body.entries ? autoCall.body.entries : [];
+  const autoValues = function (key) {
+    return autoEntries.filter(function (e) { return e.key === key; }).map(function (e) { return e.value; });
+  };
+  let autoJit = null;
+  try { autoJit = JSON.parse(autoValues('jit')[0] || 'null'); } catch (e) {}
+  check('one-tap chip submits to /api/editing/run',
+    !!autoCall && (autoCall.method === 'POST' || autoCall.method === undefined), autoCalls.map(function (c) { return c.url; }));
+  check('one-tap payload carries the shared AutoCut brief and companion media',
+    autoValues('instruction')[0] === autoBrief &&
+    autoValues('video').length === 1 && autoValues('media').length === 1, autoEntries);
+  check('one-tap payload opts into the unified JIT configuration',
+    !!autoJit && autoJit.autocut === true && autoJit.semantic === true &&
+    autoJit.reactions === true && autoJit.music === 'auto', autoJit);
+  check('one-tap render returns the finished MP4',
+    !!autoJob && autoJob.final_video === '/static/media/users/u/edits/finished.mp4' &&
+    API.state.autoEdit === true, autoJob);
+
+  API.reset();
+  const customBrief = 'Put a laughing sticker in the upper right, slow-mo the dribble, ' +
+    'and splice a Nigerian reaction meme at the pause';
+  const customPlan = API.prepare(customBrief, [
+    { id: 'custom-video', kind: 'video', name: 'dribble.mp4', file: { name: 'dribble.mp4' }, status: 'ready' }
+  ]);
+  const customFd = API.buildFormData();
+  const beforeCustom = captured.api.length;
+  const customJob = await API.start();
+  const customCalls = captured.api.slice(beforeCustom);
+  check('custom text prompt is an immediate, distinct entry point',
+    customPlan.shouldRun && !customPlan.autoEdit && API.state.instruction === customBrief, customPlan);
+  check('custom prompt keeps the user brief and does not force the AutoCut config',
+    customFd.entries.some(function (e) { return e.key === 'instruction' && e.value === customBrief; }) &&
+    !customFd.entries.some(function (e) { return e.key === 'jit'; }), customFd.entries);
+  check('custom prompt submits to /api/editing/run',
+    customCalls.some(function (c) { return c.url.indexOf('/api/editing/run') >= 0; }) &&
+    !!customJob && !!customJob.final_video, customCalls.map(function (c) { return c.url; }));
   check('no provider names leak into user-facing copy',
-    !/cloudflare|\br2\b|\bs3\b|boto/i.test(cardHtml + pickerHtml), cardHtml + pickerHtml);
+    !/cloudflare|\br2\b|\bs3\b|boto/i.test(cardHtml + pickerHtml + autoBrief + customBrief),
+    cardHtml + pickerHtml);
 
   console.log('VM_CHAT_EDIT_TESTS: ' + ok + ' passed, ' + fail + ' failed');
   if (fail) process.exitCode = 1;

@@ -12,7 +12,7 @@
 (function () {
   "use strict";
 
-  var CACHE_BUST = "?v=7";
+  var CACHE_BUST = "?v=8";
   var MAX_POLLS = 240;
   var POLL_MS = 1500;
 
@@ -30,6 +30,7 @@
     media: [],
     instruction: "",
     awaiting: false,
+    autoEdit: false,
     sticker: null,
     placement: "br",
     stickers: [],
@@ -41,6 +42,29 @@
 
   function win() {
     return typeof window !== "undefined" ? window : {};
+  }
+
+  // One shared brief for the preview chip and typed "auto edit" prompts. The
+  // settings module owns the wording so both entry points stay in sync.
+  function autoEditBrief() {
+    var shared = win().VM_AUTO_EDIT_BRIEF;
+    if (typeof shared === "string" && shared.trim()) return shared.trim();
+    return "Auto Edit: tighten dead air, add beat-synced speed ramps, bold word-by-word " +
+      "captions, context-matched reaction cutaways and stickers, and royalty-free " +
+      "music ducked under my voice when needed. Keep my original video and voice.";
+  }
+
+  function entryPoints() {
+    var shared = win().VM_VIDEO_EDIT_ENTRY_POINTS;
+    if (Array.isArray(shared) && shared.length) return shared;
+    return [
+      { id: "auto", label: "Auto Edit", prompt: "Auto Edit" },
+      { id: "custom", label: "Custom Prompt", prompt: "" }
+    ];
+  }
+
+  function autoEditOverrides() {
+    return { autocut: true, semantic: true, reactions: true, music: "auto" };
   }
 
   function doc() {
@@ -137,16 +161,43 @@
     return state.fileName ? "[VIDEO_ATTACHED: " + cleanName(state.fileName) + "]" : "";
   }
 
+  function briefText(text) {
+    return String(text || "").replace(/\[VIDEO_ATTACHED:[^\]]*\]/gi, " ").trim();
+  }
+
+  // Typed Auto Edit / AutoCut prompts are a first-class entry point, not a
+  // question to clarify. The preview chip uses the same route via autoEdit().
+  function isAutoEdit(text) {
+    return /\b(?:auto[\s-]?(?:edit|cut)|autocut|one[\s-]?tap(?:\s+(?:edit|cut))?)\b/i
+      .test(briefText(text));
+  }
+
   function isConfirmation(text) {
     return /\b(?:edit|make)\s+it\s+now\b|\bmake\s+it\s+viral\s+now\b|^\s*(?:yes|yeah|yep|yup|sure|ok|okay|go\s+ahead|proceed|do\s+it|that\s+works|looks\s+good)\b/i.test(String(text || ""));
   }
 
+  var _STYLE_RE = /\b(?:style|trend|viral|hype|hypebeast|cinematic|funny|meme|comedy|aesthetic|reel|shorts|tiktok|phonk|energetic|clean|dramatic|sports)\b/i;
+  var _STICKER_RE = /\b(?:sticker|stickers|emoji|gif|overlay|reference|top\s+left|upper\s+right|lower\s+left|lower\s+right|bottom\s+left|bottom\s+right|center|centre)\b/i;
+  var _CAMERA_RE = /\b(?:zoom|punch|slow[\s-]?mo|slow[\s-]?motion|angle|camera|captions?|subtitles?|text|cutaway|reaction|beat|transition|widescreen|vertical|16:9|9:16)\b/i;
+  var _ACTION_RE = /\b(?:add|put|place|splice|insert|overlay|slow|speed|zoom|cut|trim|tighten|remove|change|make|give|use|apply|sync|duck|keep|turn|bring|drop)\b/i;
+  var _SPECIFIC_RE = /\b(?:sticker|stickers|emoji|gif|overlay|reference|top\s+left|upper\s+right|lower\s+left|lower\s+right|bottom\s+left|bottom\s+right|center|centre|zoom|punch|slow[\s-]?mo|slow[\s-]?motion|angle|camera|captions?|subtitles?|text|cutaway|reaction|meme|beat|transition|widescreen|vertical|16:9|9:16|music|song|track|audio)\b/i;
+
   function isDetailed(text) {
-    var brief = String(text || "").replace(/\[VIDEO_ATTACHED:[^\]]*\]/gi, " ").trim();
-    var style = /\b(?:style|trend|viral|hype|cinematic|funny|meme|comedy|aesthetic|reel|shorts|tiktok|phonk|energetic|dramatic|sports)\b/i.test(brief);
-    var stickers = /\b(?:sticker|emoji|gif|overlay|reference|top\s+left|upper\s+right|lower\s+left|lower\s+right|center)\b/i.test(brief);
-    var camera = /\b(?:zoom|punch|slow[\s-]?mo|slow[\s-]?motion|angle|camera|captions?|subtitles?|text|cutaway|reaction|beat|transition|widescreen|vertical|16:9|9:16)\b/i.test(brief);
+    var brief = briefText(text);
+    var style = _STYLE_RE.test(brief);
+    var stickers = _STICKER_RE.test(brief);
+    var camera = _CAMERA_RE.test(brief);
     return (style ? 1 : 0) + (stickers ? 1 : 0) + (camera ? 1 : 0) >= 2;
+  }
+
+  // A concrete instruction ("add captions", "splice a reaction at the pause")
+  // is already an answer — only bare vibe requests such as "make this viral"
+  // need the three-question gate.
+  function isConcrete(text) {
+    var brief = briefText(text);
+    if (!brief || isAutoEdit(brief)) return false;
+    if (_ACTION_RE.test(brief) && _SPECIFIC_RE.test(brief)) return true;
+    return brief.split(/\s+/).length >= 12 && _SPECIFIC_RE.test(brief);
   }
 
   function mergeInstruction(previous, answer) {
@@ -158,33 +209,45 @@
     return a + "\nAdditional direction from the user: " + b;
   }
 
-  /* Capture the current composer attachments before send() clears them. The
-     first vague turn only stores state; later answer turns (or an explicit
-     "edit it now" / "make it viral now") arm the actual render. */
-  function prepare(text, attachments) {
-    var atts = Array.isArray(attachments) ? attachments : [];
-    var video = null;
+  function pickVideo(atts, preferredId) {
+    var fallback = null;
     for (var i = 0; i < atts.length; i++) {
       var a = atts[i];
-      if (a && a.kind === "video" && a.file && a.status !== "failed" && a.status !== "removed") {
-        video = a;
-        break;
-      }
+      if (!a || a.kind !== "video" || !a.file ||
+          a.status === "failed" || a.status === "removed") continue;
+      if (preferredId != null && String(a.id) === String(preferredId)) return a;
+      if (!fallback) fallback = a;
     }
+    return fallback;
+  }
+
+  /* Capture the current composer attachments before send() clears them. Typed
+     Auto Edit prompts and the preview chip both arm the render immediately; a
+     vague first turn only stores state until the user answers the questions. */
+  function prepare(text, attachments, options) {
+    var opts = options || {};
+    var atts = Array.isArray(attachments) ? attachments : [];
+    var video = pickVideo(atts, opts.preferAttachmentId);
 
     var wasAwaiting = state.awaiting;
     var said = String(text || "").trim();
     var confirmed = isConfirmation(said);
+    var auto = !!opts.autoEdit || isAutoEdit(said);
     var shouldRun = false;
 
     if (video) {
       state.video = video.file;
       state.fileName = cleanName(video.name);
-      state.instruction = wasAwaiting ? mergeInstruction(state.instruction, said) : said;
-      state.awaiting = true;
-      shouldRun = confirmed || isDetailed(said);
+      state.autoEdit = auto;
+      state.instruction = auto ? autoEditBrief()
+        : (wasAwaiting ? mergeInstruction(state.instruction, said) : said);
+      shouldRun = !!state.video && (auto || confirmed || isDetailed(said) || isConcrete(said));
+      state.awaiting = !!state.video && !shouldRun;
     } else if (state.awaiting && said && !/\?$/.test(said)) {
-      if (!confirmed) state.instruction = mergeInstruction(state.instruction, said);
+      state.autoEdit = auto;
+      if (auto) state.instruction = autoEditBrief();
+      else if (!confirmed) state.instruction = mergeInstruction(state.instruction, said);
+      state.awaiting = false;
       shouldRun = true;
     }
 
@@ -207,6 +270,7 @@
       fileName: state.fileName,
       marker: state.video ? marker() : "",
       shouldRun: !!state.video && shouldRun,
+      autoEdit: !!state.autoEdit,
       instruction: state.instruction
     };
   }
@@ -351,6 +415,11 @@
       fd.append("sticker_name", state.sticker.name || "sticker");
       fd.append("sticker_pos", state.placement);
     }
+    // Only the one-tap Auto Edit entry point opts into the full hands-off
+    // configuration. Custom prompts keep the engine's normalized defaults.
+    if (state.autoEdit) {
+      fd.append("jit", JSON.stringify(autoEditOverrides()));
+    }
     var brief = state.instruction || "";
     var aspect = /\b(?:widescreen|wide|landscape|16:9)\b/i.test(brief) ? "16:9"
       : (/\b(?:vertical|9:16)\b/i.test(brief) ? "9:16" : "");
@@ -462,6 +531,19 @@
     });
   }
 
+  /* Preview-chip entry point: no typing, no clarification turn. It prepares the
+     shared AutoCut brief from the tapped attachment (plus its companion media)
+     and posts straight to the same /api/editing/run job as a typed edit. */
+  function autoEdit(attachmentId, attachments) {
+    var atts = Array.isArray(attachments) ? attachments : [];
+    var plan = prepare(autoEditBrief(), atts, {
+      autoEdit: true,
+      preferAttachmentId: attachmentId
+    });
+    if (!plan.active) return Promise.reject(new Error("Attach a video to edit."));
+    return start();
+  }
+
   function withSpinner(button, action) {
     if (button && typeof win().VMWithDownloadSpinner === "function") {
       return win().VMWithDownloadSpinner(button, action);
@@ -497,6 +579,7 @@
     state.media = [];
     state.instruction = "";
     state.awaiting = false;
+    state.autoEdit = false;
     state.sticker = null;
     state.placement = "br";
     state.jobId = "";
@@ -526,14 +609,19 @@
   }
 
   var API = {
-    VERSION: "chat-edit-7",
+    VERSION: "chat-edit-8",
     PLACEMENTS: PLACEMENTS,
+    ENTRY_POINTS: entryPoints(),
+    AUTO_EDIT_BRIEF: autoEditBrief(),
     state: state,
     init: init,
     prepare: prepare,
     marker: marker,
+    isAutoEdit: isAutoEdit,
     isConfirmation: isConfirmation,
     isDetailed: isDetailed,
+    isConcrete: isConcrete,
+    autoEdit: autoEdit,
     normalizePlacement: normalizePlacement,
     setPlacement: setPlacement,
     selectSticker: selectSticker,

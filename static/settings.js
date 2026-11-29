@@ -43,6 +43,16 @@ var VM_MASSIVE_STICKER_PLACEMENTS = [
   { value: "br", label: "Lower Right" },
   { value: "center", label: "Center" }
 ];
+// The two main-chat video editing entry points share one brief vocabulary. The
+// one-tap chip uses AUTO below; typed prompts run the same engine with the
+// user's own words instead of the canned AutoCut brief.
+var VM_VIDEO_EDIT_ENTRY_POINTS = [
+  { id: "auto", label: "Auto Edit", prompt: "Auto Edit" },
+  { id: "custom", label: "Custom Prompt", prompt: "" }
+];
+var VM_AUTO_EDIT_BRIEF = "Auto Edit: tighten dead air, add beat-synced speed ramps, " +
+  "bold word-by-word captions, context-matched reaction cutaways and stickers, " +
+  "and royalty-free music ducked under my voice when needed. Keep my original video and voice.";
 var VM_MASSIVE_CAPTION_STYLES = ["Word-by-Word Pop", "Clean Subtitle", "Off"];
 var VM_MASSIVE_AUDIO_MODES = ["Keep Original Audio", "Add Background Track"];
 var VM_MASSIVE_TOOLS = [
@@ -131,6 +141,8 @@ if (typeof window !== "undefined") {
   window.VM_MASSIVE_STICKER_GROUPS = VM_MASSIVE_STICKER_GROUPS;
   window.VM_MASSIVE_STICKER_LIST_OPTIONS = VM_MASSIVE_STICKER_LIST_OPTIONS;
   window.VM_MASSIVE_STICKER_PLACEMENTS = VM_MASSIVE_STICKER_PLACEMENTS;
+  window.VM_VIDEO_EDIT_ENTRY_POINTS = VM_VIDEO_EDIT_ENTRY_POINTS;
+  window.VM_AUTO_EDIT_BRIEF = VM_AUTO_EDIT_BRIEF;
   window.VM_MASSIVE_CAPTION_STYLES = VM_MASSIVE_CAPTION_STYLES;
   window.VM_MASSIVE_AUDIO_MODES = VM_MASSIVE_AUDIO_MODES;
   window.VM_MASSIVE_TOOLS = VM_MASSIVE_TOOLS;

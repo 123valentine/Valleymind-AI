@@ -99,13 +99,13 @@
   .vm-switch input:focus-visible + .vm-switch-track { box-shadow: 0 0 0 2px rgba(0,212,255,0.45); }
 </style>
 <script src="/static/companion_presentation.js?v=1"></script>
-<script src="/static/settings.js?v=23"></script>
+<script src="/static/settings.js?v=24"></script>
 <script src="/static/vm_richrender.js?v=1"></script>
 <script src="/static/pref_setup_model.js?v=3"></script>
 <script src="/static/onboarding.js?v=3"></script>
     <script src="/static/music_studio.js?v=10"></script>
 <script src="/static/music_workstation.js?v=1"></script>
-<script src="/static/massive_editing.js?v=7"></script>
+<script src="/static/massive_editing.js?v=8"></script>
 <script src="/static/tutorials.js"></script>
 <script src="/static/cloud.js?v=2"></script>
 <script src="/static/cloud_voice.js?v=3"></script>
@@ -2109,6 +2109,27 @@
     width:10px;
     height:10px;
     color:#00d4ff;
+  }
+  /* One-tap Auto Edit pill on ready video previews */
+  .vm-composer-auto-edit{
+    position:absolute;
+    left:4px;
+    bottom:4px;
+    z-index:3;
+    padding:2px 5px;
+    border-radius:9999px;
+    border:1px solid rgba(255,255,255,0.30);
+    background:linear-gradient(90deg,#00d4ff,#7c3aed);
+    color:#fff;
+    font-size:9px;
+    font-weight:800;
+    line-height:1.2;
+    letter-spacing:0.02em;
+    cursor:pointer;
+    box-shadow:0 2px 8px rgba(0,0,0,0.45);
+  }
+  .vm-composer-auto-edit:hover{
+    filter:brightness(1.15);
   }
   /* Circular upload progress ring in the centre of the tile */
   .vm-composer-progress{
@@ -5465,6 +5486,23 @@ function renderComposerChips() {
         play.className = 'vm-composer-play';
         play.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>';
         tile.appendChild(play);
+        // One-tap entry point: full AutoCut with no extra typing or chat turn.
+        if (a.status === 'ready' && a.file) {
+          var autoBtn = document.createElement('button');
+          autoBtn.type = 'button';
+          autoBtn.className = 'vm-composer-auto-edit';
+          autoBtn.title = 'Auto Edit';
+          autoBtn.textContent = 'Auto Edit';
+          autoBtn.onclick = function(ev){
+            ev.stopPropagation();
+            if (typeof vmAutoEditAttachment === 'function') {
+              vmAutoEditAttachment(a.id).catch(function(err){
+                console.warn('[VMChatEdit] one-tap edit failed', err && err.message ? err.message : err);
+              });
+            }
+          };
+          tile.appendChild(autoBtn);
+        }
       } else if (a.kind === 'document') {
         var ext = (a.name || '').split('.').pop().toUpperCase() || 'FILE';
         tile.innerHTML = '<div class="vm-composer-attach-doc">' +
@@ -5506,6 +5544,36 @@ function renderComposerChips() {
     });
     chips.appendChild(row);
     chips.classList.add("has-items");
+}
+
+/* One-tap Auto Edit from the video tile. It carries the tapped attachment plus
+   any companion media into the same bridge used by typed prompts, then clears
+   the source chips once the render has been accepted. */
+function vmAutoEditAttachment(id) {
+    if (!window.VMChatEdit || typeof window.VMChatEdit.autoEdit !== 'function') {
+        return Promise.reject(new Error('Editing is not available yet.'));
+    }
+    var live = (typeof vmChatAttachments !== 'undefined')
+        ? vmChatAttachments.filter(function(a){ return a.status !== 'removed' && a.status !== 'failed'; })
+        : [];
+    var target = null;
+    for (var i = 0; i < live.length; i++) {
+        if (live[i].kind === 'video' && String(live[i].id) === String(id)) { target = live[i]; break; }
+    }
+    if (!target) {
+        target = live.find(function(a){ return a.kind === 'video' && a.status === 'ready' && a.file; }) || null;
+    }
+    if (!target) return Promise.reject(new Error('Attach a video to edit.'));
+    return window.VMChatEdit.autoEdit(target.id, live).then(function(job){
+        if (typeof vmChatAttachments !== 'undefined') {
+            vmChatAttachments = vmChatAttachments.filter(function(a){
+                return a.kind !== 'video' && a.kind !== 'audio';
+            });
+            if (typeof _vmSyncLegacyAttachments === 'function') _vmSyncLegacyAttachments();
+            if (typeof renderComposerChips === 'function') renderComposerChips();
+        }
+        return job;
+    });
 }
 
 
@@ -13963,10 +14031,10 @@ window.send = async function () {
       || (typeof pendingImageData !== 'undefined' && pendingImageData && pendingImageData.length > 0)
       || (typeof pendingDocumentFiles !== 'undefined' && pendingDocumentFiles && pendingDocumentFiles.length > 0);
 
-    // Capture the source video/asset files before any composer cleanup. The
-    // first vague turn only arms the pending edit state; later answers (or an
-    // explicit "edit it now") ask the client to launch the real render once the
-    // streamed reply has finished.
+    // Capture the source video/asset files before any composer cleanup. Typed
+    // "auto edit" and concrete custom prompts arm the render immediately; a
+    // vague first turn only stores state until the user answers. The preview
+    // chip bypasses this turn and calls VMChatEdit.autoEdit() directly.
     var _vmEditPlan = null;
     if (window.VMChatEdit && typeof window.VMChatEdit.prepare === 'function' &&
         (_hasVideo || (window.VMChatEdit.state && window.VMChatEdit.state.awaiting))) {
@@ -14868,7 +14936,8 @@ window.send = async function () {
     if (!_vmTurnIsActive()) return;
 
     // The backend cannot execute FFmpeg from a chat reply, so the client starts
-    // the confirmed edit only after the streamed acknowledgement has completed.
+    // a confirmed typed edit (Auto Edit prompt or custom brief) only after the
+    // streamed acknowledgement has completed. The tile chip starts its own job.
     if (!streamError && _vmEditPlan && _vmEditPlan.shouldRun &&
         window.VMChatEdit && typeof window.VMChatEdit.start === "function") {
         window.VMChatEdit.start().catch(function (err) {

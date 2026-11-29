@@ -3099,6 +3099,27 @@ _VIDEO_EDIT_CAMERA_RE = re.compile(
     r"16:9|9:16)\b",
     re.IGNORECASE,
 )
+# Typed one-tap entry point. The preview chip carries its own brief, but a user
+# who types these words gets the exact same hands-off AutoCut render.
+_VIDEO_EDIT_AUTO_RE = re.compile(
+    r"\b(?:auto[\s-]?(?:edit|cut)|autocut|one[\s-]?tap(?:\s+(?:edit|cut))?)\b",
+    re.IGNORECASE,
+)
+# A concrete instruction already answers the questions. Generic vibe words
+# ("viral", "hype") stay gated so "make this viral" still asks for direction.
+_VIDEO_EDIT_ACTION_RE = re.compile(
+    r"\b(?:add|put|place|splice|insert|overlay|slow|speed|zoom|cut|trim|"
+    r"tighten|remove|change|make|give|use|apply|sync|duck|keep|turn|bring|drop)\b",
+    re.IGNORECASE,
+)
+_VIDEO_EDIT_CONCRETE_RE = re.compile(
+    r"\b(?:sticker|stickers|emoji|gif|overlay|reference|top\s+left|"
+    r"upper\s+right|lower\s+left|lower\s+right|bottom\s+left|bottom\s+right|"
+    r"center|centre|zoom|punch|slow[\s-]?mo|slow[\s-]?motion|angle|camera|"
+    r"captions?|subtitles?|text|cutaway|reaction|meme|beat|transition|"
+    r"widescreen|vertical|16:9|9:16|music|song|track|audio)\b",
+    re.IGNORECASE,
+)
 
 
 def video_edit_attachment_name(message: str) -> str:
@@ -3125,13 +3146,16 @@ def needs_video_edit_clarification(message: str, history: list | None = None) ->
     """Ask brief structured questions before editing an attached video.
 
     Only requests carrying the client's private attachment marker are gated.
-    Explicit confirmations ("edit it now", "make it viral now"), detailed briefs
-    and replies to an earlier edit clarification go straight to the pipeline.
+    Auto Edit prompts, explicit confirmations, concrete custom instructions and
+    replies to an earlier clarification go straight to the pipeline. Bare vibe
+    requests such as "make this viral" still get the three quick questions.
     """
     text = str(message or "").strip()
     if not has_video_edit_attachment(text):
         return False
     if VIDEO_EDIT_ASK_MARKER in text:
+        return False
+    if _VIDEO_EDIT_AUTO_RE.search(text):
         return False
     if _VIDEO_EDIT_SKIP_RE.search(text) or _CONFIRMATION_RE.search(text):
         return False
@@ -3142,7 +3166,9 @@ def needs_video_edit_clarification(message: str, history: list | None = None) ->
     marker_match = _VIDEO_ATTACHED_RE.search(text)
     brief = text[:marker_match.start()] if marker_match else text
     brief = brief.strip()
-    if len(brief.split()) >= 14:
+    if _VIDEO_EDIT_ACTION_RE.search(brief) and _VIDEO_EDIT_CONCRETE_RE.search(brief):
+        return False
+    if len(brief.split()) >= 12 and _VIDEO_EDIT_CONCRETE_RE.search(brief):
         return False
     categories = sum(bool(regex.search(brief)) for regex in (
         _VIDEO_EDIT_STYLE_RE, _VIDEO_EDIT_STICKER_RE, _VIDEO_EDIT_CAMERA_RE))
@@ -3157,6 +3183,8 @@ def video_edit_clarification_message(message: str = "") -> str:
         f"{VIDEO_EDIT_ASK_MARKER}{subject}.",
         "I'll keep the original footage and its audio, add bold word-synced captions, "
         "and return a finished MP4 right here in chat.",
+        'Tap "Auto Edit" on the video preview (or say "auto edit") any time for '
+        "the full hands-off cut — no extra typing needed.",
         "1. Style/trend: hype reel, clean cinematic, funny meme cut, or something else?",
         "2. Stickers: which ones, and where — Top Left, Upper Right, Lower Left, "
         "Lower Right, or Center?",
