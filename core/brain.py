@@ -3056,8 +3056,11 @@ def _heuristic_video_intent(
     signals: list[str] = []
     if has_video:
         signals.append("video_attached")
-        # Uploaded frames are edited deterministically. Even a full visual
-        # restatement stays inside the editing engine; no generative video call.
+        # Uploaded frames stay in the deterministic editor. The only generative
+        # exception is an explicit face swap, which runs on the CPU worker and
+        # never sends the clip to a generative video model.
+        if _CPU_FACESWAP_RE.search(text):
+            signals.append("cpu_faceswap")
         return _video_intent_result(
             "modify", brief=text, confidence=0.94, source="attachment",
             reason="Uploaded footage stays in the deterministic editor.",
@@ -3179,6 +3182,81 @@ def classify_video_intent(
     except Exception as exc:
         print(f"[VIDEO INTENT] classification fallback: {exc}")
         return fallback
+
+
+# ── CPU Studio semantic routing ────────────────────────────────────────────
+# The lightweight Hugging Face worker handles three generative jobs that the
+# deterministic Pillow/FFmpeg path cannot do: CPU text-to-image, true whole-photo
+# I2I restaging, and an explicit face swap onto uploaded video frames. Additive
+# details (stickers, emojis, captions, cutaways) deliberately stay local.
+_CPU_FACESWAP_RE = re.compile(
+    r"\b(?:face[\s-]?swap(?:ped|ping)?|swap(?:ping)?\s+(?:the\s+|my\s+|his\s+|her\s+|"
+    r"their\s+|this\s+)?face|put\s+(?:my|his|her|their|the|this)\s+face|"
+    r"replace\s+(?:the\s+)?face|face[\s-]?replace(?:ment)?|"
+    r"change\s+(?:the\s+)?face\s+(?:in|on|to))\b",
+    re.IGNORECASE,
+)
+_CPU_IMAGE_RE = re.compile(
+    r"\b(?:generate|create|make|draw|paint|design|render|produce)\b[\s\S]{0,60}?"
+    r"\b(?:image|picture|photo|portrait|artwork|poster|illustration|graphic)\b|"
+    r"\b(?:on|using)\s+the\s+(?:cpu|openvino)\b|"
+    r"\bcpu[\s-](?:image|generated?|generation)\b",
+    re.IGNORECASE,
+)
+CPU_MEDIA_ROUTES = ("cpu_faceswap", "cpu_edit", "cpu_generate", "local")
+
+
+def is_cpu_faceswap_request(message: str) -> bool:
+    """True when the user explicitly asks for a face replacement."""
+    return bool(_CPU_FACESWAP_RE.search(str(message or "")))
+
+
+def is_cpu_image_request(message: str) -> bool:
+    """True for a from-scratch image brief meant for the CPU generator."""
+    return bool(_CPU_IMAGE_RE.search(str(message or "")))
+
+
+def classify_cpu_media_request(
+    message: str, *, has_video: bool = False, has_image: bool = False,
+) -> dict:
+    """Choose the CPU worker route without changing the media intent contract.
+
+    ``intent`` stays one of create/modify/full_replace so existing chat and
+    Studio callers keep working; ``route`` is the new worker seam.
+    """
+    text = re.sub(r"\[VIDEO_ATTACHED:[^\]]*\]", " ", str(message or "")).strip()
+    overlay = is_photo_overlay_request(text)
+    swap = is_cpu_faceswap_request(text)
+    intent_result = classify_video_intent(
+        text, has_video=has_video, has_image=has_image, use_llm=False)
+    signals = list(intent_result.get("signals") or [])
+    if overlay and not swap:
+        route = "local"
+        reason = "Additive details are composed locally."
+    elif swap and (has_video or has_image):
+        route = "cpu_faceswap"
+        signals.append("cpu_faceswap")
+        reason = "An explicit face swap needs the CPU worker."
+    elif has_image and intent_result["intent"] == "full_replace":
+        route = "cpu_edit"
+        signals.append("cpu_image_edit")
+        reason = "A whole-photo restage needs generative image editing."
+    elif not has_video and not has_image and is_cpu_image_request(text):
+        route = "cpu_generate"
+        signals.append("cpu_image_generate")
+        reason = "No source media; the CPU worker can synthesise the image."
+    else:
+        route = "local"
+        reason = "The deterministic editor handles this request."
+    return {
+        "route": route,
+        "intent": intent_result["intent"],
+        "brief": text,
+        "source": "semantics",
+        "reason": reason,
+        "signals": signals,
+        "crew": VIDEO_INTENT_CREW,
+    }
 
 
 # Reference-photo editing is a distinct intent: the attached photo is an

@@ -42,9 +42,11 @@ from core.brain import (
     asset_generation_copy,
     asset_request_key,
     clean_user_display_text,
+    classify_cpu_media_request,
     classify_video_intent,
     get_pending_asset_request,
     has_video_edit_attachment,
+    is_cpu_faceswap_request,
     is_photo_overlay_request,
     merge_pending_asset_request,
     needs_asset_clarification,
@@ -58,6 +60,7 @@ from core.config import PROJECT_ROOT, get_config
 from core.db import auth_tokens_collection, app_config_collection, chats_collection, get_db, studio_runs_collection, usage_collection, users_collection
 from core.image_gen import REFERENCE_EDIT_RETRY_MESSAGE
 from core.media_manager import get_media_manager
+from core import hf_connectors
 from core import video_editor as massive_storage
 from core.photo_enhance import (
     REMOVE_BG_MODES,
@@ -6160,6 +6163,10 @@ def _crew_stage_view(plan: dict) -> list:
 
 
 def _crew_public_reply(intent: str, route: str) -> str:
+    if route == "cpu_faceswap":
+        return "The crew is swapping in your target face and keeping the original audio."
+    if route in ("cpu_generate", "cpu_edit"):
+        return "The crew is rendering this generative pass on the CPU worker."
     if intent == "full_replace":
         return "The crew is restaging the photo while keeping the identity you supplied."
     if route in ("modify", "photo_composite") or intent == "modify":
@@ -6273,6 +6280,34 @@ def api_crew_run():
             has_audio="audio" in kinds, use_llm=False,
         )
         plan = massive_storage.build_crew_plan(message, intent=intent, media_kinds=kinds)
+
+        # Explicit face swaps are the one generative exception for uploaded
+        # footage: they run on the authenticated CPU worker, never on a video
+        # generation model, and the original audio track is copied verbatim.
+        if primary and photo_asset and is_cpu_faceswap_request(message):
+            video_path = _crew_local_media_path(primary.get("local_path"))
+            face_path = _crew_local_media_path(photo_asset.get("url"))
+            if not video_path or not face_path:
+                return jsonify({"status": "error",
+                                "message": "The uploaded media could not be read."}), 400
+            with massive_storage.temporary_edit_dir(prefix="vm_cpu_swap_") as work:
+                target = os.path.join(work, "crew_faceswap.mp4")
+                try:
+                    result = massive_storage.cpu_faceswap_video(
+                        video_path, face_path, target)
+                except Exception as exc:
+                    print(f"[CREW] CPU face swap failed: {exc}")
+                    return jsonify({"status": "error",
+                                    "message": "The face swap could not be completed."}), 502
+                rec = get_media_manager(user_id).save_video(
+                    result["path"], prompt=message, provider="ValleyMindCPU",
+                    chat_id=str(request.form.get("chat_id") or "studio"))
+            return jsonify({
+                "status": "success", "video_url": rec["local_path"] if rec else "",
+                "intent": intent["intent"], "route": "cpu_faceswap",
+                "crew": _crew_stage_view(plan), "audio": "copied",
+                "reply": _crew_public_reply(intent["intent"], "cpu_faceswap"),
+            })
 
         if primary and intent["intent"] in ("modify", "full_replace"):
             instruction = message or "Polish this clip naturally."
@@ -6459,6 +6494,148 @@ def api_editing_photo():
                 "final_video": image_url, "operations": composite["operations"]},
         "intent": "modify", "route": "photo_composite",
         "image_url": image_url,
+    })
+
+
+@app.route("/api/cpu-studio/health", methods=["GET"])
+def api_cpu_studio_health():
+    """Report the lightweight CPU worker's status and lazy-loaded models."""
+    try:
+        return jsonify({"status": "success", "worker": hf_connectors.cpu_studio_url(),
+                        "info": hf_connectors.cpu_health()})
+    except Exception as exc:
+        print(f"[CPU STUDIO] health failed: {exc}")
+        return jsonify({"status": "error", "message": "The CPU worker is unavailable."}), 502
+
+
+@app.route("/api/cpu-studio/generate", methods=["POST"])
+def api_cpu_studio_generate():
+    """Text-to-image on the 16 GB CPU worker (no GPU provider credits used)."""
+    user_id, error = _require_login()
+    if error:
+        return error
+    data = request.get_json(silent=True) or {}
+    prompt = str(data.get("prompt") or "").strip()
+    if not prompt:
+        return jsonify({"status": "error", "message": "Describe the image to create."}), 400
+    try:
+        width = max(256, min(1536, int(data.get("width") or 768)))
+        height = max(256, min(1536, int(data.get("height") or 768)))
+        steps = int(data.get("steps") or 5)
+    except (TypeError, ValueError):
+        return jsonify({"status": "error", "message": "Invalid image dimensions."}), 400
+
+    with massive_storage.temporary_edit_dir(prefix="vm_cpu_generate_") as work:
+        target = os.path.join(work, "cpu_image.png")
+        try:
+            result = massive_storage.cpu_generate_image(
+                prompt, target, size=(width, height), steps=steps)
+        except Exception as exc:
+            print(f"[CPU STUDIO] generation failed: {exc}")
+            return jsonify({"status": "error",
+                            "message": "The image could not be generated right now."}), 502
+        rec = get_media_manager(user_id).save_image(
+            result["path"], prompt=prompt, provider="ValleyMindCPU",
+            chat_id=str(data.get("chat_id") or "studio"))
+    return jsonify({
+        "status": "success", "image_url": rec["local_path"] if rec else "",
+        "route": "cpu_generate", "intent": "create",
+        "crew": _crew_stage_view(massive_storage.build_crew_plan(prompt)),
+        "reply": _crew_public_reply("create", "cpu_generate"),
+    })
+
+
+@app.route("/api/cpu-studio/edit", methods=["POST"])
+def api_cpu_studio_edit():
+    """Generative whole-photo I2I restage on the CPU worker."""
+    user_id, error = _require_login()
+    if error:
+        return error
+    prompt = str(request.form.get("prompt") or request.form.get("instruction") or "").strip()
+    if not prompt:
+        return jsonify({"status": "error", "message": "Describe the photo edit."}), 400
+    upload = request.files.get("image") or request.files.get("photo")
+    if upload is None:
+        for candidate in request.files.getlist("media"):
+            if candidate and _asset_kind(candidate.mimetype or "", candidate.filename) == "image":
+                upload = candidate
+                break
+    if upload is None or not upload.filename:
+        return jsonify({"status": "error", "message": "Attach the photo to restage."}), 400
+    try:
+        strength = float(request.form.get("strength") or 0.65)
+        steps = int(request.form.get("steps") or 5)
+    except (TypeError, ValueError):
+        return jsonify({"status": "error", "message": "Invalid edit settings."}), 400
+
+    with massive_storage.temporary_edit_dir(prefix="vm_cpu_edit_") as work:
+        suffix = os.path.splitext(upload.filename)[1][:8] or ".png"
+        source = os.path.join(work, "source" + suffix)
+        upload.save(source)
+        target = os.path.join(work, "cpu_edit.png")
+        try:
+            result = massive_storage.cpu_edit_image(
+                prompt, source, target, strength=strength, steps=steps)
+        except Exception as exc:
+            print(f"[CPU STUDIO] edit failed: {exc}")
+            return jsonify({"status": "error",
+                            "message": "The photo could not be restaged right now."}), 502
+        rec = get_media_manager(user_id).save_image(
+            result["path"], prompt=prompt, provider="ValleyMindCPU",
+            chat_id=str(request.form.get("chat_id") or "studio"))
+    return jsonify({
+        "status": "success", "image_url": rec["local_path"] if rec else "",
+        "route": "cpu_edit", "intent": "full_replace",
+        "crew": _crew_stage_view(massive_storage.build_crew_plan(
+            prompt, intent={"intent": "full_replace"}, media_kinds=["image"])),
+        "reply": _crew_public_reply("full_replace", "cpu_edit"),
+    })
+
+
+@app.route("/api/cpu-studio/faceswap", methods=["POST"])
+def api_cpu_studio_faceswap():
+    """CPU face swap onto uploaded footage with the source audio preserved."""
+    user_id, error = _require_login()
+    if error:
+        return error
+    note = str(request.form.get("message") or request.form.get("instruction") or "Swap the face").strip()
+    upload_video = request.files.get("video")
+    face = request.files.get("face") or request.files.get("photo")
+    if upload_video is None:
+        for candidate in request.files.getlist("media"):
+            if candidate and _asset_kind(candidate.mimetype or "", candidate.filename) == "video":
+                upload_video = candidate
+                break
+    if face is None:
+        for candidate in request.files.getlist("media"):
+            if candidate and _asset_kind(candidate.mimetype or "", candidate.filename) == "image":
+                face = candidate
+                break
+    if upload_video is None or face is None or not upload_video.filename or not face.filename:
+        return jsonify({"status": "error",
+                        "message": "Attach a video and the target face photo."}), 400
+
+    with massive_storage.temporary_edit_dir(prefix="vm_cpu_faceswap_") as work:
+        video_path = os.path.join(work, "source.mp4")
+        face_path = os.path.join(work, "target_face.png")
+        upload_video.save(video_path)
+        face.save(face_path)
+        target = os.path.join(work, "faceswap.mp4")
+        try:
+            result = massive_storage.cpu_faceswap_video(video_path, face_path, target)
+        except Exception as exc:
+            print(f"[CPU STUDIO] face swap failed: {exc}")
+            return jsonify({"status": "error",
+                            "message": "The face swap could not be completed."}), 502
+        rec = get_media_manager(user_id).save_video(
+            result["path"], prompt=note, provider="ValleyMindCPU",
+            chat_id=str(request.form.get("chat_id") or "studio"))
+    return jsonify({
+        "status": "success", "video_url": rec["local_path"] if rec else "",
+        "route": "cpu_faceswap", "intent": "modify", "audio": "copied",
+        "crew": _crew_stage_view(massive_storage.build_crew_plan(
+            note, intent={"intent": "modify"}, media_kinds=["video", "image"])),
+        "reply": _crew_public_reply("modify", "cpu_faceswap"),
     })
 
 

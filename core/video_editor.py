@@ -1037,6 +1037,12 @@ def build_crew_plan(
         operations.append("royalty-free-music")
     if re.search(r"\b(stickers?|emojis?|overlays?|captions?|subtitles?|titles?|texts?)\b", text, re.I):
         operations.append("local-overlay")
+    try:
+        from core.brain import is_cpu_faceswap_request
+        if is_cpu_faceswap_request(text):
+            operations.append("cpu-faceswap")
+    except Exception:
+        pass
     if clip_trim_window(30.0):
         operations.append("semantic-trim")
     return {
@@ -1244,3 +1250,81 @@ def edit_photo_composite(
     finally:
         if ctx is not None:
             ctx.cleanup()
+
+
+# ── CPU Studio worker seam ─────────────────────────────────────────────────
+# Generative work that Pillow/FFmpeg cannot do goes to the lightweight
+# Hugging Face CPU Space. Everything additive (stickers, emojis, captions,
+# cutaways, trims, music ducking) stays in the deterministic engine above.
+CPU_STUDIO_ROUTES = ("cpu_generate", "cpu_edit", "cpu_faceswap")
+
+
+def _write_output(data: bytes, output_path: str) -> dict:
+    target = os.path.abspath(output_path)
+    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+    with open(target, "wb") as handle:
+        handle.write(data)
+    return {"path": target, "bytes": len(data)}
+
+
+def cpu_generate_image(prompt: str, output_path: str, *,
+                       size: tuple[int, int] = (768, 768), steps: int = 5) -> dict:
+    """Synthesise a still image on the CPU worker and save it locally."""
+    from core import hf_connectors
+    result = _write_output(
+        hf_connectors.cpu_generate(prompt, size=size, steps=steps), output_path)
+    result.update({"route": "cpu_generate", "prompt": prompt})
+    return result
+
+
+def cpu_edit_image(prompt: str, source_path: str, output_path: str, *,
+                   strength: float = 0.65, steps: int = 5) -> dict:
+    """Whole-photo generative restage through the CPU I2I pipeline."""
+    from core import hf_connectors
+    with open(source_path, "rb") as handle:
+        original = handle.read()
+    result = _write_output(
+        hf_connectors.cpu_edit_image(
+            prompt, original, strength=strength, steps=steps), output_path)
+    result.update({"route": "cpu_edit", "prompt": prompt})
+    return result
+
+
+def cpu_faceswap_video(video_path: str, face_path: str, output_path: str, *,
+                       fps: int = 12, max_frames: int = 600) -> dict:
+    """Swap the target face onto uploaded video frames, keeping its audio."""
+    from core import hf_connectors
+    with open(video_path, "rb") as handle:
+        video = handle.read()
+    with open(face_path, "rb") as handle:
+        face = handle.read()
+    result = _write_output(
+        hf_connectors.cpu_faceswap_video(
+            video, face, fps=fps, max_frames=max_frames), output_path)
+    result.update({"route": "cpu_faceswap", "audio": "copied"})
+    return result
+
+
+def run_cpu_studio(message: str, *, output_path: str,
+                   video_path: str | None = None, face_path: str | None = None,
+                   route: str | None = None) -> dict:
+    """Semantic dispatcher shared by Studio and Main Chat.
+
+    The route defaults to the brain's attachment-aware decision; callers may
+    pass an explicit route for their own dedicated API endpoints.
+    """
+    if route is None:
+        from core.brain import classify_cpu_media_request
+        route = str(classify_cpu_media_request(
+            message, has_video=bool(video_path), has_image=bool(face_path))["route"])
+    if route not in CPU_STUDIO_ROUTES:
+        raise ValueError("That request stays in the deterministic editor.")
+    if route == "cpu_generate":
+        return cpu_generate_image(message, output_path)
+    if route == "cpu_edit":
+        if not face_path:
+            raise ValueError("A target photo is required for a generative edit.")
+        return cpu_edit_image(message, face_path, output_path)
+    if not video_path or not face_path:
+        raise ValueError("Face swapping needs both a video and a target face photo.")
+    return cpu_faceswap_video(video_path, face_path, output_path)

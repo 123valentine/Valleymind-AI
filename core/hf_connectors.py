@@ -362,3 +362,152 @@ def space_media(
                 os.unlink(temp_path)
             except OSError:
                 pass
+
+
+# ── Lightweight 16 GB CPU Studio Space ─────────────────────────────────────
+# This worker is deliberately separate from the GPU Router/Space chain: it
+# handles local-style synthesis (LCM text/image) and explicit face swaps, while
+# stickers/captions/cutaways stay in the deterministic Pillow/FFmpeg engine.
+HF_CPU_STUDIO_URL = os.getenv(
+    "HF_CPU_STUDIO_URL",
+    "https://valentineegbujie-comfy-video-server.hf.space",
+).rstrip("/")
+HF_CPU_IMAGE_MODEL = "OpenVINO/LCM_Dreamshaper_v7-fp16-ov"
+HF_CPU_FACE_MODEL = "buffalo_l"
+HF_CPU_SWAPPER_MODEL = "inswapper_128.onnx"
+
+
+def cpu_studio_url() -> str:
+    """Current CPU worker base URL (env override wins for local/staging)."""
+    return str(os.getenv("HF_CPU_STUDIO_URL") or HF_CPU_STUDIO_URL).rstrip("/")
+
+
+def cpu_headers() -> dict[str, str]:
+    """Bearer auth headers; the Space rejects generation calls without a token."""
+    token = hf_token()
+    headers = {"Accept": "application/json, image/png, video/mp4"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def cpu_studio_enabled() -> bool:
+    """True when a token is available and the worker has not been disabled."""
+    disabled = os.getenv("HF_CPU_STUDIO_DISABLED", "").strip().lower()
+    return bool(cpu_studio_url()) and bool(hf_token()) and disabled not in ("1", "true", "yes")
+
+
+def _cpu_timeout(default: int) -> int:
+    try:
+        return max(30, int(os.getenv("HF_CPU_STUDIO_TIMEOUT", str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _cpu_post(path: str, *, files=None, data=None, timeout: int = 300) -> requests.Response:
+    response = requests.post(
+        f"{cpu_studio_url()}{path}",
+        headers=cpu_headers(), files=files, data=data,
+        timeout=_cpu_timeout(timeout),
+    )
+    if response.status_code != 200:
+        try:
+            detail = str((response.json() or {}).get("detail") or "")
+        except Exception:
+            detail = str(getattr(response, "text", ""))[:200]
+        raise RuntimeError(f"CPU Studio HTTP {response.status_code}: {detail[:200]}")
+    return response
+
+
+def _cpu_media(response: requests.Response, *, kind: str) -> bytes:
+    payload = response.content or b""
+    if not payload:
+        raise RuntimeError(f"CPU Studio returned no {kind}")
+    content_type = str(response.headers.get("content-type") or "").lower()
+    if "json" in content_type:
+        try:
+            detail = str((response.json() or {}).get("detail") or "CPU Studio request failed")
+        except Exception:
+            detail = "CPU Studio request failed"
+        raise RuntimeError(detail[:200])
+    if kind == "image" and not payload.startswith(b"\x89PNG"):
+        raise RuntimeError("CPU Studio returned an image that could not be decoded")
+    if kind == "video" and b"ftyp" not in payload[:32]:
+        raise RuntimeError("CPU Studio returned a video that could not be decoded")
+    return payload
+
+
+def cpu_health(timeout: int = 30) -> dict[str, Any]:
+    """Public readiness probe; never requires the bearer token."""
+    response = requests.get(
+        f"{cpu_studio_url()}/health", timeout=_cpu_timeout(timeout))
+    if response.status_code != 200:
+        raise RuntimeError(f"CPU Studio health HTTP {response.status_code}")
+    payload = response.json()
+    return payload if isinstance(payload, dict) else {}
+
+
+def _lcm_steps(steps: int | None) -> int:
+    try:
+        return max(4, min(6, int(steps or 5)))
+    except (TypeError, ValueError):
+        return 5
+
+
+def cpu_generate(
+    prompt: str, size: tuple[int, int] = (768, 768),
+    steps: int | None = None, timeout: int = 300,
+) -> bytes:
+    """Text-to-image on the OpenVINO LCM CPU pipeline. Returns PNG bytes."""
+    text = str(prompt or "").strip()
+    if not text:
+        raise RuntimeError("A prompt is required for CPU image generation")
+    response = _cpu_post("/cpu_generate", data={
+        "prompt": text,
+        "width": str(max(256, min(1536, int(size[0])))),
+        "height": str(max(256, min(1536, int(size[1])))),
+        "steps": str(_lcm_steps(steps)),
+    }, timeout=timeout)
+    return _cpu_media(response, kind="image")
+
+
+def cpu_generate_image(*args, **kwargs) -> bytes:
+    """Descriptive alias for :func:`cpu_generate`."""
+    return cpu_generate(*args, **kwargs)
+
+
+def cpu_edit_image(
+    prompt: str, image_bytes: bytes, *, size: tuple[int, int] | None = None,
+    strength: float = 0.65, steps: int | None = None, timeout: int = 300,
+) -> bytes:
+    """Generative image-to-image edit on the CPU worker. Returns PNG bytes."""
+    text = str(prompt or "").strip()
+    if not text or not image_bytes:
+        raise RuntimeError("CPU image editing needs both a photo and a prompt")
+    data = {
+        "prompt": text,
+        "strength": str(max(0.05, min(1.0, float(strength)))),
+        "steps": str(_lcm_steps(steps)),
+    }
+    if size:
+        data["width"] = str(int(size[0]))
+        data["height"] = str(int(size[1]))
+    response = _cpu_post(
+        "/cpu_edit_image", files={"image": ("source.png", image_bytes, "image/png")},
+        data=data, timeout=timeout)
+    return _cpu_media(response, kind="image")
+
+
+def cpu_faceswap_video(
+    video_bytes: bytes, face_bytes: bytes, *, fps: int = 12,
+    max_frames: int = 600, timeout: int = 600,
+) -> bytes:
+    """Swap the target face onto video frames. Returns MP4 bytes with audio."""
+    if not video_bytes or not face_bytes:
+        raise RuntimeError("Face swapping needs both a video and a target face photo")
+    response = _cpu_post("/cpu_faceswap_video", files={
+        "video": ("source.mp4", video_bytes, "video/mp4"),
+        "face": ("face.png", face_bytes, "image/png"),
+    }, data={"fps": str(max(4, min(24, int(fps)))),
+             "max_frames": str(max(1, int(max_frames)))}, timeout=timeout)
+    return _cpu_media(response, kind="video")

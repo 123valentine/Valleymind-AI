@@ -1,0 +1,38 @@
+name: Sync CPU Studio to Hugging Face Space
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'hf_cpu_studio/**'
+      - '.github/workflows/sync_hf_space.yml'
+  workflow_dispatch:
+
+jobs:
+  sync-space:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout GitHub repository
+        uses: actions/checkout@v4
+
+      - name: Publish hf_cpu_studio/ as the Space root
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HF_TOKEN}" ]; then
+            echo "HF_TOKEN secret is required to deploy the Space." >&2
+            exit 1
+          fi
+          SPACE_DIR="$(mktemp -d)"
+          trap 'rm -rf "${SPACE_DIR}"' EXIT
+          cp -a hf_cpu_studio/. "${SPACE_DIR}/"
+          cd "${SPACE_DIR}"
+          git init -b main
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Deploy CPU Studio worker from ${GITHUB_REPOSITORY}@${GITHUB_SHA}"
+          # A fresh, single-commit history replaces every old ComfyUI file and
+          # triggers a Hugging Face Docker rebuild on each GitHub push.
+          git push --force "https://ValentineEgbujie:${HF_TOKEN}@huggingface.co/spaces/ValentineEgbujie/comfy-video-server" HEAD:main
