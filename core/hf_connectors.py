@@ -370,7 +370,7 @@ def space_media(
 # stickers/captions/cutaways stay in the deterministic Pillow/FFmpeg engine.
 HF_CPU_STUDIO_URL = os.getenv(
     "HF_CPU_STUDIO_URL",
-    "https://valentineegbujie-comfy-video-server.hf.space",
+    "https://valentineegbujie-valleymindai.hf.space",
 ).rstrip("/")
 HF_CPU_IMAGE_MODEL = "OpenVINO/LCM_Dreamshaper_v7-fp16-ov"
 HF_CPU_FACE_MODEL = "buffalo_l"

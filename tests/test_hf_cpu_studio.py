@@ -80,9 +80,16 @@ def test_workflow_force_pushes_the_worker_directory_to_the_space():
     assert "'.github/workflows/sync_hf_space.yml'" in workflow
     assert "${{ secrets.HF_TOKEN }}" in workflow
     assert "https://ValentineEgbujie:${HF_TOKEN}@huggingface.co/spaces/" in workflow
-    assert "ValentineEgbujie/comfy-video-server" in workflow
+    assert "ValentineEgbujie/valleymindai" in workflow
+    assert "comfy-video-server" not in workflow
     assert "git push --force" in workflow
     assert "git init" in workflow
+
+
+def test_connector_default_points_to_valleymindai():
+    connector = (ROOT / "core" / "hf_connectors.py").read_text(encoding="utf-8")
+    assert "https://valentineegbujie-valleymindai.hf.space" in connector
+    assert "https://valentineegbujie-comfy-video-server.hf.space" not in connector
 
 
 def test_connector_gate_requires_a_token_but_allows_an_opt_out():
