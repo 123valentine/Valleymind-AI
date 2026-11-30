@@ -97,6 +97,22 @@ function fakeApiFetch(url, opts) {
       local_path: '/static/media/users/u/images/mine.png'
     }];
   }
+  if (u.indexOf('/api/crew/classify') >= 0) {
+    data = {
+      status: 'success', intent: 'modify', confidence: 0.91, brief: 'polish this photo',
+      crew: { angelina: { persona: 'Angelina' }, marcus: { persona: 'Marcus' }, elena: { persona: 'Elena' } }
+    };
+  }
+  if (u.indexOf('/api/editing/photo') >= 0) {
+    data = {
+      status: 'success', intent: 'modify', route: 'photo_composite',
+      job: {
+        job_id: '', status: 'done',
+        final_image: '/static/media/users/u/images/photo-final.png',
+        operations: ['caption']
+      }
+    };
+  }
   if (u.indexOf('/api/editing/run') >= 0) {
     data = { status: 'success', job: { job_id: 'job-chat-1', status: 'queued' } };
   }
@@ -166,6 +182,7 @@ async function runTests() {
       'isConfirmation', 'isDetailed', 'isConcrete', 'autoEdit', 'normalizePlacement',
       'setPlacement', 'selectSticker', 'refreshStickers', 'uploadStickers',
       'openStickerPicker', 'buildFormData', 'resultCardHtml', 'start', 'poll',
+      'classify', 'startPhoto',
       'download', 'regenerate', 'reset']
       .every(function (k) { return typeof API[k] !== 'undefined'; }));
 
@@ -174,13 +191,50 @@ async function runTests() {
     'data-ws="editing"', 'vmWsPanelEditing', 'id="meRoot"', '.me-root',
     'me-timeline', 'me-playhead', 'Properties - Velocity', 'Beat Sync',
     'VIDEO/AUDIO/FX/STICKERS', 'me-sidebar', 'me-composer-dock',
-    'massive_editing.js?v=7', 'settings.js?v=23'
+    'massive_editing.js?v=7', 'settings.js?v=23',
+    'massive_editing.js?v=8', 'settings.js?v=24'
   ];
   forbidden.forEach(function (marker) {
     check('manual workspace marker removed: ' + marker, html.indexOf(marker) < 0);
   });
   check('script versions are bumped',
-    html.indexOf('settings.js?v=24') >= 0 && html.indexOf('massive_editing.js?v=8') >= 0);
+    html.indexOf('settings.js?v=25') >= 0 && html.indexOf('massive_editing.js?v=9') >= 0);
+
+  // ── Unified Studio crew workspace ────────────────────────────────────────────
+  const crew = win.VM_CREW_MEMBERS || [];
+  check('settings shares one crew vocabulary across both surfaces',
+    crew.length === 3 &&
+    ['angelina', 'marcus', 'elena'].every(function (key) {
+      return crew.some(function (member) { return member.key === key; });
+    }) &&
+    win.VM_CREW_HOLD_SECONDS === 5 &&
+    Array.isArray(win.VM_CREW_INTENTS) &&
+    ['create', 'modify', 'full_replace'].every(function (intent) {
+      return win.VM_CREW_INTENTS.indexOf(intent) >= 0;
+    }), crew);
+  check('Studio restores the full Angelina/Marcus/Elena crew header',
+    html.indexOf('id="studioCrewHeader"') >= 0 &&
+    html.indexOf('Your Studio crew') >= 0 &&
+    html.indexOf('Angelina writes the beat, Marcus maps the camera, Elena holds and stitches') >= 0);
+  const stageBlock = html.slice(html.indexOf('var STUDIO_STAGES'),
+    html.indexOf('var studioState'));
+  check('Studio still renders three stage cards',
+    ['Angelina', 'Marcus', 'Elena'].every(function (name) { return stageBlock.indexOf(name) >= 0; }) &&
+    stageBlock.indexOf('five-second holds, stitch, pacing') >= 0, stageBlock);
+  check('Studio supports new creation and photo/video upload',
+    html.indexOf('id="studioVideoInput"') >= 0 &&
+    html.indexOf('id="studioPhotoInput"') >= 0 &&
+    html.indexOf('id="studioJoinInput"') >= 0 &&
+    html.indexOf('Upload photo') >= 0 &&
+    html.indexOf('function initStudioPhotoUpload()') >= 0);
+  check('Studio uploads use the semantic crew bridge',
+    html.indexOf('function studioCrewRun()') >= 0 &&
+    html.indexOf('apiFetch("/api/crew/run"') >= 0 &&
+    html.indexOf('studioUploads.length') >= 0 &&
+    meSrc.indexOf('/api/crew/classify') >= 0);
+  check('Studio crew copy has no mojibake',
+    !/€”|€¦|â”€|â†’|€¢|â–¶|ðŸŽ¬|ðŸŽžï¸/.test(html));
+
   check('openEditing returns the user to chat',
     /function openEditing\(\)\s*\{[^}]*closeStudio\(\);[^}]*focusChatInput\(\);/s.test(html));
   check('legacy VMEditing shim is a no-op',
@@ -504,6 +558,50 @@ async function runTests() {
   check('no provider names leak into user-facing copy',
     !/cloudflare|\br2\b|\bs3\b|boto/i.test(cardHtml + pickerHtml + autoBrief + customBrief),
     cardHtml + pickerHtml);
+
+  // ── Semantic classification and Studio result host ──────────────────────────
+  const beforeClassify = captured.api.length;
+  const classified = await API.classify('polish this photo',
+    [{ kind: 'image', name: 'portrait.png' }], { useLlm: false });
+  const classifyCall = captured.api.slice(beforeClassify)
+    .find(function (c) { return c.url.indexOf('/api/crew/classify') >= 0; });
+  let classifyPayload = null;
+  try { classifyPayload = JSON.parse(classifyCall && classifyCall.body ? classifyCall.body : 'null'); }
+  catch (e) {}
+  check('chat bridge classifies intent from attachment presence and meaning',
+    !!classified && classified.intent === 'modify' &&
+    classifyPayload && classifyPayload.has_image === true &&
+    classifyPayload.has_video === false && classifyPayload.use_llm === false,
+    classifyPayload);
+
+  API.reset();
+  const host = byId('studioResults');
+  const hostBefore = host.children.length;
+  const photoPlan = API.prepare('make it pop', [
+    { id: 'crew-photo', kind: 'image', name: 'portrait.png',
+      file: { name: 'portrait.png' }, status: 'ready' }
+  ]);
+  check('natural photo wording arms the local compositor',
+    photoPlan.kind === 'photo' && photoPlan.photoEdit === true, photoPlan);
+  const beforePhoto = captured.api.length;
+  const photoJob = await API.start({ hostId: 'studioResults' });
+  const photoCalls = captured.api.slice(beforePhoto);
+  const photoCall = photoCalls.find(function (c) { return c.url.indexOf('/api/editing/photo') >= 0; });
+  const photoEntries = photoCall && photoCall.body && photoCall.body.entries
+    ? photoCall.body.entries : [];
+  const photoValues = function (key) {
+    return photoEntries.filter(function (e) { return e.key === key; }).map(function (e) { return e.value; });
+  };
+  check('photo edits post to the deterministic compositor with the Studio host',
+    !!photoCall && photoValues('photo').length === 1 &&
+    photoValues('result_host')[0] === 'studioResults' &&
+    photoValues('instruction')[0] === 'make it pop', photoEntries);
+  const photoCard = host.children[host.children.length - 1];
+  const photoCardHtml = decode(photoCard ? photoCard.innerHTML : '');
+  check('photo results reuse the Studio host instead of main chat',
+    !!photoJob && photoJob.final_image === '/static/media/users/u/images/photo-final.png' &&
+    host.children.length === hostBefore + 1 &&
+    photoCardHtml.indexOf('photo-final.png') >= 0, photoCardHtml);
 
   console.log('VM_CHAT_EDIT_TESTS: ' + ok + ' passed, ' + fail + ' failed');
   if (fail) process.exitCode = 1;

@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 from typing import Any
 from urllib.parse import urlparse
@@ -874,3 +876,371 @@ def media_duration(path: str) -> float:
         return max(0.0, float(_probe_duration(ffmpeg_exe(), path)[1] or 0.0))
     except Exception:
         return 0.0
+
+
+# ── Unified Studio crew: Angelina → Marcus → Elena ───────────────────────────
+# Creation uses the LTX text-to-video provider for each short scene and FFmpeg
+# for the final hold/stitch. Modification of uploaded media is always
+# deterministic: the uploaded bytes stay in the editing engine and are never
+# handed back to a generative video model.
+
+CREW_PROFILES = {
+    "angelina": {"persona": "Angelina", "role": "Writer — production brief",
+                 "stage": "writing"},
+    "marcus": {"persona": "Marcus", "role": "Director — camera and scene continuations",
+               "stage": "directing"},
+    "elena": {"persona": "Elena", "role": "Editor — five-second holds and stitch",
+              "stage": "storyboard"},
+}
+LTX_CREATION_SPACE = "Lightricks/LTX-2.5"
+CREW_HOLD_SECONDS = 5.0
+_CAMERA_SEQUENCE = (
+    ("wide establishing", "Hold the framing long enough to read the setting."),
+    ("medium push-in", "Continue the subject's motion and wardrobe from the previous shot."),
+    ("close reaction", "Match eyeline and light direction; land on the emotional beat."),
+    ("overhead reveal", "Keep the same location logic while changing the angle."),
+    ("tracking follow", "Carry the last shot's movement into a clean exit."),
+    ("locked-off title", "Let the final frame breathe before the cut."),
+)
+_CREATE_NOUN_RE = re.compile(
+    r"\b(story|scene|trailer|clip|film|movie|video|montage|ad|commercial|"
+    r"from\s+scratch|new\s+piece|shot\s+list)\b", re.IGNORECASE,
+)
+
+
+def clean_creative_brief(message: Any) -> str:
+    """Strip chat transport markers and collapse whitespace for crew prompts."""
+    text = str(message or "")
+    text = re.sub(r"\[VIDEO_ATTACHED:[^\]]*\]", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:2000]
+
+
+def _crew_intent(message: str, intent: Any = None) -> str:
+    if isinstance(intent, dict):
+        value = str(intent.get("intent") or "")
+    else:
+        value = str(intent or "")
+    if value in ("create", "modify", "full_replace"):
+        return value
+    try:
+        from core.brain import classify_video_intent
+        return str(classify_video_intent(message, use_llm=False).get("intent") or "create")
+    except Exception:
+        return "create" if _CREATE_NOUN_RE.search(str(message or "")) else "modify"
+
+
+def angelina_production_brief(
+    message: str, *, intent: Any = None, media_kinds: list | None = None,
+) -> dict:
+    """Angelina's stage: turn the user's request into a usable production brief."""
+    brief = clean_creative_brief(message)
+    resolved = _crew_intent(message, intent)
+    kinds = [str(k).lower() for k in (media_kinds or [])]
+    notes = []
+    if "video" in kinds or "image" in kinds:
+        notes.append("Preserve the uploaded source; do not invent a replacement story.")
+    if resolved == "create":
+        notes.append("Write a compact visual beat sheet with a clear hook and payoff.")
+    elif resolved == "full_replace":
+        notes.append("Restage the subject completely while stating exactly what stays identical.")
+    else:
+        notes.append("Describe only the requested changes to the existing media.")
+    if not brief:
+        brief = "A short, polished ValleyMind creative piece."
+    return {
+        "persona": CREW_PROFILES["angelina"]["persona"],
+        "stage": CREW_PROFILES["angelina"]["stage"],
+        "brief": brief,
+        "intent": resolved,
+        "notes": notes,
+        "media_kinds": kinds,
+    }
+
+
+def marcus_continuations(
+    brief: str, *, scene_count: int = 3, hold_seconds: float = CREW_HOLD_SECONDS,
+) -> list[dict]:
+    """Marcus's stage: camera/scene continuations with explicit linking notes."""
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", str(brief or ""))
+                 if s.strip()]
+    shots: list[dict] = []
+    count = max(1, min(6, int(scene_count or 3)))
+    for index in range(count):
+        framing, direction = _CAMERA_SEQUENCE[index % len(_CAMERA_SEQUENCE)]
+        source = sentences[index % len(sentences)] if sentences else "the established subject"
+        continuity = (
+            "Continuity from the previous shot: same subject, wardrobe and light direction."
+            if index else "Establish the subject, location and palette for every later shot."
+        )
+        shots.append({
+            "number": index + 1,
+            "title": f"Shot {index + 1}",
+            "action": source[:240],
+            "framing": framing,
+            "camera": direction,
+            "continuity": continuity,
+            "duration_seconds": float(hold_seconds),
+            "prompt": (
+                f"{source}. {framing}. {direction} {continuity} "
+                f"Single continuous {hold_seconds:g}-second shot, no text overlay."
+            )[:800],
+        })
+    return shots
+
+
+def elena_hold_plan(
+    shots: list[dict], *, hold_seconds: float = CREW_HOLD_SECONDS,
+) -> dict:
+    """Elena's stage: five-second holds joined with a low-memory FFmpeg cut."""
+    clips = []
+    for shot in shots or []:
+        entry = dict(shot) if isinstance(shot, dict) else {"prompt": str(shot)}
+        entry["hold_seconds"] = float(hold_seconds)
+        entry["hold"] = True
+        clips.append(entry)
+    return {
+        "persona": CREW_PROFILES["elena"]["persona"],
+        "stage": CREW_PROFILES["elena"]["stage"],
+        "clip_seconds": float(hold_seconds),
+        "stitch_mode": "hard_cut",
+        "clips": clips,
+    }
+
+
+def build_crew_plan(
+    message: str, *, intent: Any = None, media_kinds: list | None = None,
+    scene_count: int = 3, hold_seconds: float = CREW_HOLD_SECONDS,
+) -> dict:
+    """One plan shared by Studio and Main Chat; no provider names in copy."""
+    angelina = angelina_production_brief(message, intent=intent, media_kinds=media_kinds)
+    resolved = angelina["intent"]
+    if resolved == "create":
+        shots = marcus_continuations(
+            angelina["brief"], scene_count=scene_count, hold_seconds=hold_seconds)
+        elena = elena_hold_plan(shots, hold_seconds=hold_seconds)
+        return {
+            "intent": resolved,
+            "route": "create",
+            "provider_space": LTX_CREATION_SPACE,
+            "stages": [angelina,
+                       {"persona": "Marcus", "stage": "directing", "shots": shots},
+                       elena],
+            "shots": shots,
+            "clips": elena["clips"],
+        }
+    operations = []
+    text = str(message or "")
+    if reaction_queries(text):
+        operations.append("reaction-cutaways")
+    if needs_royalty_free_music(text):
+        operations.append("royalty-free-music")
+    if re.search(r"\b(stickers?|emojis?|overlays?|captions?|subtitles?|titles?|texts?)\b", text, re.I):
+        operations.append("local-overlay")
+    if clip_trim_window(30.0):
+        operations.append("semantic-trim")
+    return {
+        "intent": resolved,
+        "route": "modify",
+        "no_generative_video": True,
+        "no_generative_overlay": True,
+        "stages": [angelina,
+                   {"persona": "Marcus", "stage": "directing",
+                    "notes": ["Preserve the uploaded frames.",
+                              "Place changes on dialogue pauses and visual beats."]},
+                   {"persona": "Elena", "stage": "storyboard",
+                    "operations": operations, "duck_db": -20.0}],
+        "operations": operations,
+        "duck_db": -20.0,
+    }
+
+
+def _hold_clip(src: str, dest: str, seconds: float = CREW_HOLD_SECONDS) -> bool:
+    """Pad or trim one generated clip to an exact hold length for the stitch."""
+    from core.video_assembly import ffmpeg_exe
+    exe = ffmpeg_exe()
+    if not exe:
+        return False
+    duration = media_duration(src)
+    filt = ("fps=24,scale=1280:720:force_original_aspect_ratio=decrease,"
+            "pad=1280:720:(ow-iw)/2:(oh-ih)/2")
+    if duration < seconds:
+        filt += f",tpad=stop_mode=clone:stop_duration={seconds - duration:.3f}"
+    cmd = [exe, "-y", "-loglevel", "error", "-i", src, "-vf", filt,
+           "-t", f"{float(seconds):.3f}", "-an", "-c:v", "libx264",
+           "-preset", "veryfast", "-pix_fmt", "yuv420p", dest]
+    try:
+        return subprocess.run(cmd, timeout=180, capture_output=True).returncode == 0
+    except Exception as exc:
+        print(f"[CREW] hold failed: {exc}")
+        return False
+
+
+def run_crew_create(
+    message: str, output_path: str, *, dispatcher=None, intent: Any = None,
+    scene_count: int = 3, hold_seconds: float = CREW_HOLD_SECONDS,
+    on_progress=None,
+) -> dict:
+    """Generate short LTX shots, hold each to ~5s, then stitch with FFmpeg.
+
+    Every downloaded clip lives only in a TemporaryDirectory. The final file is
+    copied to ``output_path`` before cleanup, so Render never accumulates JIT
+    media. Tests inject a fake dispatcher and never touch a real provider.
+    """
+    from core import video_assembly
+    plan = build_crew_plan(
+        message, intent=intent, media_kinds=[], scene_count=scene_count,
+        hold_seconds=hold_seconds,
+    )
+    if plan["route"] != "create":
+        raise ValueError("run_crew_create requires a creation request")
+    if dispatcher is None:
+        from core.video_dispatcher import get_video_dispatcher
+        dispatcher = get_video_dispatcher()
+    with temporary_edit_dir(prefix="vm_crew_") as work:
+        held: list[str] = []
+        for index, shot in enumerate(plan["shots"], start=1):
+            if on_progress:
+                on_progress({"stage": "generating", "shot": index,
+                             "total": len(plan["shots"])})
+            task = dispatcher.generate(
+                shot["prompt"], duration_seconds=hold_seconds,
+                preferred_provider=LTX_CREATION_SPACE,
+            )
+            url = str(getattr(task, "video_url", "") or "")
+            if not url:
+                raise RuntimeError(f"Shot {index} did not produce a clip")
+            raw = os.path.join(work, f"shot_{index}_raw.mp4")
+            candidate = url
+            if candidate.startswith("/static/"):
+                from core.config import PROJECT_ROOT
+                candidate = str(PROJECT_ROOT / candidate.lstrip("/"))
+            if os.path.isabs(candidate) and os.path.exists(candidate):
+                shutil.copy(candidate, raw)
+            elif not _download_asset(url, raw):
+                raise RuntimeError(f"Shot {index} could not be saved")
+            held_path = os.path.join(work, f"shot_{index}_hold.mp4")
+            if not _hold_clip(raw, held_path, hold_seconds):
+                shutil.copy(raw, held_path)
+            held.append(held_path)
+        joined = os.path.join(work, "crew_final.mp4")
+        if len(held) == 1:
+            shutil.copy(held[0], joined)
+        else:
+            ok, error = video_assembly.assemble(held, joined, "hard_cut")
+            if not ok:
+                raise RuntimeError(error or "The crew could not join the shots")
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
+        shutil.copy(joined, output_path)
+    return {"plan": plan, "output_path": output_path, "provider_space": LTX_CREATION_SPACE}
+
+
+def plan_crew_modification(
+    message: str, *, intent: Any = None, media_kinds: list | None = None,
+) -> dict:
+    """Return the deterministic modification plan used for uploaded media."""
+    return build_crew_plan(message, intent=intent, media_kinds=media_kinds or ["video"])
+
+
+def edit_photo_composite(
+    photo_path: str, instruction: str, *, out_path: str | None = None,
+    work_dir: str | None = None, sticker_path: str | None = None,
+    placement: str = "br", caption: str = "",
+) -> dict:
+    """Deterministic Pillow composition for uploaded photos.
+
+    Overlays, stickers, emojis and captions never reach an image-generation
+    model. If ``work_dir`` is omitted a self-cleaning TemporaryDirectory owns
+    the intermediate image; ``out_path`` receives the finished composite.
+    """
+    from PIL import Image, ImageDraw, ImageFont
+    instruction = str(instruction or "")
+    supplied = caption or ""
+    if not supplied:
+        match = re.search(r'(?:caption|title|text)\s*:\s*["“]?([^"”\n]{1,120})', instruction, re.I)
+        if match:
+            supplied = match.group(1).strip()
+    operations: list[str] = []
+    ctx = None
+    temporary_output = ""
+    if work_dir:
+        root = work_dir
+        os.makedirs(root, exist_ok=True)
+    else:
+        ctx = temporary_edit_dir(prefix="vm_photo_")
+        root = ctx.name
+    try:
+        with Image.open(photo_path) as source:
+            image = source.convert("RGBA")
+        if re.search(r"\b(?:bright|brighter|enhance|pop|glow)\b", instruction, re.I):
+            from PIL import ImageEnhance
+            image = ImageEnhance.Brightness(image).enhance(1.08)
+            image = ImageEnhance.Contrast(image).enhance(1.06)
+            operations.append("brightness+contrast")
+        if sticker_path and os.path.exists(sticker_path):
+            with Image.open(sticker_path) as sticker_src:
+                sticker = sticker_src.convert("RGBA")
+            max_w, max_h = int(image.width * 0.28), int(image.height * 0.28)
+            ratio = min(max_w / max(1, sticker.width), max_h / max(1, sticker.height), 1.0)
+            sticker = sticker.resize((max(1, int(sticker.width * ratio)),
+                                      max(1, int(sticker.height * ratio))))
+            pos = normalize_sticker_position(placement)
+            margin = 24
+            if pos == "tl":
+                x, y = margin, margin
+            elif pos == "tr":
+                x, y = image.width - sticker.width - margin, margin
+            elif pos == "bl":
+                x, y = margin, image.height - sticker.height - margin
+            elif pos == "center":
+                x = (image.width - sticker.width) // 2
+                y = (image.height - sticker.height) // 2
+            else:
+                x, y = image.width - sticker.width - margin, image.height - sticker.height - margin
+            x = max(0, min(image.width - sticker.width, x))
+            y = max(0, min(image.height - sticker.height, y))
+            image.alpha_composite(sticker, (x, y))
+            operations.append("sticker")
+        if supplied:
+            layer = Image.new("RGBA", image.size, (0, 0, 0, 0))
+            draw = ImageDraw.Draw(layer)
+            try:
+                font = ImageFont.truetype("arial.ttf", max(18, image.height // 16))
+            except OSError:
+                font = ImageFont.load_default()
+            text = supplied[:120]
+            box = draw.textbbox((0, 0), text, font=font)
+            tw, th = box[2] - box[0], box[3] - box[1]
+            margin = max(8, image.height // 40)
+            x = max(margin, (image.width - tw) // 2)
+            y = max(margin, image.height - th - margin * 2)
+            draw.rectangle((x - margin, y - margin, x + tw + margin, y + th + margin),
+                           fill=(0, 0, 0, 150))
+            draw.text((x, y), text, font=font, fill=(255, 255, 255, 255))
+            image = Image.alpha_composite(image, layer)
+            operations.append("caption")
+        target = out_path
+        if not target:
+            # Without a supplied workspace, intermediates self-clean but the
+            # finished composite must survive for the caller to save it.
+            if work_dir:
+                target = os.path.join(root, "photo_composite.png")
+            else:
+                handle, target = tempfile.mkstemp(
+                    prefix="vm_photo_out_", suffix=".png")
+                os.close(handle)
+                temporary_output = target
+        os.makedirs(os.path.dirname(os.path.abspath(target)) or ".", exist_ok=True)
+        image.convert("RGB").save(target)
+        return {"path": target, "caption": supplied, "placement": normalize_sticker_position(placement),
+                "operations": operations, "size": list(image.size)}
+    except Exception:
+        if temporary_output:
+            try:
+                os.remove(temporary_output)
+            except OSError:
+                pass
+        raise
+    finally:
+        if ctx is not None:
+            ctx.cleanup()

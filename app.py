@@ -42,8 +42,10 @@ from core.brain import (
     asset_generation_copy,
     asset_request_key,
     clean_user_display_text,
+    classify_video_intent,
     get_pending_asset_request,
     has_video_edit_attachment,
+    is_photo_overlay_request,
     merge_pending_asset_request,
     needs_asset_clarification,
     needs_reference_edit_clarification,
@@ -2548,7 +2550,16 @@ def chat():
         attachments = _request_attachments(data, image_data)
         context = str(data.get("context") or "").strip()
         confirm_generation = bool(data.get("confirm_generation"))
-        reference_image = _chat_reference_image(message, image_data)
+        attached_video_for_intent = has_video_edit_attachment(message)
+        attached_kinds = {str(a.get("type") or "") for a in attachments if isinstance(a, dict)}
+        crew_intent = classify_video_intent(
+            message,
+            has_video=attached_video_for_intent or "video" in attached_kinds,
+            has_image=bool(image_data) or "image" in attached_kinds,
+            has_audio="audio" in attached_kinds,
+            history=_asset_chat_history(user_id, chat_id),
+        )
+        reference_image = _chat_reference_image(message, image_data, crew_intent)
         source = str(data.get("source") or "").strip() or None
         persona = normalize_persona(data.get("persona"))
         dedup_id = str(data.get("_vm_dedup_id", "")).strip()
@@ -2758,13 +2769,19 @@ def _image_reply_copy(message: str, image_url: str, revised_prompt: str = "", re
     return _privacy_guard("\n\n".join(part for part in parts if part))
 
 
-def _chat_reference_image(message: str, image_data: str):
-    """Treat a chat attachment as an identity reference when edit intent is clear.
+def _chat_reference_image(message: str, image_data: str, intent_result=None):
+    """Treat a chat attachment as an identity reference only for a full restage.
 
-    The original uploaded bytes/data URI are handed straight to the HF image
-    editor; no vision description or hosted copy is substituted for them.
+    Overlays, captions and small refinements are composed locally. A full
+    outfit/background/identity replacement may use the image editor, but the
+    original uploaded bytes/data URI are handed straight through — no vision
+    description or hosted copy is substituted for them.
     """
-    if not image_data or not wants_reference_image_edit(message, True):
+    if not image_data or is_photo_overlay_request(message):
+        return None
+    if intent_result is not None and str(intent_result.get("intent") or "") == "modify":
+        return None
+    if not wants_reference_image_edit(message, True):
         return None
     mime = "image/jpeg"
     head = str(image_data)[:48].lower()
@@ -3885,7 +3902,16 @@ def chat_stream():
         attachments = _request_attachments(data, image_data)
         context = str(data.get("context") or "").strip()
         confirm_generation = bool(data.get("confirm_generation"))
-        reference_image = _chat_reference_image(message, image_data)
+        attached_video_for_intent = has_video_edit_attachment(message)
+        attached_kinds = {str(a.get("type") or "") for a in attachments if isinstance(a, dict)}
+        crew_intent = classify_video_intent(
+            message,
+            has_video=attached_video_for_intent or "video" in attached_kinds,
+            has_image=bool(image_data) or "image" in attached_kinds,
+            has_audio="audio" in attached_kinds,
+            history=_asset_chat_history(user_id, chat_id),
+        )
+        reference_image = _chat_reference_image(message, image_data, crew_intent)
         source = str(data.get("source") or "").strip() or None
         persona = normalize_persona(data.get("persona"))
         dedup_id = str(data.get("_vm_dedup_id", "")).strip()
@@ -6117,6 +6143,323 @@ def api_editing_run():
         sticker_pos=sticker_pos, **job_kwargs)
     sj.launch(job["_id"])
     return jsonify({"status": "success", "job": sj.public_view(sj.get_job(job["_id"]))})
+
+
+def _crew_stage_view(plan: dict) -> list:
+    """Public crew metadata. Provider/model names stay out of user-facing copy."""
+    out = []
+    for stage in (plan or {}).get("stages") or []:
+        if not isinstance(stage, dict):
+            continue
+        out.append({
+            "persona": stage.get("persona", ""),
+            "stage": stage.get("stage", ""),
+            "status": "planned",
+        })
+    return out
+
+
+def _crew_public_reply(intent: str, route: str) -> str:
+    if intent == "full_replace":
+        return "The crew is restaging the photo while keeping the identity you supplied."
+    if route in ("modify", "photo_composite") or intent == "modify":
+        return "The crew is keeping your upload and making only the changes you asked for."
+    return "Angelina has the brief, Marcus is mapping the shots, and Elena is holding each beat to about five seconds before the stitch."
+
+
+def _crew_local_media_path(value) -> str:
+    """Resolve a stored media URL to a real file without escaping the project."""
+    raw = str(value or "")
+    if raw.startswith("/static/"):
+        candidate = (PROJECT_ROOT / raw.lstrip("/")).resolve()
+        if candidate.is_file() and PROJECT_ROOT in candidate.parents:
+            return str(candidate)
+    if os.path.isabs(raw) and os.path.isfile(raw):
+        return raw
+    return ""
+
+
+def _crew_file_reference(path: str) -> dict | None:
+    """Build the I2I reference payload for a whole-photo restage."""
+    import mimetypes
+    source = _crew_local_media_path(path)
+    if not source:
+        return None
+    try:
+        with open(source, "rb") as handle:
+            payload = base64.b64encode(handle.read()).decode("ascii")
+    except OSError:
+        return None
+    mime = mimetypes.guess_type(source)[0] or "image/jpeg"
+    return {"data": f"data:{mime};base64,{payload}"}
+
+
+def _crew_generate_restage(user_id: str, message: str, reference: dict,
+                           chat_id: str = "studio") -> tuple[str, str]:
+    """Use image generation only for a true full outfit/background replacement."""
+    config = get_config()
+    result = pm.get_manager().execute(
+        pm.Capability.IMAGE,
+        prompt=_build_image_user_context(user_id, message),
+        api_key=config.gemini_api_key or None,
+        enhance=True,
+        reference_image=reference,
+        mode="image_to_image",
+        prefer="hf_only",
+    )
+    if not result.success:
+        return "", str(result.error or "The restage could not be generated.")
+    generated_url = str((result.data or {}).get("image_url") or "")
+    if not generated_url:
+        return "", "The restage did not produce an image."
+    rec = get_media_manager(user_id).save_image(
+        generated_url, prompt=message,
+        revised_prompt=str((result.data or {}).get("revised_prompt") or ""),
+        provider=result.provider_name, chat_id=chat_id,
+    )
+    return (rec["local_path"] if rec else ""), ""
+
+
+@app.route("/api/crew/classify", methods=["POST"])
+def api_crew_classify():
+    """Semantic intent probe used by both Studio and Main Chat.
+
+    No command-word triggers: attachment presence plus the meaning of the
+    request decide between create, modify and full replacement.
+    """
+    data = request.get_json(silent=True) or {}
+    result = classify_video_intent(
+        data.get("message") or "",
+        has_video=bool(data.get("has_video")),
+        has_image=bool(data.get("has_image")),
+        has_audio=bool(data.get("has_audio")),
+        history=data.get("history") if isinstance(data.get("history"), list) else None,
+        use_llm=bool(data.get("use_llm", True)),
+    )
+    return jsonify({"status": "success", "intent": result["intent"],
+                    "confidence": result["confidence"], "brief": result["brief"],
+                    "reason": result["reason"], "crew": result["crew"]})
+
+
+@app.route("/api/crew/run", methods=["POST"])
+def api_crew_run():
+    """One semantic entry point for Studio + Main Chat media work.
+
+    Multipart uploads are edited deterministically (video via the FFmpeg edit
+    job, photo-only via the local compositor). A text-only brief is created by
+    the crew as short five-second LTX shots joined by FFmpeg. Uploaded bytes are
+    never sent to a generative video provider.
+    """
+    user_id, error = _require_login()
+    if error:
+        return error
+
+    import core.studio_jobs as sj
+
+    is_multipart = bool(request.files)
+    if is_multipart:
+        message = str(request.form.get("message") or request.form.get("instruction") or "").strip()
+        media_assets, primary, msg = _edit_collect_uploads(user_id)
+        photo_asset = next((a for a in media_assets if a.get("type") == "image"), None)
+        kinds = []
+        if primary:
+            kinds.append("video")
+        if photo_asset:
+            kinds.append("image")
+        if any(a.get("type") == "audio" for a in media_assets):
+            kinds.append("audio")
+        intent = classify_video_intent(
+            message, has_video=bool(primary), has_image=bool(photo_asset),
+            has_audio="audio" in kinds, use_llm=False,
+        )
+        plan = massive_storage.build_crew_plan(message, intent=intent, media_kinds=kinds)
+
+        if primary and intent["intent"] in ("modify", "full_replace"):
+            instruction = message or "Polish this clip naturally."
+            job = sj.new_autoedit_job(
+                user_id, primary["local_path"], instruction=instruction,
+                media_assets=media_assets)
+            sj.launch(job["_id"])
+            return jsonify({
+                "status": "success", "job": sj.public_view(sj.get_job(job["_id"])),
+                "intent": intent["intent"], "route": "modify",
+                "crew": _crew_stage_view(plan), "reply": _crew_public_reply("modify", "modify"),
+            })
+
+        if photo_asset:
+            chat_id = str(request.form.get("chat_id") or "studio")
+            if intent["intent"] == "full_replace":
+                reference = _crew_file_reference(photo_asset["url"])
+                if not reference:
+                    return jsonify({"status": "error",
+                                    "message": "That photo could not be read."}), 400
+                image_url, error = _crew_generate_restage(
+                    user_id, message, reference, chat_id=chat_id)
+                if error:
+                    return jsonify({"status": "error", "message": error}), 502
+                return jsonify({
+                    "status": "success", "image_url": image_url,
+                    "intent": intent["intent"], "route": "full_replace",
+                    "crew": _crew_stage_view(plan),
+                    "reply": _crew_public_reply(intent["intent"], "full_replace"),
+                })
+            source_path = _crew_local_media_path(photo_asset["url"])
+            if not source_path:
+                return jsonify({"status": "error",
+                                "message": "That photo could not be read."}), 400
+            caption = str(request.form.get("caption") or "").strip()
+            sticker_path = _crew_local_media_path(
+                request.form.get("sticker_url") or "")
+            with massive_storage.temporary_edit_dir(prefix="vm_crew_photo_") as work:
+                composite = massive_storage.edit_photo_composite(
+                    source_path, message, work_dir=work,
+                    sticker_path=sticker_path,
+                    placement=request.form.get("sticker_pos", "br"),
+                    caption=caption,
+                )
+                rec = get_media_manager(user_id).save_image(
+                    composite["path"], prompt=message or "Photo edit",
+                    provider="ValleyMindCrew", chat_id=chat_id)
+            return jsonify({
+                "status": "success", "image_url": rec["local_path"] if rec else "",
+                "intent": intent["intent"], "route": "photo_composite",
+                "crew": _crew_stage_view(plan), "operations": composite["operations"],
+                "reply": _crew_public_reply(intent["intent"], "photo_composite"),
+            })
+
+        return jsonify({"status": "error",
+                        "message": "Attach a video or photo for the crew to work from."}), 400
+
+    data = request.get_json(silent=True) or {}
+    message = str(data.get("message") or "").strip()
+    if not message:
+        return jsonify({"status": "error", "message": "Tell the crew what you want."}), 400
+    image_data = str(data.get("image") or "").strip()
+    intent = classify_video_intent(
+        message, has_image=bool(image_data), use_llm=bool(data.get("use_llm", True)),
+    )
+    if image_data:
+        plan = massive_storage.build_crew_plan(message, intent=intent, media_kinds=["image"])
+        chat_id = str(data.get("chat_id") or "studio")
+        if intent["intent"] == "full_replace":
+            image_url, error = _crew_generate_restage(
+                user_id, message, {"data": image_data}, chat_id=chat_id)
+            if error:
+                return jsonify({"status": "error", "message": error}), 502
+            return jsonify({
+                "status": "success", "image_url": image_url,
+                "intent": intent["intent"], "route": "full_replace",
+                "crew": _crew_stage_view(plan),
+                "reply": _crew_public_reply(intent["intent"], "full_replace"),
+            })
+        # Additive photo edits use the local compositor; no I2I for overlays.
+        match = re.match(r"^data:([\w/+.-]+);base64,(.*)$", image_data, re.DOTALL)
+        if not match:
+            return jsonify({"status": "error", "message": "That photo could not be read."}), 400
+        try:
+            payload = base64.b64decode(match.group(2), validate=False)
+        except Exception:
+            return jsonify({"status": "error", "message": "That photo could not be read."}), 400
+        suffix = ".png" if "png" in match.group(1) else ".jpg"
+        with massive_storage.temporary_edit_dir(prefix="vm_crew_photo_") as work:
+            src = os.path.join(work, "upload" + suffix)
+            with open(src, "wb") as handle:
+                handle.write(payload)
+            composite = massive_storage.edit_photo_composite(
+                src, message, work_dir=work,
+                placement=str(data.get("sticker_pos") or "br"))
+            rec = get_media_manager(user_id).save_image(
+                composite["path"], prompt=message, provider="ValleyMindCrew",
+                chat_id=chat_id)
+        return jsonify({
+            "status": "success", "image_url": rec["local_path"] if rec else "",
+            "intent": intent["intent"], "route": "photo_composite",
+            "crew": _crew_stage_view(plan), "operations": composite["operations"],
+            "reply": _crew_public_reply(intent["intent"], "photo_composite"),
+        })
+
+    if not _video_generation_enabled():
+        return _video_disabled_json(user_id, message, str(data.get("chat_id") or ""))
+
+    plan = massive_storage.build_crew_plan(message, intent=intent, media_kinds=[])
+    if plan["route"] != "create":
+        return jsonify({"status": "error", "message": "This request needs an upload."}), 400
+    with massive_storage.temporary_edit_dir(prefix="vm_crew_video_") as work:
+        output = os.path.join(work, "crew_final.mp4")
+        result = massive_storage.run_crew_create(
+            message, output, dispatcher=get_video_dispatcher(), intent=intent)
+        rec = get_media_manager(user_id).save_video(
+            result["output_path"], prompt=message, provider="ValleyMindCrew",
+            chat_id=str(data.get("chat_id") or "studio"))
+    return jsonify({
+        "status": "success", "video_url": rec["local_path"] if rec else "",
+        "intent": intent["intent"], "route": "create",
+        "crew": _crew_stage_view(plan),
+        "reply": _crew_public_reply(intent["intent"], "create"),
+    })
+
+
+@app.route("/api/editing/photo", methods=["POST"])
+def api_editing_photo():
+    """Local, deterministic photo composition for stickers/captions/overlays.
+
+    Images with additive edits never go through I2I. Returns a job-shaped body
+    so the chat bridge can reuse the same result-card lifecycle as video edits.
+    """
+    user_id, error = _require_login()
+    if error:
+        return error
+
+    instruction = str(request.form.get("instruction") or "").strip()
+    sticker_url = str(request.form.get("sticker_url") or "").strip()
+    sticker_path = ""
+    if sticker_url.startswith("/static/"):
+        candidate = (PROJECT_ROOT / "static" / sticker_url[len("/static/"):]).resolve()
+        if candidate.is_file() and PROJECT_ROOT in candidate.parents:
+            sticker_path = str(candidate)
+    placement = str(request.form.get("sticker_pos") or "br")
+    caption = str(request.form.get("caption") or "").strip()
+
+    with massive_storage.temporary_edit_dir(prefix="vm_photo_edit_") as work:
+        uploaded = request.files.get("photo")
+        if uploaded is None:
+            for candidate_file in request.files.getlist("media"):
+                if candidate_file and _asset_kind(candidate_file.mimetype or "", candidate_file.filename) == "image":
+                    uploaded = candidate_file
+                    break
+        if uploaded is not None and uploaded.filename:
+            suffix = os.path.splitext(uploaded.filename)[1][:8] or ".png"
+            source = os.path.join(work, "upload" + suffix)
+            uploaded.save(source)
+        else:
+            raw = str(request.form.get("image") or "")
+            match = re.match(r"^data:([\w/+.-]+);base64,(.*)$", raw, re.DOTALL)
+            if not match:
+                return jsonify({"status": "error",
+                                "message": "Attach a photo to edit."}), 400
+            try:
+                payload = base64.b64decode(match.group(2), validate=False)
+            except Exception:
+                return jsonify({"status": "error",
+                                "message": "That photo could not be read."}), 400
+            source = os.path.join(work, "upload" + (".png" if "png" in match.group(1) else ".jpg"))
+            with open(source, "wb") as handle:
+                handle.write(payload)
+        composite = massive_storage.edit_photo_composite(
+            source, instruction, work_dir=work, sticker_path=sticker_path,
+            placement=placement, caption=caption)
+        rec = get_media_manager(user_id).save_image(
+            composite["path"], prompt=instruction or "Photo edit",
+            provider="ValleyMindCrew", chat_id=str(request.form.get("chat_id") or "chat"))
+
+    image_url = rec["local_path"] if rec else ""
+    return jsonify({
+        "status": "success",
+        "job": {"job_id": "", "status": "done", "final_image": image_url,
+                "final_video": image_url, "operations": composite["operations"]},
+        "intent": "modify", "route": "photo_composite",
+        "image_url": image_url,
+    })
 
 
 @app.route("/api/editing/refine", methods=["POST"])

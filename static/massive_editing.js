@@ -12,7 +12,7 @@
 (function () {
   "use strict";
 
-  var CACHE_BUST = "?v=8";
+  var CACHE_BUST = "?v=9";
   var MAX_POLLS = 240;
   var POLL_MS = 1500;
 
@@ -548,10 +548,11 @@
       '</div>';
   }
 
-  function appendCard(html, className) {
+  function appendCard(html, className, hostId) {
     var d = doc();
     if (!d || typeof d.createElement !== "function") return null;
-    var host = byId("messages") || d.body;
+    // Studio reuses the chat result lifecycle by passing its own host id.
+    var host = (hostId && byId(hostId)) || byId("messages") || d.body;
     if (!host || typeof host.appendChild !== "function") return null;
     var card = d.createElement("div");
     card.className = className || "vm-edit-result-card";
@@ -560,11 +561,11 @@
     return card;
   }
 
-  function progressCard(message) {
+  function progressCard(message, hostId) {
     var card = appendCard(
       '<div class="vm-edit-progress"><span class="vm-edit-progress-spinner">' + spinnerIcon() +
       '</span><span class="vm-edit-progress-copy">' + esc(message || "Starting your edit…") + '</span></div>',
-      "vm-edit-result-card vm-edit-pending");
+      "vm-edit-result-card vm-edit-pending", hostId);
     return {
       node: card,
       progress: function (job) {
@@ -623,17 +624,49 @@
     });
   }
 
-  function start() {
+  function start(options) {
+    var opts = options || {};
+    var hostId = opts.hostId || "";
+    if (state.photo && state.photoEdit && !state.video) return startPhoto(opts);
     if (!state.video) return Promise.reject(new Error("Attach a video to edit."));
-    var card = progressCard("Starting your edit…");
+    var card = progressCard("Starting your edit…", hostId);
     var fd;
     try { fd = buildFormData(); } catch (e) { card.fail(e.message); return Promise.reject(e); }
+    if (hostId) fd.append("result_host", hostId);
     return requestJson("/api/editing/run", { method: "POST", body: fd }).then(function (data) {
       var job = data.job || {};
       state.jobId = job.job_id || "";
       if (!state.jobId) throw new Error(data.message || "The edit could not be started.");
       card.progress(job);
       return poll(state.jobId, card);
+    }).catch(function (e) {
+      card.fail(e && e.message ? e.message : String(e));
+      throw e;
+    });
+  }
+
+  /* Photo-only edits use the local compositor. Stickers, emojis and captions
+     never reach an image-generation provider. */
+  function startPhoto(options) {
+    var opts = options || {};
+    var hostId = opts.hostId || "";
+    if (!state.photo || !state.photo.file) return Promise.reject(new Error("Attach a photo to edit."));
+    var card = progressCard("Placing your changes…", hostId);
+    var fd = new FormData();
+    fd.append("photo", state.photo.file, cleanName(state.photo.name));
+    fd.append("instruction", state.instruction || "Polish this photo.");
+    if (state.sticker && state.sticker.url) {
+      fd.append("sticker_url", state.sticker.url);
+      fd.append("sticker_name", state.sticker.name || "sticker");
+    }
+    fd.append("sticker_pos", normalizePlacement(state.placement));
+    if (hostId) fd.append("result_host", hostId);
+    return requestJson("/api/editing/photo", { method: "POST", body: fd }).then(function (data) {
+      var job = data.job || {};
+      if (!job.final_image) throw new Error(data.message || "The photo edit could not be finished.");
+      state.lastVideoUrl = job.final_image;
+      card.done({ status: "done", final_video: job.final_image, edit_plan: [] });
+      return job;
     }).catch(function (e) {
       card.fail(e && e.message ? e.message : String(e));
       throw e;
@@ -652,6 +685,27 @@
     if (plan.error) return Promise.reject(new Error(plan.error));
     if (!plan.active) return Promise.reject(new Error("Attach a video to edit."));
     return start();
+  }
+
+  /* Server-side semantic intent. Attachment presence plus meaning decides
+     create / modify / full_replace; command words are not routing triggers. */
+  function classify(text, attachments, options) {
+    var opts = options || {};
+    var atts = Array.isArray(attachments) ? attachments : [];
+    var payload = {
+      message: String(text || ""),
+      has_video: opts.hasVideo || atts.some(function (a) { return a && a.kind === "video"; }),
+      has_image: opts.hasImage || atts.some(function (a) { return a && a.kind === "image"; }),
+      has_audio: opts.hasAudio || atts.some(function (a) { return a && a.kind === "audio"; }),
+      use_llm: opts.useLlm !== false
+    };
+    return requestJson("/api/crew/classify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }).then(function (data) {
+      return data && data.intent ? data : null;
+    }).catch(function () { return null; });
   }
 
   function withSpinner(button, action) {
@@ -721,7 +775,7 @@
   }
 
   var API = {
-    VERSION: "chat-edit-8",
+    VERSION: "chat-edit-9",
     PLACEMENTS: PLACEMENTS,
     ENTRY_POINTS: entryPoints(),
     AUTO_EDIT_BRIEF: autoEditBrief(),
@@ -737,6 +791,8 @@
     isDetailed: isDetailed,
     isConcrete: isConcrete,
     autoEdit: autoEdit,
+    classify: classify,
+    startPhoto: startPhoto,
     normalizePlacement: normalizePlacement,
     setPlacement: setPlacement,
     selectSticker: selectSticker,

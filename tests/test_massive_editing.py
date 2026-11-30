@@ -58,8 +58,8 @@ class ChatEditingStaticTestCase(unittest.TestCase):
 
     def test_chat_script_and_composer_inputs(self):
         html = self._index_html()
-        self.assertIn('<script src="/static/settings.js?v=24"', html)
-        self.assertIn('<script src="/static/massive_editing.js?v=8"', html)
+        self.assertIn('<script src="/static/settings.js?v=25"', html)
+        self.assertIn('<script src="/static/massive_editing.js?v=9"', html)
         for field_id in ("chatVideoInput", "chatImageInput", "chatAudioInput",
                          "chatStickerInput"):
             self.assertRegex(

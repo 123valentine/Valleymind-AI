@@ -69,6 +69,15 @@ var VM_NATURAL_EDIT_PATTERN = "(?:" +
   "(?:pop|better|look\\s+better|stand\\s+out|shine|sparkle|slap)\\b|" +
   "\\badd\\s+(?:some\\s+)?(?:vibes?|pizzazz|sparkle|life|energy|flair)\\b|" +
   "\\bgive\\s+(?:it|this|that)\\s+(?:a\\s+)?(?:glow|pop|life|vibe)\\b)";
+/* Shared Studio crew metadata. Studio and Main Chat use the same names, roles
+   and semantic intent vocabulary; no provider/model names appear in UI copy. */
+var VM_CREW_MEMBERS = [
+  { key: "angelina", label: "Angelina", role: "Writer — production brief", stage: "writing" },
+  { key: "marcus", label: "Marcus", role: "Director — camera and scene continuations", stage: "directing" },
+  { key: "elena", label: "Elena", role: "Editor — five-second holds and stitch", stage: "storyboard" }
+];
+var VM_CREW_INTENTS = ["create", "modify", "full_replace"];
+var VM_CREW_HOLD_SECONDS = 5;
 var VM_MASSIVE_CAPTION_STYLES = ["Word-by-Word Pop", "Clean Subtitle", "Off"];
 var VM_MASSIVE_AUDIO_MODES = ["Keep Original Audio", "Add Background Track"];
 var VM_MASSIVE_TOOLS = [
@@ -161,6 +170,9 @@ if (typeof window !== "undefined") {
   window.VM_AUTO_EDIT_BRIEF = VM_AUTO_EDIT_BRIEF;
   window.VM_NATURAL_EDIT_PHRASES = VM_NATURAL_EDIT_PHRASES;
   window.VM_NATURAL_EDIT_PATTERN = VM_NATURAL_EDIT_PATTERN;
+  window.VM_CREW_MEMBERS = VM_CREW_MEMBERS;
+  window.VM_CREW_INTENTS = VM_CREW_INTENTS;
+  window.VM_CREW_HOLD_SECONDS = VM_CREW_HOLD_SECONDS;
   window.VM_MASSIVE_CAPTION_STYLES = VM_MASSIVE_CAPTION_STYLES;
   window.VM_MASSIVE_AUDIO_MODES = VM_MASSIVE_AUDIO_MODES;
   window.VM_MASSIVE_TOOLS = VM_MASSIVE_TOOLS;

@@ -61,8 +61,8 @@ assert('stream enrichment deferred via requestAnimationFrame', html.indexOf('req
 assert('stream enrichment wrapped in try/catch', html.indexOf('VMEnrichAssistantReply] stream enrichment failed') !== -1);
 assert('addMessage enrichment wrapped in try/catch', html.indexOf('VMRichRender] addMessage enrichment failed') !== -1);
 
-// 8) settings.js?v=17 bumped
-assert('settings.js cache-bust bumped to v17', html.indexOf('settings.js?v=17') !== -1);
+// 8) settings.js cache-bust tracks the active UI pin
+assert('settings.js cache-bust bumped to v25', html.indexOf('settings.js?v=25') !== -1);
 
 console.log('VM19_SOURCES_TESTS: ' + ok + ' passed, ' + fail + ' failed');
 if (fail) process.exit(1);

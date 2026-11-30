@@ -2938,6 +2938,249 @@ def has_natural_edit_intent(message: str) -> bool:
     return bool(_NATURAL_EDIT_RE.search(str(message or "")))
 
 
+# ── Semantic create / modify / full-replace routing ──────────────────────────
+# The media that is actually attached is the strongest signal. The wording is
+# interpreted by meaning, never by a command trigger such as "auto cut" or
+# "generate". A short LLM classification is attempted when a provider is
+# configured; the attachment-aware reader below is always available offline.
+VIDEO_INTENTS = ("create", "modify", "full_replace")
+VIDEO_INTENT_CREW = {
+    "angelina": {"persona": "Angelina", "role": "Writer — production brief"},
+    "marcus": {"persona": "Marcus", "role": "Director — camera and scene continuations"},
+    "elena": {"persona": "Elena", "role": "Editor — five-second holds and stitch"},
+}
+
+_VIDEO_INTENT_SYSTEM = (
+    "You route ValleyMind media requests. Decide what the user actually wants "
+    "from the meaning of the request and the attachments, not from command words. "
+    "Return ONLY compact JSON: {\"intent\":\"create|modify|full_replace\","
+    "\"confidence\":0.0,\"brief\":\"<clean creative brief>\",\"reason\":\"<short>\"}.\n"
+    "- create: no uploaded media, or the user asks for a brand-new piece the crew "
+    "must synthesise from scratch.\n"
+    "- modify: an uploaded photo or video should be kept and refined (captions, "
+    "stickers, overlays, trims, pacing, colour, small object changes).\n"
+    "- full_replace: an uploaded photo should be wholly restaged — a different "
+    "outfit, background, setting, face or identity — so generative image work is "
+    "appropriate. Never choose full_replace merely because of a command word. "
+    "Uploaded video is always modify: its frames are never sent to generative video."
+)
+
+# These describe the KIND OF CHANGE, not executable commands.
+_FULL_REPLACE_SEMANTIC_RE = re.compile(
+    r"\b(?:replace|swap|change|restage|restyl[ei]ng|reimagin[eg]|transport|teleport)\b"
+    r"[\s\S]{0,80}?\b(?:background|backdrop|setting|location|outfit|clothing|wardrobe|"
+    r"clothes|face|identity|person|body|whole look)\b|"
+    r"\b(?:different|new)\s+(?:background|backdrop|setting|outfit|clothes|face|identity)\b|"
+    r"\b(?:put|place|drop)\s+(?:me|him|her|them|the\s+subject)\s+(?:in|into|on)\b|"
+    r"\b(?:make|turn)\s+(?:me|him|her|them|this)\s+(?:into|look\s+like)\b",
+    re.IGNORECASE,
+)
+_MODIFY_SEMANTIC_RE = re.compile(
+    r"\b(?:caption|captions|text|title|subtitle|sticker|stickers|emoji|overlay|logo|"
+    r"watermark|trim|cut|crop|rotate|flip|speed|slow|fast|pacing|colour|color|"
+    r"brightness|contrast|filter|grade|music|sound|audio|duck|broll|b-roll|"
+    r"reaction|highlight|polish|clean|enhance|tighten|shorten|lengthen|zoom|punch)\b",
+    re.IGNORECASE,
+)
+_CREATE_SEMANTIC_RE = re.compile(
+    r"\b(?:story|scene|trailer|clip|film|movie|video|montage|ad|commercial|"
+    r"from\s+scratch|new\s+piece|shot\s+list)\b",
+    re.IGNORECASE,
+)
+# Photos with these additive details are composed locally; they are not
+# identity-changing image-generation work and must never reach I2I.
+_PHOTO_OVERLAY_RE = re.compile(
+    r"\b(?:sticker|stickers|emoji|emojis|overlay|overlays|caption|captions|"
+    r"subtitle|subtitles|text|title|watermark|logo)\b",
+    re.IGNORECASE,
+)
+
+
+def is_photo_overlay_request(message: str) -> bool:
+    """True for additive photo details that belong in the deterministic compositor."""
+    return bool(_PHOTO_OVERLAY_RE.search(str(message or "")))
+
+
+class VideoIntentResult(dict):
+    """Dict result with attribute access for callers that prefer ``.intent``."""
+
+    @property
+    def intent(self) -> str:
+        return str(self.get("intent") or "create")
+
+    @property
+    def brief(self) -> str:
+        return str(self.get("brief") or "")
+
+    @property
+    def confidence(self) -> float:
+        try:
+            return float(self.get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def __eq__(self, other):
+        if isinstance(other, str):
+            return self.intent == other
+        return dict.__eq__(self, other)
+
+    def __hash__(self):
+        return hash(self.intent)
+
+
+def _video_intent_result(
+    intent: str, *, brief: str, confidence: float, source: str, reason: str,
+    signals: list | None = None,
+) -> VideoIntentResult:
+    intent = intent if intent in VIDEO_INTENTS else "create"
+    try:
+        confidence = max(0.0, min(1.0, float(confidence)))
+    except (TypeError, ValueError):
+        confidence = 0.0
+    return VideoIntentResult({
+        "intent": intent,
+        "brief": str(brief or "").strip(),
+        "confidence": round(confidence, 3),
+        "source": source,
+        "reason": str(reason or "")[:160],
+        "signals": list(signals or []),
+        "crew": VIDEO_INTENT_CREW,
+    })
+
+
+def _heuristic_video_intent(
+    message: str, *, has_video: bool, has_image: bool, has_audio: bool,
+) -> VideoIntentResult:
+    """Attachment-first reader used when no model is available or the model fails."""
+    text = str(message or "").strip()
+    signals: list[str] = []
+    if has_video:
+        signals.append("video_attached")
+        # Uploaded frames are edited deterministically. Even a full visual
+        # restatement stays inside the editing engine; no generative video call.
+        return _video_intent_result(
+            "modify", brief=text, confidence=0.94, source="attachment",
+            reason="Uploaded footage stays in the deterministic editor.",
+            signals=signals + ["no_generative_video"],
+        )
+    if has_image:
+        signals.append("photo_attached")
+        if _FULL_REPLACE_SEMANTIC_RE.search(text):
+            return _video_intent_result(
+                "full_replace", brief=text, confidence=0.86, source="semantics",
+                reason="The photo itself is being wholly restaged.",
+                signals=signals + ["full_visual_replacement"],
+            )
+        return _video_intent_result(
+            "modify", brief=text, confidence=0.88, source="attachment",
+            reason="The uploaded photo is the source that should be kept.",
+            signals=signals + ["keep_source_media"],
+        )
+    if has_audio:
+        signals.append("audio_attached")
+    if _CREATE_SEMANTIC_RE.search(text) or text:
+        return _video_intent_result(
+            "create", brief=text, confidence=0.82 if text else 0.6,
+            source="semantics", reason="No source media; the crew synthesises from the brief.",
+            signals=signals + ["from_scratch"],
+        )
+    return _video_intent_result(
+        "create", brief=text, confidence=0.5, source="default",
+        reason="No media was attached, so creation is the only safe route.",
+        signals=signals,
+    )
+
+
+def _parse_video_intent_llm(raw: str) -> dict | None:
+    cleaned = str(raw or "").replace("```json", "").replace("```", "").strip()
+    parsed = None
+    try:
+        parsed = json.loads(cleaned)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        if match:
+            try:
+                parsed = json.loads(match.group())
+            except (TypeError, ValueError, json.JSONDecodeError):
+                parsed = None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def classify_video_intent(
+    message: str, *, has_video: bool = False, has_image: bool = False,
+    has_audio: bool = False, history: list | None = None,
+    use_llm: bool = True,
+) -> VideoIntentResult:
+    """Semantically classify a media request as create, modify or full_replace.
+
+    Attachment presence and natural phrasing drive the decision. Command words
+    are deliberately not treated as triggers; the model is asked for meaning and
+    the offline reader applies the same rule. Never raises: a provider or parse
+    failure simply falls back to the deterministic reader.
+    """
+    text = str(message or "").strip()
+    # The chat bridge appends a display-only marker. Strip it before classifying.
+    text = re.sub(r"\[VIDEO_ATTACHED:[^\]]*\]", " ", text).strip()
+    fallback = _heuristic_video_intent(
+        text, has_video=bool(has_video), has_image=bool(has_image),
+        has_audio=bool(has_audio),
+    )
+    if not use_llm or not text:
+        return fallback
+    try:
+        cfg = get_config()
+        configured = any((
+            cfg.groq_api_key, cfg.gemini_api_key,
+            os.getenv("OPENROUTER_API_KEY"), os.getenv("NVIDIA_API_KEY"),
+        ))
+        if not configured:
+            return fallback
+        context = ""
+        if history:
+            recent = [str((h or {}).get("text") or (h or {}).get("message") or "")
+                      for h in list(history)[-4:] if isinstance(h, dict)]
+            context = "\nRecent conversation:\n" + "\n".join(x for x in recent if x)
+        attachments = []
+        if has_video:
+            attachments.append("video")
+        if has_image:
+            attachments.append("photo")
+        if has_audio:
+            attachments.append("audio")
+        messages = [
+            {"role": "system", "content": _VIDEO_INTENT_SYSTEM},
+            {"role": "user", "content": (
+                f"Attachments: {', '.join(attachments) or 'none'}\n"
+                f"User request: {text}{context}\n\nReturn the JSON decision."
+            )},
+        ]
+        raw, _meta = _call_llm_cluster(messages, timeout=8)
+        parsed = _parse_video_intent_llm(raw)
+        if not parsed:
+            return fallback
+        intent = str(parsed.get("intent") or "").strip().lower().replace("-", "_")
+        if intent not in VIDEO_INTENTS:
+            return fallback
+        # An uploaded video is never a generative-video request, regardless of
+        # how the model labels the wording.
+        if has_video and intent != "modify":
+            return _video_intent_result(
+                "modify", brief=text, confidence=0.95, source="semantics+guard",
+                reason="Uploaded footage is always edited in place.",
+                signals=fallback["signals"] + ["no_generative_video"],
+            )
+        confidence = parsed.get("confidence", parsed.get("confidence_score", 0.8))
+        return _video_intent_result(
+            intent, brief=str(parsed.get("brief") or text), confidence=confidence,
+            source="llm",
+            reason=str(parsed.get("reason") or "Model classified the request by meaning."),
+            signals=fallback["signals"],
+        )
+    except Exception as exc:
+        print(f"[VIDEO INTENT] classification fallback: {exc}")
+        return fallback
+
+
 # Reference-photo editing is a distinct intent: the attached photo is an
 # identity anchor, not a generic image-generation prompt.
 _REFERENCE_EDIT_RE = re.compile(
