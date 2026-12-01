@@ -47,6 +47,11 @@ GEMINI_IMAGE_BASE = os.getenv(
 GEMINI_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "gemini-2.5-flash-image")
 HF_KONTEXT_MODEL = "black-forest-labs/FLUX.1-Kontext-dev"
 HF_SCHNELL_MODEL = "black-forest-labs/FLUX.1-schnell"
+COMFY_SPACE_IMAGE_URL = (
+    os.getenv("COMFY_VIDEO_SERVER_URL")
+    or os.getenv("COMFY_SPACE_IMAGE_URL")
+    or "https://valentineegbujie-comfy-video-server.hf.space"
+).rstrip("/")
 # Free ZeroGPU editing Spaces tried before any authenticated backup. Each is
 # inspected with view_api() at call time so handle_file/prompt/seed/guidance
 # match the live Space signature.
@@ -490,6 +495,107 @@ def _call_hf_image(
             raise
         print(f"[IMAGE FLOW] Router edit unavailable, trying ZeroGPU: {exc}")
     return _call_zerogpu_image(prompt, image_bytes, size), "image/png"
+
+
+def _call_comfy_space_image(
+    prompt: str,
+    image_bytes: bytes | None = None,
+    size=(512, 512),
+    steps: int = 4,
+    strength: float = 0.65,
+    timeout: int = 120,
+) -> bytes:
+    """Call our HF Space unified image endpoint and return its PNG bytes."""
+    token = hf_connectors.hf_token()
+    if not token:
+        raise RuntimeError("Cloud image token unavailable")
+
+    width = max(64, min(1024, int(size[0] or 512)))
+    height = max(64, min(1024, int(size[1] or 512)))
+    width -= width % 8
+    height -= height % 8
+    payload = {
+        "prompt": prompt,
+        "steps": max(1, min(50, int(steps or 4))),
+        "width": width,
+        "height": height,
+    }
+    if image_bytes is not None:
+        payload["image_base64"] = base64.b64encode(image_bytes).decode("ascii")
+        payload["strength"] = max(0.05, min(0.95, float(strength or 0.65)))
+
+    response = requests.post(
+        f"{COMFY_SPACE_IMAGE_URL}/generate-image",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        json=payload,
+        timeout=timeout,
+    )
+    if response.status_code != 200:
+        detail = str(getattr(response, "text", ""))[:300]
+        raise RuntimeError(f"Image HTTP {response.status_code}: {detail}")
+    body = response.json()
+    if not isinstance(body, dict) or not body.get("ok"):
+        raise RuntimeError("Image service returned an invalid response")
+    encoded = str(body.get("image_base64") or "").strip()
+    if not encoded:
+        raise RuntimeError("Image service returned no image data")
+    try:
+        data = base64.b64decode(encoded, validate=False)
+    except Exception as exc:
+        raise RuntimeError("Image service returned unreadable image data") from exc
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise RuntimeError("Image service did not return a PNG")
+    return data
+
+
+def generate_comfy_space_image(
+    prompt: str,
+    reference_image: dict | bytes | str | None = None,
+    size=None,
+    mode: str | None = None,
+    steps: int = 4,
+    strength: float = 0.65,
+) -> dict:
+    """Create or edit an image on the HF CPU Space and stage it for R2 upload.
+
+    The returned ``image_url`` is an app-served ``/static/generated/...`` path.
+    The caller's existing MediaManager pipeline uploads those bytes to R2 and
+    persists the permanent media record in MongoDB.
+    """
+    reference_bytes, reference_url, _mime = _reference_parts(reference_image)
+    if reference_bytes is None and reference_url:
+        reference_bytes, _mime = _download_reference(reference_url)
+
+    is_edit = bool(reference_bytes) or str(mode or "").strip().lower() in (
+        "i2i", "image_to_image", "image-to-image", "edit", "edit_image"
+    )
+    if is_edit and not reference_bytes:
+        raise RuntimeError("A reference image is required for editing requests.")
+
+    resolved_prompt = _sanitize_prompt(prompt)
+    if not resolved_prompt:
+        raise RuntimeError("Prompt is empty after sanitization.")
+    width, height = _parse_size(size, default=(512, 512))
+
+    data = _call_comfy_space_image(
+        resolved_prompt,
+        reference_bytes if is_edit else None,
+        (width, height),
+        steps=steps,
+        strength=strength,
+    )
+    image_url = _save_image(data, "png")
+    print(f"[IMAGE] Request Success — mode={'edit' if is_edit else 'text'} — path=comfy-space")
+    return {
+        "image_url": image_url,
+        "revised_prompt": _scrub_provider_names(resolved_prompt),
+        "effective_prompt": resolved_prompt,
+        "text": "",
+        "mode": "image_to_image" if is_edit else "text_to_image",
+    }
 
 
 def _call_pollinations(

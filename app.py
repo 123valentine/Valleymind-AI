@@ -2892,6 +2892,18 @@ def _safe_persist_url(media_record: dict | None, source_url: str) -> str:
     return ""
 
 
+def _public_media_url(local_path: str) -> str:
+    """Absolute stable URL for an app-served media path.
+
+    The path 302-redirects to a fresh R2 presigned URL on every request, so the
+    link itself never expires. Falls back to the relative path in local dev.
+    """
+    path = str(local_path or "")
+    if path.startswith("/") and APP_BASE_URL:
+        return APP_BASE_URL.rstrip("/") + path
+    return path
+
+
 def _spawn_video_generation(user_id: str, chat_id: str, message: str, reference_image=None) -> dict:
     """Run the full video lifecycle (generate → download → GridFS save → persist)
     in a background daemon thread, so it completes even if the browser
@@ -3106,17 +3118,21 @@ def _dispatch_image_json(user_id, message, chat_id, image_data, reference_image=
     stored_url = _safe_persist_url(media_record, image_url)
     if not stored_url:
         return jsonify({"status": "error", "message": "Image generated but could not be saved. Please try again."}), 500
+    public_url = _public_media_url(stored_url)
     _embed_media_exchange(user_id, message, "image", chat_id)
 
-    reply_copy = _image_reply_copy(message, stored_url, revised, reference=bool(reference_image))
+    reply_copy = _image_reply_copy(message, public_url, revised, reference=bool(reference_image))
     _persist_chat_message(
         user_id, chat_id, "assistant",
-        f"{reply_copy}\n\n[Image: {stored_url}]", image_url=stored_url,
+        f"{reply_copy}\n\n[Image: {public_url}]", image_url=public_url,
     )
 
     return jsonify({
         "status": "success",
-        "image_url": stored_url,
+        "image_url": public_url,
+        "image_path": stored_url,
+        "media_id": (media_record or {}).get("media_id", ""),
+        "r2_key": (media_record or {}).get("r2_key", ""),
         "revised_prompt": revised,
         "reply": reply_copy,
         "text": reply_copy,
@@ -3207,17 +3223,18 @@ def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_sessi
             yield _sse_frame({'error': 'Image generated but could not be saved. Please try again.'}, request_id, turn_id, attempt_id)
             yield _sse_frame({'done': True, 'chat_id': resolved_chat_id, 'updated_title': updated_title}, request_id, turn_id, attempt_id)
             return
+        public_url = _public_media_url(stored_url)
         _embed_media_exchange(user_id, message, "image", resolved_chat_id)
 
-        yield _sse_frame({'image_url': stored_url, 'revised_prompt': revised}, request_id, turn_id, attempt_id)
-        final_copy = _image_reply_copy(message, stored_url, revised, reference=bool(reference_image))
+        yield _sse_frame({'image_url': public_url, 'revised_prompt': revised}, request_id, turn_id, attempt_id)
+        final_copy = _image_reply_copy(message, public_url, revised, reference=bool(reference_image))
         yield _sse_frame({'reply': final_copy}, request_id, turn_id, attempt_id)
 
         if marcus:
             try:
                 marcus.memory.add_message(
                     resolved_chat_id, "assistant",
-                    f"{final_copy}\n\n[Image: {stored_url}]", image_url=stored_url,
+                    f"{final_copy}\n\n[Image: {public_url}]", image_url=public_url,
                 )
             except Exception:
                 pass
@@ -3443,7 +3460,8 @@ def _dispatch_multi_json(user_id, message, chat_id, image_data, display_message=
             image_url, prompt=message, revised_prompt=revised,
             provider=image_result.provider_name, chat_id=chat_id,
         )
-        image_url = media_record["local_path"] if media_record else image_url
+        stored_url = _safe_persist_url(media_record, image_url)
+        image_url = _public_media_url(stored_url) if stored_url else ""
     else:
         print(f"[Router]   IMAGE failed: {image_result.error}")
 
@@ -3560,17 +3578,22 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
                 image_url, prompt=message, revised_prompt=revised,
                 provider=image_result.provider_name, chat_id=resolved_chat_id,
             )
-            stored_url = media_record["local_path"] if media_record else image_url
+            stored_url = _safe_persist_url(media_record, image_url)
+            public_url = _public_media_url(stored_url) if stored_url else ""
+            if not public_url:
+                yield _sse_frame({"error": "Image generated but could not be saved. Please try again."}, request_id, turn_id, attempt_id)
+                yield _sse_frame({"done": True, "chat_id": resolved_chat_id, "updated_title": updated_title}, request_id, turn_id, attempt_id)
+                return
 
-            yield _sse_frame({"image_url": stored_url, "revised_prompt": revised}, request_id, turn_id, attempt_id)
-            asset_copy = _image_reply_copy(message, stored_url, revised)
+            yield _sse_frame({"image_url": public_url, "revised_prompt": revised}, request_id, turn_id, attempt_id)
+            asset_copy = _image_reply_copy(message, public_url, revised)
             yield _sse_frame({"token": asset_copy}, request_id, turn_id, attempt_id)
 
             if marcus:
                 try:
                     marcus.memory.add_message(
                         resolved_chat_id, "assistant",
-                        f"{asset_copy}\n\n[Image: {stored_url}]", image_url=stored_url,
+                        f"{asset_copy}\n\n[Image: {public_url}]", image_url=public_url,
                     )
                 except Exception:
                     pass
@@ -4088,6 +4111,7 @@ def api_generate_image():
         if reference_image:
             prefer = "hf_only"
         requested_model = str(data.get("model") or "").strip() or None
+        chat_id = str(data.get("chat_id") or data.get("session_id") or "").strip()
 
         if not prompt:
             return jsonify({"status": "error", "message": "Please describe the image you want to create."}), 400
@@ -4130,10 +4154,41 @@ def api_generate_image():
         print(f"[IMAGE] Success — url={image_url} provider={result.provider_name} latency={result.latency_ms:.0f}ms")
 
         revised = str(result.data.get("revised_prompt") or "")
-        reply_copy = _image_reply_copy(prompt, image_url, revised, reference=bool(reference_image))
+        media = get_media_manager(user_id)
+        media_record = media.save_image(
+            image_url, prompt=prompt, revised_prompt=revised,
+            provider=result.provider_name, chat_id=chat_id,
+        )
+        stored_url = _safe_persist_url(media_record, image_url)
+        if not stored_url:
+            return jsonify({
+                "status": "error",
+                "message": "Image generated but could not be saved. Please try again.",
+            }), 500
+        public_url = _public_media_url(stored_url)
+
+        reply_copy = _image_reply_copy(prompt, public_url, revised, reference=bool(reference_image))
+        if chat_id:
+            _embed_media_exchange(user_id, prompt, "image", chat_id)
+            reference_data = ""
+            if isinstance(reference_image, dict):
+                reference_data = str(reference_image.get("data") or reference_image.get("url") or "")
+            _persist_chat_message(
+                user_id, chat_id, "user", clean_user_display_text(prompt),
+                image_data=reference_data,
+            )
+            _persist_chat_message(
+                user_id, chat_id, "assistant",
+                f"{reply_copy}\n\n[Image: {public_url}]", image_url=public_url,
+            )
+
         return jsonify({
             "status": "success",
-            "image_url": image_url,
+            "image_url": public_url,
+            "image_path": stored_url,
+            "media_id": (media_record or {}).get("media_id", ""),
+            "r2_key": (media_record or {}).get("r2_key", ""),
+            "mode": result.data.get("mode", ""),
             "revised_prompt": revised,
             "reply": reply_copy,
             "text": reply_copy,
