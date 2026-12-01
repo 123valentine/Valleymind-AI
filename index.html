@@ -663,51 +663,12 @@
     filter:brightness(1.15) !important;
   }
 
-  /* —— Premium Image Result Card ———————————————————————————————— */
-  .img-result-card {
-    width:100%; max-width:100%; border-radius:16px; overflow:hidden;
-    background:rgba(15,23,42,0.7); border:1px solid rgba(255,255,255,0.06);
-    backdrop-filter:blur(8px);
-    animation:cardFadeIn 0.5s ease-out;
-    box-sizing:border-box;
-  }
-  .img-result-card .card-image {
-    width:100%; display:block; cursor:pointer;
-    transition:transform 0.3s ease;
-  }
-  .img-result-card .card-image:hover { transform:scale(1.01); }
-  .img-result-card .card-body { padding:16px 20px; }
-  .img-result-card .card-meta {
-    display:flex; align-items:center; justify-content:space-between;
-    font-size:11px; color:#475569; margin-bottom:12px;
-  }
-  /* Actions live in their own row under the image: icon-only circles, never
-     overlaid on the picture or on any caption text. */
-  .img-result-card .card-actions,
-  .img-result-card .card-actions-row { display:flex; gap:8px; justify-content:flex-end; align-items:center; flex-wrap:wrap; }
-  .img-result-card .card-actions a,
-  .img-result-card .card-actions button {
-    flex:1; display:flex; align-items:center; justify-content:center; gap:6px;
-    padding:8px 14px; border-radius:10px; font-size:12px; font-weight:600;
-    cursor:pointer; text-decoration:none; transition:all 0.2s; border:none;
-  }
-  .img-result-card .btn-download {
-    flex:0 0 36px; width:36px; height:36px; min-width:36px; padding:0;
-    border-radius:50%; background:rgba(0,212,255,0.15); color:#00d4ff;
-    border:1px solid rgba(0,212,255,0.25) !important;
-  }
-  .img-result-card .btn-download:hover {
-    background:rgba(0,212,255,0.3);
-  }
-  .img-result-card .btn-regenerate {
-    flex:0 0 36px; width:36px; height:36px; min-width:36px; padding:0;
-    border-radius:50%; background:rgba(148,163,184,0.14); color:#94a3b8;
-    border:1px solid rgba(148,163,184,0.28) !important;
-    display:flex; align-items:center; justify-content:center;
-  }
-  .img-result-card .btn-regenerate:hover {
-    background:rgba(148,163,184,0.26); color:#e2e8f0;
-  }
+  /* The legacy .img-result-card portrait template (white-bar portrait card
+     + right-aligned external Regenerate/Download row) has been removed. All
+     image/video result cards now use the unified .vm-final-media-card
+     (280x280 full-bleed curved square, edge-to-edge media) with Regenerate
+     / Download buttons pinned inside the bottom-right via
+     .vm-media-overlay-actions. */
   .vm-media-regenerate { border-color:rgba(255,255,255,0.32) !important; }
   .vm-media-regenerate:hover { background:rgba(0,212,255,0.3); color:#fff; }
   @keyframes cardFadeIn {
