@@ -500,8 +500,8 @@ def _call_hf_image(
 def _call_comfy_space_image(
     prompt: str,
     image_bytes: bytes | None = None,
-    size=(512, 512),
-    steps: int = 4,
+    size=(1024, 1024),
+    steps: int = 8,
     strength: float = 0.65,
     timeout: int = 120,
 ) -> bytes:
@@ -607,7 +607,7 @@ def generate_comfy_space_image(
     reference_image: dict | bytes | str | None = None,
     size=None,
     mode: str | None = None,
-    steps: int = 4,
+    steps: int = 8,
     strength: float = 0.65,
 ) -> dict:
     """Create or edit an image on the HF CPU Space and stage it for R2 upload.
@@ -629,7 +629,7 @@ def generate_comfy_space_image(
     resolved_prompt = _sanitize_prompt(prompt)
     if not resolved_prompt:
         raise RuntimeError("Prompt is empty after sanitization.")
-    width, height = _parse_size(size, default=(512, 512))
+    width, height = _parse_size(size, default=(1024, 1024))
 
     data = _call_comfy_space_image(
         resolved_prompt,

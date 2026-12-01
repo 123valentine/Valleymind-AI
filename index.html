@@ -543,6 +543,34 @@
     height:100%;
     display:block;
     object-fit:cover;
+    border-radius:20px;
+  }
+  /* Regenerate / Download buttons live inside the bottom-right of the card. */
+  .vm-media-result-frame .vm-media-card-actions {
+    position:absolute;
+    bottom:12px;
+    right:12px;
+    z-index:10;
+    display:flex;
+    gap:8px;
+  }
+  .vm-media-result-frame .vm-media-card-actions .vm-icon-download {
+    width:36px; height:36px; min-width:36px; padding:0; border-radius:50%;
+    background:rgba(0,212,255,0.15); color:#00d4ff;
+    border:1px solid rgba(0,212,255,0.25) !important;
+    display:inline-flex; align-items:center; justify-content:center; cursor:pointer;
+  }
+  .vm-media-result-frame .vm-media-card-actions .vm-icon-download:hover {
+    background:rgba(0,212,255,0.3);
+  }
+  .vm-media-result-frame .vm-media-card-actions .btn-regenerate {
+    width:36px; height:36px; min-width:36px; padding:0; border-radius:50%;
+    background:rgba(148,163,184,0.14); color:#94a3b8;
+    border:1px solid rgba(148,163,184,0.28) !important;
+    display:inline-flex; align-items:center; justify-content:center; cursor:pointer;
+  }
+  .vm-media-result-frame .vm-media-card-actions .btn-regenerate:hover {
+    background:rgba(148,163,184,0.26); color:#e2e8f0;
   }
   .vm-media-result-frame-video video { object-fit:contain; }
 
@@ -7915,10 +7943,10 @@ function renderStreamVideoResultCard(media, displayText) {
   videoFrame.appendChild(video);
   vidBubble.appendChild(videoFrame);
 
-  /* Action buttons row: circular icon-only controls. */
+  /* Action buttons row: circular icon-only controls inside the card. */
   var btnRow = document.createElement("div");
   btnRow.className = "vm-media-card-actions";
-  btnRow.style.cssText = "display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;justify-content:flex-end;";
+  btnRow.style.cssText = "position:absolute;bottom:12px;right:12px;z-index:10;display:flex;gap:8px;";
 
   var downloadIcon = typeof window.VMDownloadIconSvg === "function"
     ? window.VMDownloadIconSvg() : "";
@@ -7954,7 +7982,7 @@ function renderStreamVideoResultCard(media, displayText) {
     if (input) { input.value = media.query || "Regenerate this video"; input.focus(); }
   };
   btnRow.appendChild(regenBtn);
-  vidBubble.appendChild(btnRow);
+  videoFrame.appendChild(btnRow);
 
   vidDiv.appendChild(vidBubble);
   var host = document.getElementById("messages");
@@ -13602,29 +13630,26 @@ function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant) {
         wrapper.className = "assistant-message";
 
         var card = document.createElement("div");
-        card.className = "img-result-card";
+        card.className = "vm-media-result-frame";
 
-        // Image
+        // Image fills the full-bleed curved square frame (no white strip).
         var imgWrap = document.createElement("div");
-        imgWrap.className = "card-image-wrap vm-media-result-frame";
+        imgWrap.className = "card-image-wrap";
+        imgWrap.style.cssText = "width:100%;height:100%;position:relative;";
         var img = document.createElement("img");
         img.className = "card-image";
         img.src = imageUrl;
         img.alt = "Generated image";
         img.loading = "lazy";
+        img.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;border-radius:20px;";
         img.onclick = function () { openImageViewer(imageUrl); };
         img.onerror = function () { this.style.display = "none"; };
         imgWrap.appendChild(img);
         card.appendChild(imgWrap);
 
-        // Body — only actions, no prompt
-        var body = document.createElement("div");
-        body.className = "card-body";
-        body.style.padding = "12px 16px";
-
-        // Actions row
-        var actionsRow = document.createElement("div");
-        actionsRow.className = "card-actions card-actions-row";
+        // Regenerate / Download buttons inside the bottom-right of the card.
+        var btnRow = document.createElement("div");
+        btnRow.className = "vm-media-card-actions";
 
         var dlBtn = document.createElement("button");
         dlBtn.type = "button";
@@ -13635,7 +13660,7 @@ function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant) {
         dlBtn.setAttribute("aria-label", "Download");
         dlBtn.innerHTML = VMDownloadIconSvg();
         dlBtn.onclick = function (e) { e.stopPropagation(); };
-        actionsRow.appendChild(dlBtn);
+        btnRow.appendChild(dlBtn);
 
         var editBtn = document.createElement("button");
         editBtn.type = "button";
@@ -13651,12 +13676,14 @@ function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant) {
             editInput.value = prompt || "";
             editInput.focus();
         };
-        actionsRow.appendChild(editBtn);
-        body.appendChild(actionsRow);
+        btnRow.appendChild(editBtn);
+        card.appendChild(btnRow);
 
-        // Edit area
+        // Edit area (toggled by Regenerate) lives just below the card.
         var editArea = document.createElement("div");
         editArea.className = "card-edit-area";
+        editArea.style.display = "none";
+        editArea.style.cssText = "margin-top:10px;padding:10px;border-radius:12px;background:rgba(15,23,42,0.6);border:1px solid rgba(255,255,255,0.06);";
 
         var editInput = document.createElement("textarea");
         editInput.className = "edit-prompt-input";
@@ -13666,6 +13693,7 @@ function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant) {
 
         var editActions = document.createElement("div");
         editActions.className = "edit-actions";
+        editActions.style.cssText = "margin-top:8px;display:flex;gap:8px;";
 
         var genBtn = document.createElement("button");
         genBtn.className = "btn-edit-gen";
@@ -13694,10 +13722,9 @@ function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant) {
         editActions.appendChild(cancelBtn);
 
         editArea.appendChild(editActions);
-        body.appendChild(editArea);
 
-        card.appendChild(body);
         wrapper.appendChild(card);
+        wrapper.appendChild(editArea);
 
         var container = document.getElementById("messages");
         container.appendChild(wrapper);
@@ -15037,6 +15064,14 @@ window.send = async function () {
             if (sentImage && sentImage.length > 0) body.image = sentImage[0];
         }
 
+        // Mount the curved vortex card instantly on client-side submit for an
+        // image/video edit/reframe, so it appears the moment the user sends.
+        if (sentImage && sentImage.length > 0 &&
+            !document.getElementById("imgGenSkeletonWrapper") &&
+            !document.getElementById("imgGenSkeleton")) {
+            showImageGenSkeleton(true);
+        }
+
         var streamRes = await fetch(apiUrl("/chat/stream"), {
             method: "POST",
             credentials: "include",
@@ -15179,6 +15214,37 @@ window.send = async function () {
                             vortexLabel.textContent = videoLabel;
                         }
                         document.getElementById("messages").scrollTop = document.getElementById("messages").scrollHeight;
+                    }
+                    continue;
+                }
+
+                /* ---- MEDIA PENDING / STATUS → vortex loader stages ----
+                   The server emits media_pending (intent/generating/saving)
+                   the moment image/video intent is classified, so the curved
+                   blue vortex card is up before the 40-90s generation call. */
+                if (evt.type === "media_pending" || evt.media_status) {
+                    var mType = String(evt.media_type || "image");
+                    var mStage = String(evt.stage || "");
+                    var mMsg = evt.message || "";
+                    var mMounted = document.getElementById("imgGenSkeletonWrapper") || document.getElementById("imgGenSkeleton");
+                    if (!mMounted && (mStage === "intent" || mStage === "generating")) {
+                        if (/video/i.test(mType)) {
+                            showVideoGenSkeleton();
+                        } else {
+                            showImageGenSkeleton(!!evt.reference);
+                        }
+                        mMounted = document.getElementById("imgGenSkeletonWrapper") || document.getElementById("imgGenSkeleton");
+                    }
+                    if (mMounted) {
+                        statusIndicator = mMounted;
+                        if (mMsg) {
+                            var mLabel = mMounted.querySelector(".vm-status-label");
+                            if (mLabel) mLabel.textContent = mMsg;
+                        }
+                        if (/saving/i.test(mStage)) {
+                            var mSave = mMounted.querySelector(".vm-status-label");
+                            if (mSave) mSave.textContent = "Saving to your library...";
+                        }
                     }
                     continue;
                 }

@@ -182,15 +182,17 @@ const videoCard = ctx.window.VMRichRenderAddons.imageCardHtml(
 check('video card renders at 16/9', /width:208px/.test(videoCard) && /height:117px/.test(videoCard) && /aspect-ratio:16\/9/.test(videoCard));
 
 // ── Video result card buttons are icons, not text links ────────────────────
-const videoButtons = html.match(/\/\* Action buttons row: circular icon-only controls\. \*\/[\s\S]*?vidBubble\.appendChild\(btnRow\);/);
+const videoButtons = html.match(/\/\* Action buttons row: circular icon-only controls[\s\S]*?videoFrame\.appendChild\(btnRow\);/);
 check('video action row source extracted', !!videoButtons);
 if (videoButtons) {
   const vidBubble = makeElement('div');
+  const videoFrame = makeElement('div');
   ctx.vidBubble = vidBubble;
+  ctx.videoFrame = videoFrame;
   ctx.evt = { video_url: '/static/generated/clip.mp4', query: 'a city at night' };
   vm.runInContext(videoButtons[0], ctx);
-  const download = findByClass(vidBubble, 'vm-media-download');
-  const regenerate = findByClass(vidBubble, 'vm-media-regenerate');
+  const download = findByClass(videoFrame, 'vm-media-download');
+  const regenerate = findByClass(videoFrame, 'vm-media-regenerate');
   check('video download is a circular icon-only button',
     !!download && download.tagName === 'BUTTON' && download.title === 'Download' &&
     download.getAttribute('aria-label') === 'Download' && /<svg/.test(download.innerHTML));

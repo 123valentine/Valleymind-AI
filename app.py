@@ -2959,6 +2959,9 @@ def _stream_video_state(state: dict, resolved_chat_id: str, updated_title=None, 
     intro, followups = asset_generation_copy("video", message) if message else ("", "")
     intro = _privacy_guard(intro)
     followups = _privacy_guard(followups)
+    media_type = "video"
+    yield _vm_media_status_frame(media_type, "intent", request_id, turn_id, attempt_id)
+    yield _vm_media_status_frame(media_type, "generating", request_id, turn_id, attempt_id)
     yield _sse_frame({'intent': 'generating_video', 'query': '', 'status': 'preparing', 'status_message': 'Preparing video generation...'}, request_id, turn_id, attempt_id)
     if intro:
         yield _sse_frame({'token': intro}, request_id, turn_id, attempt_id)
@@ -2968,6 +2971,7 @@ def _stream_video_state(state: dict, resolved_chat_id: str, updated_title=None, 
     if state["error"]:
         yield _sse_frame({'error': public_video_error(state['error'])}, request_id, turn_id, attempt_id)
     else:
+        yield _vm_media_status_frame(media_type, "saving", request_id, turn_id, attempt_id)
         yield _sse_frame({'video_url': state['stored_url']}, request_id, turn_id, attempt_id)
         if followups:
             yield _sse_frame({'token': followups}, request_id, turn_id, attempt_id)
@@ -3096,6 +3100,7 @@ def _dispatch_image_json(user_id, message, chat_id, image_data, reference_image=
         prompt=prompt,
         api_key=config.gemini_api_key or None,
         enhance=True,
+        steps=8,
         reference_image=reference_image,
         mode="image_to_image" if reference_image else "text_to_image",
         prefer="hf_only" if reference_image else None,
@@ -3160,6 +3165,9 @@ def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_sessi
 
     def generate():
         updated_title = None
+        media_type = "image"
+        yield _vm_media_status_frame(media_type, "intent", request_id, turn_id, attempt_id)
+        yield _vm_media_status_frame(media_type, "generating", request_id, turn_id, attempt_id)
         activity_payload = _tag_sse_frames(
             drain_sse_activities(activity_session), request_id, turn_id, attempt_id
         )
@@ -3198,6 +3206,7 @@ def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_sessi
             prompt=_build_image_user_context(user_id, message),
             api_key=config.gemini_api_key or None,
             enhance=True,
+            steps=8,
             reference_image=reference_image,
             mode="image_to_image" if reference_image else "text_to_image",
             prefer="hf_only" if reference_image else None,
@@ -3215,6 +3224,7 @@ def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_sessi
         print(f"[Router]   IMAGE success — provider={result.provider_name} latency={result.latency_ms:.0f}ms")
 
         media = get_media_manager(user_id)
+        yield _vm_media_status_frame(media_type, "saving", request_id, turn_id, attempt_id)
         media_record = media.save_image(
             image_url, prompt=message, revised_prompt=revised,
             provider=result.provider_name, chat_id=resolved_chat_id,
@@ -3324,6 +3334,33 @@ def _sse_frame(payload, request_id="", turn_id="", attempt_id=""):
     if attempt_id:
         event["attempt_id"] = attempt_id
     return f"data: {json.dumps(event)}\n\n"
+
+
+def _vm_media_status_frame(media_type, stage, request_id="", turn_id="", attempt_id=""):
+    """Immediate media-status SSE frame so the frontend can mount the curved
+    blue vortex loader the instant image/video intent is classified, well
+    before the 40-90s Hugging Face generation call returns.
+
+    Stages:
+      intent    - router classified image/video create/edit/reframe
+      generating- HF Space/video call has started
+      saving    - result is about to be persisted to the library (R2/GridFS)
+    """
+    messages = {
+        "intent": "Understanding your intent...",
+        "saving": "Saving to your library...",
+    }
+    if stage == "generating":
+        messages["generating"] = "Generating your video..." if media_type == "video" else "Generating your image..."
+    return _sse_frame(
+        {
+            "type": "media_pending",
+            "media_type": media_type,
+            "stage": stage,
+            "message": messages[stage],
+        },
+        request_id, turn_id, attempt_id,
+    )
 
 
 def _tag_sse_frames(payload, request_id="", turn_id="", attempt_id=""):
@@ -3561,6 +3598,9 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
                 yield _sse_frame({"error": str(exc)}, request_id, turn_id, attempt_id)
 
         # ── 2. Generate image via ProviderManager ─────────────────────
+        media_type = "image"
+        yield _vm_media_status_frame(media_type, "intent", request_id, turn_id, attempt_id)
+        yield _vm_media_status_frame(media_type, "generating", request_id, turn_id, attempt_id)
         yield _sse_frame({"intent": "generating_image", "query": message}, request_id, turn_id, attempt_id)
 
         image_result = pm.get_manager().execute(
@@ -3568,6 +3608,7 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
             prompt=_build_image_user_context(user_id, message),
             api_key=config.gemini_api_key or None,
             enhance=True,
+            steps=8,
         )
 
         if image_result.success:
@@ -3576,6 +3617,7 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
             print(f"[Router]   IMAGE success — provider={image_result.provider_name} latency={image_result.latency_ms:.0f}ms")
 
             media = get_media_manager(user_id)
+            yield _vm_media_status_frame(media_type, "saving", request_id, turn_id, attempt_id)
             media_record = media.save_image(
                 image_url, prompt=message, revised_prompt=revised,
                 provider=image_result.provider_name, chat_id=resolved_chat_id,
