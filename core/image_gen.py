@@ -505,10 +505,20 @@ def _call_comfy_space_image(
     strength: float = 0.65,
     timeout: int = 120,
 ) -> bytes:
-    """Call our HF Space unified image endpoint and return its PNG bytes."""
+    """Call our HF Space unified image endpoint and return its PNG bytes.
+
+    The Space sleeps when idle, so a 502/503/504 or a connection timeout is
+    treated as a cold start: retry exactly once with the same generous timeout
+    before the outer provider chain is allowed to try a backup.
+    """
     token = hf_connectors.hf_token()
     if not token:
-        raise RuntimeError("Cloud image token unavailable")
+        print(
+            "[ComfySpaceImageProvider] ERROR: HF_TOKEN is not set. "
+            "Set HF_TOKEN in the Render dashboard Environment tab so the "
+            "private HF image Space can be called."
+        )
+        raise RuntimeError("Cloud image token unavailable: HF_TOKEN is not configured")
 
     width = max(64, min(1024, int(size[0] or 512)))
     height = max(64, min(1024, int(size[1] or 512)))
@@ -524,29 +534,70 @@ def _call_comfy_space_image(
         payload["image_base64"] = base64.b64encode(image_bytes).decode("ascii")
         payload["strength"] = max(0.05, min(0.95, float(strength or 0.65)))
 
-    response = requests.post(
-        f"{COMFY_SPACE_IMAGE_URL}/generate-image",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        json=payload,
-        timeout=timeout,
+    endpoint = f"{COMFY_SPACE_IMAGE_URL}/generate-image"
+    attempts = 2
+    response = None
+    last_detail = ""
+    mode_label = "edit" if image_bytes is not None else "create"
+    for attempt in range(1, attempts + 1):
+        try:
+            response = requests.post(
+                endpoint,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=timeout,
+            )
+        except Exception as exc:
+            response = None
+            last_detail = f"{type(exc).__name__}: {exc}"
+            print(
+                f"[ComfySpaceImageProvider] attempt {attempt}/{attempts} "
+                f"{mode_label} request failed — {last_detail}"
+            )
+        else:
+            if response.status_code == 200:
+                break
+            last_detail = (
+                f"HTTP {response.status_code}: "
+                f"{str(getattr(response, 'text', ''))[:300]}"
+            )
+            print(
+                f"[ComfySpaceImageProvider] attempt {attempt}/{attempts} "
+                f"{mode_label} {last_detail}"
+            )
+            if response.status_code not in (502, 503, 504):
+                break
+        if attempt < attempts:
+            print(
+                "[ComfySpaceImageProvider] HF Space looks asleep; retrying once "
+                f"with a {timeout}s timeout..."
+            )
+
+    if response is None or response.status_code != 200:
+        raise RuntimeError(f"Image service unavailable ({last_detail or 'no response'})")
+
+    print(
+        f"[ComfySpaceImageProvider] success HTTP 200 — mode={mode_label} "
+        f"endpoint={COMFY_SPACE_IMAGE_URL}"
     )
-    if response.status_code != 200:
-        detail = str(getattr(response, "text", ""))[:300]
-        raise RuntimeError(f"Image HTTP {response.status_code}: {detail}")
     body = response.json()
     if not isinstance(body, dict) or not body.get("ok"):
+        print("[ComfySpaceImageProvider] ERROR: response JSON was not a successful image payload")
         raise RuntimeError("Image service returned an invalid response")
     encoded = str(body.get("image_base64") or "").strip()
     if not encoded:
+        print("[ComfySpaceImageProvider] ERROR: response contained no image_base64 data")
         raise RuntimeError("Image service returned no image data")
     try:
         data = base64.b64decode(encoded, validate=False)
     except Exception as exc:
+        print(f"[ComfySpaceImageProvider] ERROR: image_base64 decode failed — {exc}")
         raise RuntimeError("Image service returned unreadable image data") from exc
     if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        print("[ComfySpaceImageProvider] ERROR: payload did not start with a PNG signature")
         raise RuntimeError("Image service did not return a PNG")
     return data
 
@@ -595,6 +646,7 @@ def generate_comfy_space_image(
         "effective_prompt": resolved_prompt,
         "text": "",
         "mode": "image_to_image" if is_edit else "text_to_image",
+        "provider": "HF",
     }
 
 

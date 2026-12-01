@@ -99,6 +99,11 @@ class ComfySpaceImageProvider(BaseProvider):
         from core.image_gen import generate_comfy_space_image
 
         start = time.perf_counter()
+        mode_label = "edit" if kwargs.get("reference_image") else "create"
+        print(
+            f"[ComfySpaceImageProvider] Priority #1 {mode_label} — "
+            f"prompt={str(kwargs.get('prompt', ''))[:100]!r}"
+        )
         try:
             result = generate_comfy_space_image(
                 prompt=kwargs.get("prompt", ""),
@@ -109,6 +114,7 @@ class ComfySpaceImageProvider(BaseProvider):
                 strength=kwargs.get("strength", 0.65),
             )
             elapsed = (time.perf_counter() - start) * 1000
+            print(f"[ComfySpaceImageProvider] {mode_label} succeeded in {elapsed:.0f}ms")
             return ProviderResult(
                 success=True,
                 data=result,
@@ -117,6 +123,10 @@ class ComfySpaceImageProvider(BaseProvider):
             )
         except Exception as exc:
             elapsed = (time.perf_counter() - start) * 1000
+            print(
+                f"[ComfySpaceImageProvider] {mode_label} FAILED in {elapsed:.0f}ms — "
+                f"{type(exc).__name__}: {exc}"
+            )
             return ProviderResult(
                 success=False,
                 error=str(exc),

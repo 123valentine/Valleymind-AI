@@ -411,6 +411,141 @@
     100% { background-position:-200% 0; }
   }
 
+  /* —— Curved electric-blue vortex media loader ———————————————————
+     One square frame for generation and for the finished asset, so the
+     loader crossfades into the result without the card jumping size. */
+  .vm-media-loader-card {
+    position:relative;
+    width:100%;
+    max-width:340px;
+    aspect-ratio:1 / 1;
+    height:auto;
+    border-radius:20px;
+    background:#03060f;
+    overflow:hidden;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    border:1px solid rgba(56,139,253,0.25);
+    box-shadow:0 12px 36px rgba(0,0,0,0.65), inset 0 0 32px rgba(14,65,180,0.28);
+    isolation:isolate;
+    transition:opacity 0.26s ease, transform 0.26s ease;
+  }
+  .vm-media-loader-card.vm-gen-video,
+  .vm-media-loader-card.vm-gen-edit { max-width:340px; }
+  .vm-media-loader-card.vm-loader-fadeout,
+  .vm-loader-fadeout .vm-media-loader-card { opacity:0; transform:scale(0.985); }
+  .vm-vortex-ring-outer {
+    position:absolute;
+    width:135%;
+    height:135%;
+    border-radius:50%;
+    background:conic-gradient(
+      from 0deg,
+      transparent 0deg,
+      rgba(15,76,220,0.12) 55deg,
+      rgba(37,137,255,0.85) 115deg,
+      rgba(135,206,255,0.95) 138deg,
+      rgba(29,108,245,0.35) 170deg,
+      transparent 215deg,
+      rgba(24,119,255,0.7) 295deg,
+      rgba(110,190,255,0.85) 315deg,
+      transparent 360deg
+    );
+    filter:blur(14px);
+    animation:vmVortexSpin 3.4s linear infinite;
+    z-index:1;
+  }
+  .vm-vortex-ring-inner {
+    position:absolute;
+    width:96%;
+    height:96%;
+    border-radius:50%;
+    background:conic-gradient(
+      from 180deg,
+      transparent 0deg,
+      rgba(59,160,255,0.75) 65deg,
+      rgba(180,230,255,0.9) 85deg,
+      transparent 130deg,
+      transparent 230deg,
+      rgba(29,115,250,0.65) 285deg,
+      transparent 340deg
+    );
+    filter:blur(8px);
+    animation:vmVortexSpinReverse 2.6s linear infinite;
+    z-index:2;
+  }
+  .vm-vortex-core {
+    position:absolute;
+    inset:14%;
+    border-radius:50%;
+    background:radial-gradient(
+      circle,
+      #02040a 48%,
+      rgba(3,7,18,0.92) 76%,
+      rgba(10,32,82,0.35) 100%
+    );
+    z-index:3;
+  }
+  .vm-status-pill {
+    position:relative;
+    z-index:4;
+    display:inline-flex;
+    align-items:center;
+    gap:9px;
+    padding:9px 16px;
+    border-radius:999px;
+    background:rgba(6,12,28,0.78);
+    backdrop-filter:blur(10px);
+    -webkit-backdrop-filter:blur(10px);
+    border:1px solid rgba(88,166,255,0.32);
+    color:#e6f1ff;
+    font-family:inherit;
+    font-size:13px;
+    font-weight:500;
+    letter-spacing:0.01em;
+    box-shadow:0 4px 18px rgba(0,0,0,0.5);
+    transition:opacity 0.25s ease, transform 0.25s ease;
+  }
+  .vm-status-icon {
+    width:16px;
+    height:16px;
+    color:#58a6ff;
+    flex-shrink:0;
+    animation:vmIconPulse 1.6s ease-in-out infinite;
+  }
+  .vm-status-icon svg { width:16px; height:16px; display:block; }
+  .vm-status-text-fade { opacity:0; transform:translateY(3px); }
+  .vm-media-loader-card .skel-badge { display:none!important; }
+  @keyframes vmVortexSpin { to { transform:rotate(360deg); } }
+  @keyframes vmVortexSpinReverse { to { transform:rotate(-360deg); } }
+  @keyframes vmIconPulse {
+    0%, 100% { opacity:0.75; transform:scale(0.95); }
+    50% { opacity:1; transform:scale(1.08); }
+  }
+  /* Finished media uses the same curved square frame as the loader. */
+  .vm-media-result-frame {
+    position:relative;
+    width:100%;
+    max-width:340px;
+    aspect-ratio:1 / 1;
+    border-radius:20px;
+    overflow:hidden;
+    background:#03060f;
+    border:1px solid rgba(56,139,253,0.25);
+    box-shadow:0 12px 36px rgba(0,0,0,0.65), inset 0 0 32px rgba(14,65,180,0.28);
+    margin:0 auto;
+    box-sizing:border-box;
+  }
+  .vm-media-result-frame img,
+  .vm-media-result-frame video {
+    width:100%;
+    height:100%;
+    display:block;
+    object-fit:cover;
+  }
+  .vm-media-result-frame-video video { object-fit:contain; }
+
   /* —— Premium Image Result Card ———————————————————————————————— */
   .img-result-card {
     width:100%; max-width:100%; border-radius:16px; overflow:hidden;
@@ -7757,6 +7892,7 @@ function _vmHasRichMediaCard(text, url) {
    card can be deferred until the final reply text is available for dedup. */
 function renderStreamVideoResultCard(media, displayText) {
   if (!media || !media.url || typeof document === "undefined") return null;
+  if (typeof removeImageGenSkeleton === "function") removeImageGenSkeleton();
   var url = String(media.url);
   var vidDiv = document.createElement("div");
   vidDiv.className = "assistant-message";
@@ -7768,14 +7904,18 @@ function renderStreamVideoResultCard(media, displayText) {
     window.vmNotify("Your video is ready", String(displayText || "").slice(0, 110),
       { url: url, type: "video" });
   }
+  var videoFrame = document.createElement("div");
+  videoFrame.className = "vm-media-result-frame vm-media-result-frame-video";
   var video = document.createElement("video");
   video.src = url;
   video.controls = true;
   video.preload = "metadata";
-  video.style.cssText = "width:100%;max-height:480px;border-radius:8px;background:#000;";
+  video.style.cssText = "width:100%;height:100%;background:#000;";
   if (media.thumbnailUrl) video.poster = media.thumbnailUrl;
-  vidBubble.appendChild(video);
+  videoFrame.appendChild(video);
+  vidBubble.appendChild(videoFrame);
 
+  /* Action buttons row: circular icon-only controls. */
   var btnRow = document.createElement("div");
   btnRow.className = "vm-media-card-actions";
   btnRow.style.cssText = "display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;justify-content:flex-end;";
@@ -13314,6 +13454,53 @@ function vmScrollToFinishedCard(el) {
     if (container) container.scrollTop = container.scrollHeight;
 }
 
+var _VORTEX_ICONS = {
+    intent: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z"/></svg>',
+    image: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>',
+    video: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="14" height="14" rx="2.5"/><path d="M16 10l6-3v10l-6-3v-4z"/></svg>',
+    saving: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 16.5A4.5 4.5 0 0017.5 8h-1.8A7 7 0 104 14.9"/><path d="M12 12v9m0 0l-3-3m3 3l3-3"/></svg>'
+};
+
+/* Progressive status stages for the curved vortex loader. Returns a destroy
+   handle so the caller can stop every timer the moment the final media URL
+   arrives, then crossfade the vortex out. */
+function vmMountVortexLoader(wrapperEl, cardEl, mediaType) {
+    if (!cardEl || !cardEl.querySelector) return null;
+    var labelEl = cardEl.querySelector(".vm-status-label");
+    var iconEl = cardEl.querySelector(".vm-status-icon");
+    if (!labelEl || !iconEl) return null;
+    var kind = String(mediaType || "image").toLowerCase() === "video" ? "video" : "image";
+    var timers = [];
+
+    var setStage = function (text, iconKey) {
+        labelEl.classList.add("vm-status-text-fade");
+        timers.push(setTimeout(function () {
+            labelEl.textContent = text;
+            iconEl.innerHTML = _VORTEX_ICONS[iconKey] || _VORTEX_ICONS.intent;
+            labelEl.classList.remove("vm-status-text-fade");
+        }, 200));
+    };
+
+    setStage("Understanding your intent...", "intent");
+    timers.push(setTimeout(function () {
+        if (kind === "video") setStage("Generating your video...", "video");
+        else setStage("Generating your image...", "image");
+    }, 2800));
+    timers.push(setTimeout(function () {
+        setStage("Saving to your library...", "saving");
+    }, 32000));
+
+    var destroy = function () {
+        while (timers.length) {
+            var id = timers.pop();
+            try { clearTimeout(id); } catch (e) {}
+        }
+        if (wrapperEl) wrapperEl._vmLoaderDestroy = null;
+    };
+    if (wrapperEl) wrapperEl._vmLoaderDestroy = destroy;
+    return { destroy: destroy, setSaving: function () { setStage("Saving to your library...", "saving"); } };
+}
+
 function showGenerationSkeleton(kind) {
     var mode = String(kind || "image").toLowerCase();
     var isVideo = /video|video_progress/i.test(mode);
@@ -13327,38 +13514,53 @@ function showGenerationSkeleton(kind) {
     wrapper.dataset.generationKind = isVideo ? "video" : (isEdit ? "edit" : "image");
 
     var card = document.createElement("div");
-    card.className = "img-gen-skeleton";
+    card.className = "img-gen-skeleton vm-media-loader-card";
     if (isVideo) card.classList.add("vm-gen-video");
     else if (isEdit) card.classList.add("vm-gen-edit");
+    card.dataset.mediaType = isVideo ? "video" : "image";
+    card.setAttribute("role", "status");
+    card.setAttribute("aria-live", "polite");
 
-    var skelImage = document.createElement("div");
-    skelImage.className = "skel-image";
-    card.appendChild(skelImage);
+    var ringOuter = document.createElement("div");
+    ringOuter.className = "vm-vortex-ring-outer";
+    card.appendChild(ringOuter);
+    var ringInner = document.createElement("div");
+    ringInner.className = "vm-vortex-ring-inner";
+    card.appendChild(ringInner);
+    var core = document.createElement("div");
+    core.className = "vm-vortex-core";
+    card.appendChild(core);
 
-    var body = document.createElement("div");
-    body.className = "skel-body";
-    var line1 = document.createElement("div");
-    line1.className = "skel-line";
-    var line2 = document.createElement("div");
-    line2.className = "skel-line";
-    var line3 = document.createElement("div");
-    line3.className = "skel-line";
+    var pill = document.createElement("div");
+    pill.className = "vm-status-pill";
+    var icon = document.createElement("span");
+    icon.className = "vm-status-icon";
+    icon.setAttribute("aria-hidden", "true");
+    icon.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z"/></svg>';
+    var label = document.createElement("span");
+    label.className = "vm-status-label";
+    label.textContent = "Understanding your intent...";
+    pill.appendChild(icon);
+    pill.appendChild(label);
+    card.appendChild(pill);
+
+    /* Machine-readable legacy marker: video_progress and regression tests read
+       this element, while the visible status lives in the vortex pill above. */
     var badge = document.createElement("div");
     badge.className = "skel-badge";
     badge.textContent = isVideo
         ? "Generating video (~30–60s)..."
         : (isEdit ? "Editing your photo with AI (~15–30s)..." : "Generating image...");
-    body.appendChild(line1);
-    body.appendChild(line2);
-    body.appendChild(line3);
-    body.appendChild(badge);
-    card.appendChild(body);
+    card.appendChild(badge);
 
     wrapper.appendChild(card);
     var container = document.getElementById("messages");
     container.appendChild(wrapper);
     container.scrollTop = container.scrollHeight;
     _imgGenSkeletonEl = wrapper;
+    if (typeof vmMountVortexLoader === "function") {
+        vmMountVortexLoader(wrapper, card, isVideo ? "video" : "image");
+    }
     return wrapper;
 }
 
@@ -13372,10 +13574,18 @@ function showVideoGenSkeleton() {
 }
 
 function removeImageGenSkeleton() {
-    if (_imgGenSkeletonEl) {
-        _imgGenSkeletonEl.remove();
-        _imgGenSkeletonEl = null;
+    var el = _imgGenSkeletonEl || document.getElementById("imgGenSkeletonWrapper");
+    if (!el) return;
+    if (typeof el._vmLoaderDestroy === "function") {
+        try { el._vmLoaderDestroy(); } catch (e) {}
     }
+    _imgGenSkeletonEl = null;
+    var card = el.querySelector ? el.querySelector(".vm-media-loader-card") : null;
+    var fadeTarget = card || el;
+    if (fadeTarget && fadeTarget.classList) fadeTarget.classList.add("vm-loader-fadeout");
+    setTimeout(function () {
+        if (el.parentNode) el.parentNode.removeChild(el);
+    }, 260);
 }
 
 function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant) {
@@ -13396,7 +13606,7 @@ function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant) {
 
         // Image
         var imgWrap = document.createElement("div");
-        imgWrap.className = "card-image-wrap";
+        imgWrap.className = "card-image-wrap vm-media-result-frame";
         var img = document.createElement("img");
         img.className = "card-image";
         img.src = imageUrl;
@@ -14963,6 +15173,10 @@ window.send = async function () {
                         var skeletonBadge = statusIndicator.querySelector(".skel-badge");
                         if (skeletonBadge) {
                             skeletonBadge.textContent = videoLabel;
+                        }
+                        var vortexLabel = statusIndicator.querySelector(".vm-status-label");
+                        if (vortexLabel) {
+                            vortexLabel.textContent = videoLabel;
                         }
                         document.getElementById("messages").scrollTop = document.getElementById("messages").scrollHeight;
                     }
@@ -16808,28 +17022,45 @@ function addImageSkeleton() {
     if (welcome) welcome.style.display = "none";
     var wrapper = document.createElement("div");
     wrapper.className = "assistant-message";
+    wrapper.dataset.generationKind = "image";
     var bubble = document.createElement("div");
     bubble.className = "bubble";
     var skeleton = document.createElement("div");
-    skeleton.className = "img-skeleton";
+    skeleton.className = "vm-media-loader-card";
     skeleton.id = "imgGenSkeleton";
-    var label = document.createElement("div");
-    label.style.cssText = "color:#64748b;font-size:11px;margin-top:4px;";
-    label.textContent = "Creating image...";
+    skeleton.dataset.mediaType = "image";
+    skeleton.setAttribute("role", "status");
+    skeleton.setAttribute("aria-live", "polite");
+    skeleton.innerHTML =
+        '<div class="vm-vortex-ring-outer"></div>' +
+        '<div class="vm-vortex-ring-inner"></div>' +
+        '<div class="vm-vortex-core"></div>' +
+        '<div class="vm-status-pill">' +
+          '<span class="vm-status-icon" aria-hidden="true">' + _VORTEX_ICONS.intent + '</span>' +
+          '<span class="vm-status-label">Understanding your intent...</span>' +
+        '</div>';
     bubble.appendChild(skeleton);
-    bubble.appendChild(label);
     wrapper.appendChild(bubble);
     container.appendChild(wrapper);
     container.scrollTop = container.scrollHeight;
+    if (typeof vmMountVortexLoader === "function") {
+        vmMountVortexLoader(wrapper, skeleton, "image");
+    }
     return wrapper;
 }
 
 function removeImageSkeleton() {
     var skel = document.getElementById("imgGenSkeleton");
-    if (skel) {
-        var parent = skel.closest(".assistant-message");
-        if (parent) parent.remove();
+    if (!skel) return;
+    var parent = skel.closest(".assistant-message");
+    var target = parent || skel;
+    if (typeof target._vmLoaderDestroy === "function") {
+        try { target._vmLoaderDestroy(); } catch (e) {}
     }
+    skel.classList.add("vm-loader-fadeout");
+    setTimeout(function () {
+        if (target && target.parentNode) target.parentNode.removeChild(target);
+    }, 260);
 }
 
 function renderGeneratedImage(imageUrl, revisedPrompt, altText) {
@@ -16841,7 +17072,7 @@ function renderGeneratedImage(imageUrl, revisedPrompt, altText) {
     var bubble = document.createElement("div");
     bubble.className = "bubble";
     var imgWrap = document.createElement("div");
-    imgWrap.className = "vm-chat-media-card";
+    imgWrap.className = "vm-chat-media-card vm-media-result-frame";
     imgWrap.title = "Tap to open image";
     var img = document.createElement("img");
     img.src = imageUrl;
@@ -16872,7 +17103,7 @@ async function submitImageGen() {
             credentials: "include",
             headers: authHeaders({ "Content-Type": "application/json" }),
             body: JSON.stringify(payload),
-            timeoutMs: 120000,
+            timeoutMs: 300000,
         });
         var data = await res.json();
         if (!res.ok || data.status !== "success") {
@@ -16880,6 +17111,7 @@ async function submitImageGen() {
         }
         removeImageSkeleton();
         console.log("[TRACE FE] Received image_url from API:", data.image_url);
+        console.log("[TRACE FE] Provider:", data.provider);
         console.log("[TRACE FE] Full API response:", JSON.stringify(data));
         renderGeneratedImage(data.image_url, data.revised_prompt || "", data.text || "");
     } catch (err) {

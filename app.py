@@ -3133,6 +3133,7 @@ def _dispatch_image_json(user_id, message, chat_id, image_data, reference_image=
         "image_path": stored_url,
         "media_id": (media_record or {}).get("media_id", ""),
         "r2_key": (media_record or {}).get("r2_key", ""),
+        "provider": result.provider_name,
         "revised_prompt": revised,
         "reply": reply_copy,
         "text": reply_copy,
@@ -3226,7 +3227,7 @@ def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_sessi
         public_url = _public_media_url(stored_url)
         _embed_media_exchange(user_id, message, "image", resolved_chat_id)
 
-        yield _sse_frame({'image_url': public_url, 'revised_prompt': revised}, request_id, turn_id, attempt_id)
+        yield _sse_frame({'image_url': public_url, 'revised_prompt': revised, 'provider': result.provider_name}, request_id, turn_id, attempt_id)
         final_copy = _image_reply_copy(message, public_url, revised, reference=bool(reference_image))
         yield _sse_frame({'reply': final_copy}, request_id, turn_id, attempt_id)
 
@@ -3487,6 +3488,7 @@ def _dispatch_multi_json(user_id, message, chat_id, image_data, display_message=
         "reply": text_reply,
         "image_url": image_url,
         "revised_prompt": revised,
+        "provider": image_result.provider_name,
         "voice": voice,
         "detected_route": str(meta.get("detected_route") or ""),
         "groq_used": bool(meta.get("groq_used")),
@@ -3585,7 +3587,7 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
                 yield _sse_frame({"done": True, "chat_id": resolved_chat_id, "updated_title": updated_title}, request_id, turn_id, attempt_id)
                 return
 
-            yield _sse_frame({"image_url": public_url, "revised_prompt": revised}, request_id, turn_id, attempt_id)
+            yield _sse_frame({"image_url": public_url, "revised_prompt": revised, "provider": image_result.provider_name}, request_id, turn_id, attempt_id)
             asset_copy = _image_reply_copy(message, public_url, revised)
             yield _sse_frame({"token": asset_copy}, request_id, turn_id, attempt_id)
 
@@ -4188,6 +4190,7 @@ def api_generate_image():
             "image_path": stored_url,
             "media_id": (media_record or {}).get("media_id", ""),
             "r2_key": (media_record or {}).get("r2_key", ""),
+            "provider": result.provider_name,
             "mode": result.data.get("mode", ""),
             "revised_prompt": revised,
             "reply": reply_copy,
