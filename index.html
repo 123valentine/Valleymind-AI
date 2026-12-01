@@ -413,14 +413,15 @@
 
   /* —— Curved electric-blue vortex media loader ———————————————————
      One square frame for generation and for the finished asset, so the
-     loader crossfades into the result without the card jumping size. */
+     loader crossfades into the result without the card jumping size.
+     Pure vortex visual — status text lives in the existing thinking pill. */
   .vm-media-loader-card {
     position:relative;
     width:100%;
-    max-width:340px;
+    max-width:320px;
     aspect-ratio:1 / 1;
     height:auto;
-    border-radius:20px;
+    border-radius:18px;
     background:#03060f;
     overflow:hidden;
     display:flex;
@@ -432,7 +433,7 @@
     transition:opacity 0.26s ease, transform 0.26s ease;
   }
   .vm-media-loader-card.vm-gen-video,
-  .vm-media-loader-card.vm-gen-edit { max-width:340px; }
+  .vm-media-loader-card.vm-gen-edit { max-width:320px; }
   .vm-media-loader-card.vm-loader-fadeout,
   .vm-loader-fadeout .vm-media-loader-card { opacity:0; transform:scale(0.985); }
   .vm-vortex-ring-outer {
@@ -523,18 +524,20 @@
     0%, 100% { opacity:0.75; transform:scale(0.95); }
     50% { opacity:1; transform:scale(1.08); }
   }
-  /* Finished media uses the same curved square frame as the loader. */
+  /* Finished media uses the same curved square frame as the loader.
+     Exact 1:1 curved square with zero white bars — padding 0, edge-to-edge media. */
   .vm-media-result-frame {
     position:relative;
     width:100%;
-    max-width:340px;
+    max-width:320px;
     aspect-ratio:1 / 1;
-    border-radius:20px;
+    border-radius:18px;
     overflow:hidden;
     background:#03060f;
     border:1px solid rgba(56,139,253,0.25);
     box-shadow:0 12px 36px rgba(0,0,0,0.65), inset 0 0 32px rgba(14,65,180,0.28);
     margin:0 auto;
+    padding:0;
     box-sizing:border-box;
   }
   .vm-media-result-frame img,
@@ -543,16 +546,19 @@
     height:100%;
     display:block;
     object-fit:cover;
-    border-radius:20px;
+    margin:0;
+    border-radius:18px;
   }
   /* Regenerate / Download buttons live inside the bottom-right of the card. */
   .vm-media-result-frame .vm-media-card-actions {
     position:absolute;
-    bottom:12px;
-    right:12px;
-    z-index:10;
+    bottom:10px;
+    right:10px;
+    z-index:20;
     display:flex;
     gap:8px;
+    opacity:1;
+    visibility:visible;
   }
   .vm-media-result-frame .vm-media-card-actions .vm-icon-download {
     width:36px; height:36px; min-width:36px; padding:0; border-radius:50%;
@@ -13559,21 +13565,8 @@ function showGenerationSkeleton(kind) {
     core.className = "vm-vortex-core";
     card.appendChild(core);
 
-    var pill = document.createElement("div");
-    pill.className = "vm-status-pill";
-    var icon = document.createElement("span");
-    icon.className = "vm-status-icon";
-    icon.setAttribute("aria-hidden", "true");
-    icon.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z"/></svg>';
-    var label = document.createElement("span");
-    label.className = "vm-status-label";
-    label.textContent = "Understanding your intent...";
-    pill.appendChild(icon);
-    pill.appendChild(label);
-    card.appendChild(pill);
-
     /* Machine-readable legacy marker: video_progress and regression tests read
-       this element, while the visible status lives in the vortex pill above. */
+       this element, while the visible status lives in the thinking pill above. */
     var badge = document.createElement("div");
     badge.className = "skel-badge";
     badge.textContent = isVideo
@@ -13616,6 +13609,55 @@ function removeImageGenSkeleton() {
     }, 260);
 }
 
+/* Render the curved blue vortex card into a persistent media slot. The card is
+   pure vortex (no status pill): status text lives in the thinking pill above. */
+function vmRenderVortexInSlot(slot, mediaType) {
+    if (!slot || typeof document === "undefined") return null;
+    var isVideo = /video/i.test(String(mediaType || ""));
+    var card = document.createElement("div");
+    card.className = "vm-media-loader-card" + (isVideo ? " vm-gen-video" : "");
+    card.dataset.mediaType = isVideo ? "video" : "image";
+    card.setAttribute("role", "status");
+    card.setAttribute("aria-live", "polite");
+
+    var ringOuter = document.createElement("div");
+    ringOuter.className = "vm-vortex-ring-outer";
+    card.appendChild(ringOuter);
+    var ringInner = document.createElement("div");
+    ringInner.className = "vm-vortex-ring-inner";
+    card.appendChild(ringInner);
+    var core = document.createElement("div");
+    core.className = "vm-vortex-core";
+    card.appendChild(core);
+
+    slot.innerHTML = "";
+    slot.appendChild(card);
+    return card;
+}
+
+/* Mount a fresh assistant wrapper containing a .vm-chat-media-slot with the
+   curved blue vortex card, then (optionally) re-run a prompt via window.send.
+   Used for client-side submit and Regenerate so the loader appears instantly. */
+function vmMountMediaSlotVortex(mediaType, onMounted) {
+    var container = document.getElementById("messages");
+    if (!container) return null;
+    var welcome = document.getElementById("welcome");
+    if (welcome) welcome.style.display = "none";
+    var wrapper = document.createElement("div");
+    wrapper.className = "assistant-message";
+    wrapper.dataset.generationKind = /video/i.test(String(mediaType || "")) ? "video" : "image";
+    var slot = document.createElement("div");
+    slot.className = "vm-chat-media-slot";
+    slot.style.cssText =
+        "width:100%;max-width:320px;margin:0 auto 8px auto;display:flex;flex-direction:column;align-items:center;";
+    vmRenderVortexInSlot(slot, mediaType);
+    wrapper.appendChild(slot);
+    container.appendChild(wrapper);
+    container.scrollTop = container.scrollHeight;
+    if (typeof onMounted === "function") onMounted(wrapper, slot);
+    return { wrapper: wrapper, slot: slot };
+}
+
 function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant) {
     // History replay calls this with instant=true: no skeleton to remove and
     // no artificial wait, so a restored image appears exactly once.
@@ -13641,7 +13683,7 @@ function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant) {
         img.src = imageUrl;
         img.alt = "Generated image";
         img.loading = "lazy";
-        img.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;border-radius:20px;";
+        img.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;border-radius:18px;margin:0;";
         img.onclick = function () { openImageViewer(imageUrl); };
         img.onerror = function () { this.style.display = "none"; };
         imgWrap.appendChild(img);
@@ -13671,10 +13713,11 @@ function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant) {
             ? window.VMRegenerateIconSvg()
             : '<svg class="vm-regenerate-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 11-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';
         editBtn.onclick = function () {
-            card.classList.add("editing");
-            editArea.style.display = "block";
-            editInput.value = prompt || "";
-            editInput.focus();
+            /* Regenerate: mount the curved vortex card inside a media slot and
+               re-run the original prompt. */
+            vmMountMediaSlotVortex("image", function () {
+                try { window.send({message: prompt || "", displayMessage: prompt || ""}); } catch (e) {}
+            });
         };
         btnRow.appendChild(editBtn);
         card.appendChild(btnRow);
@@ -15066,10 +15109,14 @@ window.send = async function () {
 
         // Mount the curved vortex card instantly on client-side submit for an
         // image/video edit/reframe, so it appears the moment the user sends.
-        if (sentImage && sentImage.length > 0 &&
-            !document.getElementById("imgGenSkeletonWrapper") &&
-            !document.getElementById("imgGenSkeleton")) {
-            showImageGenSkeleton(true);
+        // The persistent .vm-chat-media-slot lives inside the assistant bubble
+        // wrapper so streaming text tokens never wipe it out; the SSE
+        // media_pending frame reuses this same slot (and corrects media type).
+        var _vmSubmitMediaType = (_hasVideo ? "video" : "image");
+        if ((sentImage && sentImage.length > 0) || _hasVideo) {
+            if (!document.querySelector(".vm-chat-media-slot")) {
+                vmMountMediaSlotVortex(_vmSubmitMediaType);
+            }
         }
 
         var streamRes = await fetch(apiUrl("/chat/stream"), {
@@ -15218,32 +15265,60 @@ window.send = async function () {
                     continue;
                 }
 
-                /* ---- MEDIA PENDING / STATUS → vortex loader stages ----
+                /* ---- MEDIA PENDING / STATUS → thinking pill + vortex card ----
                    The server emits media_pending (intent/generating/saving)
-                   the moment image/video intent is classified, so the curved
-                   blue vortex card is up before the 40-90s generation call. */
+                   the moment image/video intent is classified. We feed the
+                   stage into the existing thinking pill (single status source)
+                   and render the curved blue vortex card inside a persistent
+                   media slot above any streaming text tokens. */
                 if (evt.type === "media_pending" || evt.media_status) {
                     var mType = String(evt.media_type || "image");
                     var mStage = String(evt.stage || "");
-                    var mMsg = evt.message || "";
-                    var mMounted = document.getElementById("imgGenSkeletonWrapper") || document.getElementById("imgGenSkeleton");
-                    if (!mMounted && (mStage === "intent" || mStage === "generating")) {
-                        if (/video/i.test(mType)) {
-                            showVideoGenSkeleton();
-                        } else {
-                            showImageGenSkeleton(!!evt.reference);
-                        }
-                        mMounted = document.getElementById("imgGenSkeletonWrapper") || document.getElementById("imgGenSkeleton");
+
+                    /* 1. Feed the stage label into the existing thinking pill. */
+                    if (thinking && thinking._vmActivity) {
+                        var stageLabel = {
+                            intent: "Analyzing your request...",
+                            generating: /video/i.test(mType) ? "Crafting your video..." : "Crafting your image...",
+                            saving: /video/i.test(mType) ? "Your video is almost ready..." : "Your image is almost ready..."
+                        }[mStage] || "Thinking...";
+                        var stageOp = {
+                            intent: "media_understanding",
+                            generating: "media_generation",
+                            saving: "media_saving"
+                        }[mStage] || "media_stage";
+                        thinking._vmActivity.ingest({
+                            event_id: "media_" + mStage,
+                            operation: stageOp,
+                            status: "started",
+                            label: stageLabel
+                        });
                     }
-                    if (mMounted) {
-                        statusIndicator = mMounted;
-                        if (mMsg) {
-                            var mLabel = mMounted.querySelector(".vm-status-label");
-                            if (mLabel) mLabel.textContent = mMsg;
+
+                    /* 2. Mount a persistent media slot inside the assistant bubble
+                       wrapper (above .bubble) so streaming text never wipes out
+                       the vortex card, then render the vortex card into it. */
+                    var live = VMEnsureLiveAssistantBubble(
+                        thinking, _regenCtx, _vmTurnGuard ? _vmTurnGuard.turnId : ""
+                    );
+                    var wrapper = live ? live.wrapper : null;
+                    if (wrapper) {
+                        var slot = wrapper.querySelector(".vm-chat-media-slot");
+                        if (!slot) {
+                            slot = document.createElement("div");
+                            slot.className = "vm-chat-media-slot";
+                            slot.style.cssText =
+                                "width:100%;max-width:320px;margin:0 auto 8px auto;display:flex;flex-direction:column;align-items:center;";
+                            var bubble = wrapper.querySelector(".bubble");
+                            if (bubble && bubble.parentNode === wrapper) {
+                                wrapper.insertBefore(slot, bubble);
+                            } else {
+                                wrapper.appendChild(slot);
+                            }
                         }
-                        if (/saving/i.test(mStage)) {
-                            var mSave = mMounted.querySelector(".vm-status-label");
-                            if (mSave) mSave.textContent = "Saving to your library...";
+                        if (!slot.querySelector(".vm-media-loader-card") &&
+                            (mStage === "intent" || mStage === "generating")) {
+                            vmRenderVortexInSlot(slot, mType);
                         }
                     }
                     continue;
@@ -15504,6 +15579,21 @@ window.send = async function () {
             if (statusIndicator) {
                 try { statusIndicator.remove(); } catch (e) {}
                 statusIndicator = null;
+            }
+            /* Clear the in-stream vortex media slot; final media is arriving. */
+            document.querySelectorAll(".vm-chat-media-slot").forEach(function (slot) {
+                try { slot.innerHTML = ""; slot.style.display = "none"; } catch (e) {}
+            });
+            /* Settle the existing thinking pill cleanly (single status source,
+               no second pill). */
+            if (thinking && thinking._vmActivity) {
+                thinking._vmActivity.ingest({
+                    event_id: "media_complete",
+                    operation: "media_complete",
+                    status: "completed",
+                    label: "Understood request"
+                });
+                thinking._vmActivity.finish();
             }
             _vmFlushPendingStreamMedia(_vmPendingStreamMedia, fullReply, lastSentMessage || "");
             _vmPendingStreamMedia.length = 0;
