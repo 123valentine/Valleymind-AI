@@ -181,27 +181,20 @@ const videoCard = ctx.window.VMRichRenderAddons.imageCardHtml(
 );
 check('video card renders at 16/9', /width:208px/.test(videoCard) && /height:117px/.test(videoCard) && /aspect-ratio:16\/9/.test(videoCard));
 
-// ── Video result card buttons are icons, not text links ────────────────────
-const videoButtons = html.match(/\/\* Action buttons row: circular icon-only controls[\s\S]*?videoFrame\.appendChild\(btnRow\);/);
-check('video action row source extracted', !!videoButtons);
-if (videoButtons) {
-  const vidBubble = makeElement('div');
-  const videoFrame = makeElement('div');
-  ctx.vidBubble = vidBubble;
-  ctx.videoFrame = videoFrame;
-  ctx.evt = { video_url: '/static/generated/clip.mp4', query: 'a city at night' };
-  vm.runInContext(videoButtons[0], ctx);
-  const download = findByClass(videoFrame, 'vm-media-download');
-  const regenerate = findByClass(videoFrame, 'vm-media-regenerate');
-  check('video download is a circular icon-only button',
-    !!download && download.tagName === 'BUTTON' && download.title === 'Download' &&
-    download.getAttribute('aria-label') === 'Download' && /<svg/.test(download.innerHTML));
-  check('video regenerate is a circular icon-only button',
-    !!regenerate && regenerate.tagName === 'BUTTON' && regenerate.title === 'Regenerate' &&
-    regenerate.getAttribute('aria-label') === 'Regenerate' && /<svg/.test(regenerate.innerHTML));
-  check('video action row no longer renders text buttons',
-    !/textContent = "Download"/.test(videoButtons[0]) && !/textContent = "Regenerate"/.test(videoButtons[0]));
-}
+// ── Video result card buttons are icons inside the media card ────────────────
+check('video result card uses vm-final-media-card frame',
+  /vm-media-result-frame vm-media-result-frame-video vm-final-media-card/.test(html));
+check('video overlay actions injected into videoFrame',
+  /vmInjectMediaOverlayActions\(videoFrame,/.test(html));
+check('video download is a circular icon-only overlay button',
+  /className = "vm-media-action-btn vm-download-btn"/.test(html));
+check('video regenerate is a circular icon-only overlay button',
+  /className = "vm-media-action-btn vm-regenerate-btn"/.test(html));
+check('video overlay uses bottom-right absolute positioning',
+  /vm-media-overlay-actions/.test(html) &&
+  /bottom:10px !important/.test(html) && /right:10px !important/.test(html));
+check('video action row no longer renders text buttons',
+  !/textContent = "Download"/.test(html) && !/textContent = "Regenerate"/.test(html));
 check('generated image regenerate button is icon-only',
   /editBtn\.setAttribute\("aria-label", "Regenerate"\)/.test(html) &&
   /editBtn\.innerHTML = typeof window\.VMRegenerateIconSvg/.test(html));

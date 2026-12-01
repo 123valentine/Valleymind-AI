@@ -414,17 +414,29 @@
   /* —— Curved electric-blue vortex media loader ———————————————————
      One square frame for generation and for the finished asset, so the
      loader crossfades into the result without the card jumping size.
-     Pure vortex visual — status text lives in the existing thinking pill. */
+     Pure vortex visual — status text lives in the existing thinking pill.
+     Non-collapsible 280px square so the swirling electric-blue vortex rings
+     are 100% visible the instant media_pending fires. */
+  .vm-chat-media-slot {
+    display:block !important;
+    width:280px !important;
+    height:280px !important;
+    min-width:280px !important;
+    min-height:280px !important;
+    margin:10px 0 8px 0 !important;
+    border-radius:18px !important;
+    overflow:hidden !important;
+    position:relative !important;
+  }
   .vm-media-loader-card {
-    position:relative;
-    width:100%;
-    max-width:320px;
-    aspect-ratio:1 / 1;
-    height:auto;
-    border-radius:18px;
-    background:#03060f;
-    overflow:hidden;
-    display:flex;
+    display:flex !important;
+    width:280px !important;
+    height:280px !important;
+    min-height:280px !important;
+    border-radius:18px !important;
+    background:#03060f !important;
+    position:relative !important;
+    overflow:hidden !important;
     align-items:center;
     justify-content:center;
     border:1px solid rgba(56,139,253,0.25);
@@ -579,6 +591,77 @@
     background:rgba(148,163,184,0.26); color:#e2e8f0;
   }
   .vm-media-result-frame-video video { object-fit:contain; }
+
+  /* Finished media cards rendered inside .bubble (live stream + saved history).
+     Override ALL legacy white backgrounds and portrait wrappers so there is
+     ZERO white top/bottom bar — exact 1:1 curved square, edge-to-edge media. */
+  .vm-final-media-card,
+  .generated-image-card,
+  .bubble .media-card {
+    position:relative !important;
+    display:block !important;
+    width:280px !important;
+    height:280px !important;
+    max-width:100% !important;
+    aspect-ratio:1 / 1 !important;
+    padding:0 !important;
+    margin:10px 0 8px 0 !important;
+    background:#03060f !important;
+    border-radius:18px !important;
+    overflow:hidden !important;
+  }
+  .vm-final-media-card img,
+  .vm-final-media-card video,
+  .generated-image-card img,
+  .generated-image-card video,
+  .bubble .media-card img,
+  .bubble .media-card video {
+    width:100% !important;
+    height:100% !important;
+    max-height:none !important;
+    object-fit:cover !important;
+    display:block !important;
+    margin:0 !important;
+    padding:0 !important;
+    border-radius:18px !important;
+    background:transparent !important;
+  }
+
+  /* Overlay Regenerate / Download buttons inside bottom-right of the card. */
+  .vm-media-overlay-actions {
+    position:absolute !important;
+    bottom:10px !important;
+    right:10px !important;
+    z-index:30 !important;
+    display:flex !important;
+    gap:8px !important;
+    opacity:1 !important;
+    visibility:visible !important;
+    pointer-events:auto !important;
+  }
+  .vm-media-action-btn {
+    width:36px !important;
+    height:36px !important;
+    min-width:36px !important;
+    padding:0 !important;
+    border-radius:50% !important;
+    display:inline-flex !important;
+    align-items:center !important;
+    justify-content:center !important;
+    cursor:pointer !important;
+    border:none !important;
+    background:rgba(0,212,255,0.15) !important;
+    color:#00d4ff !important;
+    border:1px solid rgba(0,212,255,0.25) !important;
+  }
+  .vm-media-action-btn.vm-regenerate-btn {
+    background:rgba(148,163,184,0.14) !important;
+    color:#94a3b8 !important;
+    border-color:rgba(148,163,184,0.28) !important;
+  }
+  .vm-media-action-btn:hover {
+    filter:brightness(1.15) !important;
+  }
 
   /* —— Premium Image Result Card ———————————————————————————————— */
   .img-result-card {
@@ -7939,56 +8022,16 @@ function renderStreamVideoResultCard(media, displayText) {
       { url: url, type: "video" });
   }
   var videoFrame = document.createElement("div");
-  videoFrame.className = "vm-media-result-frame vm-media-result-frame-video";
+  videoFrame.className = "vm-media-result-frame vm-media-result-frame-video vm-final-media-card";
   var video = document.createElement("video");
   video.src = url;
   video.controls = true;
   video.preload = "metadata";
-  video.style.cssText = "width:100%;height:100%;background:#000;";
+  video.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;margin:0;padding:0;border-radius:18px;background:#000;";
   if (media.thumbnailUrl) video.poster = media.thumbnailUrl;
   videoFrame.appendChild(video);
   vidBubble.appendChild(videoFrame);
-
-  /* Action buttons row: circular icon-only controls inside the card. */
-  var btnRow = document.createElement("div");
-  btnRow.className = "vm-media-card-actions";
-  btnRow.style.cssText = "position:absolute;bottom:12px;right:12px;z-index:10;display:flex;gap:8px;";
-
-  var downloadIcon = typeof window.VMDownloadIconSvg === "function"
-    ? window.VMDownloadIconSvg() : "";
-  var regenerateIcon = typeof window.VMRegenerateIconSvg === "function"
-    ? window.VMRegenerateIconSvg() : "";
-
-  var dlBtn = document.createElement("button");
-  dlBtn.type = "button";
-  dlBtn.className = "vm-icon-download vm-media-download";
-  dlBtn.title = "Download";
-  dlBtn.setAttribute("aria-label", "Download");
-  dlBtn.innerHTML = downloadIcon;
-  dlBtn.style.cssText = "background:rgba(0,212,255,0.18);color:#00d4ff;border:1px solid rgba(0,212,255,0.3);";
-  dlBtn.onclick = function () {
-    var link = document.createElement("a");
-    link.href = url;
-    link.download = "valleymind_video.mp4";
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-  };
-  btnRow.appendChild(dlBtn);
-
-  var regenBtn = document.createElement("button");
-  regenBtn.type = "button";
-  regenBtn.className = "vm-icon-download vm-media-regenerate";
-  regenBtn.title = "Regenerate";
-  regenBtn.setAttribute("aria-label", "Regenerate");
-  regenBtn.innerHTML = regenerateIcon;
-  regenBtn.style.cssText = "background:rgba(148,163,184,0.14);color:#94a3b8;border:1px solid rgba(148,163,184,0.25);";
-  regenBtn.onclick = function () {
-    var input = document.getElementById("chatInput") || document.getElementById("chat-input");
-    if (input) { input.value = media.query || "Regenerate this video"; input.focus(); }
-  };
-  btnRow.appendChild(regenBtn);
-  videoFrame.appendChild(btnRow);
+  vmInjectMediaOverlayActions(videoFrame, url, "valleymind_video.mp4", media.query || "Regenerate this video");
 
   vidDiv.appendChild(vidBubble);
   var host = document.getElementById("messages");
@@ -13649,7 +13692,7 @@ function vmMountMediaSlotVortex(mediaType, onMounted) {
     var slot = document.createElement("div");
     slot.className = "vm-chat-media-slot";
     slot.style.cssText =
-        "width:100%;max-width:320px;margin:0 auto 8px auto;display:flex;flex-direction:column;align-items:center;";
+        "display:block;width:280px;height:280px;min-width:280px;min-height:280px;margin:10px 0 8px 0;border-radius:18px;overflow:hidden;position:relative;";
     vmRenderVortexInSlot(slot, mediaType);
     wrapper.appendChild(slot);
     container.appendChild(wrapper);
@@ -13672,7 +13715,7 @@ function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant) {
         wrapper.className = "assistant-message";
 
         var card = document.createElement("div");
-        card.className = "vm-media-result-frame";
+        card.className = "vm-media-result-frame vm-final-media-card";
 
         // Image fills the full-bleed curved square frame (no white strip).
         var imgWrap = document.createElement("div");
@@ -13691,11 +13734,11 @@ function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant) {
 
         // Regenerate / Download buttons inside the bottom-right of the card.
         var btnRow = document.createElement("div");
-        btnRow.className = "vm-media-card-actions";
+        btnRow.className = "vm-media-card-actions vm-media-overlay-actions";
 
         var dlBtn = document.createElement("button");
         dlBtn.type = "button";
-        dlBtn.className = "btn-download vm-icon-download";
+        dlBtn.className = "btn-download vm-icon-download vm-media-action-btn vm-download-btn";
         dlBtn.setAttribute("data-download-url", imageUrl);
         dlBtn.setAttribute("data-download-name", "valleymind_image.png");
         dlBtn.setAttribute("title", "Download");
@@ -13706,7 +13749,7 @@ function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant) {
 
         var editBtn = document.createElement("button");
         editBtn.type = "button";
-        editBtn.className = "btn-regenerate";
+        editBtn.className = "btn-regenerate vm-media-action-btn vm-regenerate-btn";
         editBtn.setAttribute("title", "Regenerate");
         editBtn.setAttribute("aria-label", "Regenerate");
         editBtn.innerHTML = typeof window.VMRegenerateIconSvg === "function"
@@ -15308,7 +15351,7 @@ window.send = async function () {
                             slot = document.createElement("div");
                             slot.className = "vm-chat-media-slot";
                             slot.style.cssText =
-                                "width:100%;max-width:320px;margin:0 auto 8px auto;display:flex;flex-direction:column;align-items:center;";
+                                "display:block;width:280px;height:280px;min-width:280px;min-height:280px;margin:10px 0 8px 0;border-radius:18px;overflow:hidden;position:relative;";
                             var bubble = wrapper.querySelector(".bubble");
                             if (bubble && bubble.parentNode === wrapper) {
                                 wrapper.insertBefore(slot, bubble);
@@ -15562,6 +15605,12 @@ window.send = async function () {
                     } catch (e) {
                         console.warn("[VMEnrichAssistantReply] stream enrichment failed, keeping plain text:", e);
                     }
+                }
+                /* Normalize any bare  produced by markdown rendering into a
+                   .vm-final-media-card so there is zero white bar, then inject
+                   Regenerate / Download overlay buttons (after sanitization). */
+                if (typeof window.vmNormalizeMediaCards === "function") {
+                    try { window.vmNormalizeMediaCards(_bub); } catch (e) {}
                 }
                 /* evt.done source payloads can arrive after earlier text chunks. */
                 if (typeof window.VMHydrateCitationPills === "function") {
@@ -17228,7 +17277,7 @@ function renderGeneratedImage(imageUrl, revisedPrompt, altText) {
     var bubble = document.createElement("div");
     bubble.className = "bubble";
     var imgWrap = document.createElement("div");
-    imgWrap.className = "vm-chat-media-card vm-media-result-frame";
+    imgWrap.className = "vm-chat-media-card vm-media-result-frame vm-final-media-card";
     imgWrap.title = "Tap to open image";
     var img = document.createElement("img");
     img.src = imageUrl;
@@ -17236,10 +17285,76 @@ function renderGeneratedImage(imageUrl, revisedPrompt, altText) {
     img.loading = "lazy";
     img.onclick = function(ev){ ev.stopPropagation(); if (typeof openImageViewer === 'function') openImageViewer(imageUrl); };
     imgWrap.appendChild(img);
+    vmInjectMediaOverlayActions(imgWrap, imageUrl, "valleymind_image.png", revisedPrompt || "");
     bubble.appendChild(imgWrap);
     wrapper.appendChild(bubble);
     container.appendChild(wrapper);
     container.scrollTop = container.scrollHeight;
+}
+
+/* Inject Regenerate / Download overlay buttons inside a media card AFTER any
+   markdown sanitization (so DOMPurify cannot strip the <button> elements).
+   Called for both live-stream and saved-history media cards. */
+function vmInjectMediaOverlayActions(cardEl, imageUrl, downloadName, prompt) {
+    if (!cardEl || cardEl.querySelector(".vm-media-overlay-actions")) return;
+    var actions = document.createElement("div");
+    actions.className = "vm-media-overlay-actions";
+
+    var dlBtn = document.createElement("button");
+    dlBtn.type = "button";
+    dlBtn.className = "vm-media-action-btn vm-download-btn";
+    dlBtn.setAttribute("data-download-url", imageUrl);
+    dlBtn.setAttribute("data-download-name", downloadName || "valleymind_image.png");
+    dlBtn.setAttribute("title", "Download");
+    dlBtn.setAttribute("aria-label", "Download");
+    dlBtn.innerHTML = typeof window.VMDownloadIconSvg === "function" ? window.VMDownloadIconSvg() : "";
+    dlBtn.onclick = function (e) { e.stopPropagation(); };
+    actions.appendChild(dlBtn);
+
+    var regenBtn = document.createElement("button");
+    regenBtn.type = "button";
+    regenBtn.className = "vm-media-action-btn vm-regenerate-btn";
+    regenBtn.setAttribute("title", "Regenerate");
+    regenBtn.setAttribute("aria-label", "Regenerate");
+    regenBtn.innerHTML = typeof window.VMRegenerateIconSvg === "function" ? window.VMRegenerateIconSvg() : "";
+    regenBtn.onclick = function () {
+        vmMountMediaSlotVortex("image", function () {
+            try { window.send({message: prompt || "", displayMessage: prompt || ""}); } catch (e) {}
+        });
+    };
+    actions.appendChild(regenBtn);
+
+    cardEl.appendChild(actions);
+}
+
+/* Normalize any bare  /  rendered by markdown inside .bubble into a
+   .vm-final-media-card (exact 1:1 curved square, zero white bar) and inject
+   Regenerate / Download overlay buttons AFTER markdown sanitization, so the
+   <button> elements cannot be stripped by DOMPurify. Safe to call repeatedly. */
+function vmNormalizeMediaCards(bub) {
+    if (!bub || typeof bub.querySelectorAll !== "function") return;
+    var selectors = "img, video";
+    var els = bub.querySelectorAll(selectors);
+    for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        if (!el || !el.parentNode) continue;
+        var src = el.getAttribute("src") || el.currentSrc || "";
+        if (!src) continue;
+        // Skip images already inside a media card wrapper.
+        var already = el.closest
+            ? el.closest(".vm-final-media-card, .vm-media-result-frame, .generated-image-card, .bubble .media-card, .vm-chat-media-card")
+            : null;
+        if (already) continue;
+        var card = document.createElement("div");
+        card.className = "vm-final-media-card";
+        card.title = "Tap to open image";
+        var parent = el.parentNode;
+        parent.insertBefore(card, el);
+        card.appendChild(el);
+        // Edge-to-edge fill inside the card.
+        el.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;margin:0;padding:0;border-radius:18px;background:transparent;";
+        vmInjectMediaOverlayActions(card, src, "valleymind_image.png", "");
+    }
 }
 
 async function submitImageGen() {
