@@ -2851,6 +2851,7 @@ def _asset_clarification_stream(user_id: str, chat_id: str, reply: str, request_
     _persist_chat_message(user_id, chat_id, "assistant", reply)
 
     def generate():
+        yield _sse_padding_frame()
         yield _sse_frame({"reply": reply, "detected_route": "asset_clarification"}, request_id, turn_id, attempt_id)
         yield _sse_frame({"done": True, "chat_id": chat_id}, request_id, turn_id, attempt_id)
 
@@ -2956,6 +2957,7 @@ def _stream_video_state(state: dict, resolved_chat_id: str, updated_title=None, 
     the final permanent URL, then done. Safe to abandon: if the client
     disconnects, the background thread still finishes the save + persist."""
     import time as _time
+    yield _sse_padding_frame()
     intro, followups = asset_generation_copy("video", message) if message else ("", "")
     intro = _privacy_guard(intro)
     followups = _privacy_guard(followups)
@@ -3030,6 +3032,7 @@ def _video_disabled_stream(user_id, message, chat_id, request_id="", turn_id="",
     _persist_chat_message(user_id, resolved, "assistant", VIDEO_DISABLED_MESSAGE)
 
     def generate():
+        yield _sse_padding_frame()
         yield _sse_frame({'token': VIDEO_DISABLED_MESSAGE}, request_id, turn_id, attempt_id)
         yield _sse_frame({'done': True, 'chat_id': resolved, 'video_disabled': True}, request_id, turn_id, attempt_id)
 
@@ -3164,6 +3167,7 @@ def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_sessi
     config = get_config()
 
     def generate():
+        yield _sse_padding_frame()
         updated_title = None
         media_type = "image"
         yield _vm_media_status_frame(media_type, "intent", request_id, turn_id, attempt_id)
@@ -3336,6 +3340,18 @@ def _sse_frame(payload, request_id="", turn_id="", attempt_id=""):
     return f"data: {json.dumps(event)}\n\n"
 
 
+def _sse_padding_frame():
+    """Immediate SSE comment frame used to open the stream right away.
+
+    Render/nginx buffer a generator until its first bytes arrive. Image and
+    video generators go straight into a 40-90s provider call, so without an
+    immediate write the browser sits on "Thinking..." and proxies may hold the
+    whole response. An SSE comment (leading colon) flushes the connection
+    without emitting an event, so the client's media loader appears at once.
+    """
+    return ": stream-open\n\n"
+
+
 def _vm_media_status_frame(media_type, stage, request_id="", turn_id="", attempt_id=""):
     """Immediate media-status SSE frame so the frontend can mount the curved
     blue vortex loader the instant image/video intent is classified, well
@@ -3395,6 +3411,7 @@ def _dispatch_chat_stream(user_id, message, chat_id, image_data, persona="marcus
     resolved_chat_id = chat_id or f"{marcus.profile.key}_main_chat"
 
     def generate():
+        yield _sse_padding_frame()
         updated_title = None
         if message and resolved_chat_id:
             try:
@@ -3553,6 +3570,7 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
     config = get_config()
 
     def generate():
+        yield _sse_padding_frame()
         updated_title = None
         activity_payload = _tag_sse_frames(
             drain_sse_activities(activity_session), request_id, turn_id, attempt_id
@@ -3892,6 +3910,7 @@ def _dispatch_video_text_stream(user_id, message, chat_id, image_data, activity_
     dispatcher = get_video_dispatcher()
 
     def generate():
+        yield _sse_padding_frame()
         updated_title = None
         activity_payload = _tag_sse_frames(
             drain_sse_activities(activity_session), request_id, turn_id, attempt_id

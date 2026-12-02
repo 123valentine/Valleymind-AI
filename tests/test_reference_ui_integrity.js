@@ -164,11 +164,19 @@ check('video card uses 208x117 16/9',
 const editCard = ctx.window.VMRichRenderAddons.imageCardHtml(
   '/api/images/edit-1.png | Edited photo | valleymind_image.png | edit | Change my outfit'
 );
-check('edit card renders at 4/5', /width:160px/.test(editCard) && /height:200px/.test(editCard) && /aspect-ratio:4\/5/.test(editCard));
-check('edit card is one full-width card with a separate action bar',
-  /display:block;width:100%;max-width:100%/.test(editCard) &&
-  /vm-media-card-actions/.test(editCard) &&
-  !/position:absolute;bottom:10px/.test(editCard));
+check('edit card is a full-width 1:1 final media card',
+  /class="vm-image-card vm-final-media-card/.test(editCard) &&
+  /display:block;width:100%;max-width:340px;aspect-ratio:1\/1/.test(editCard) &&
+  /background:#03060f/.test(editCard) && /padding:0/.test(editCard));
+check('edit card has no white portrait frame or white bars',
+  /object-fit:cover/.test(editCard) &&
+  !/vm-media-frame/.test(editCard) &&
+  !/vm-media-card-actions/.test(editCard) &&
+  !/background:#f8fafc/.test(editCard) &&
+  !/object-fit:contain/.test(editCard));
+check('edit card pins its actions inside the bottom-right corner',
+  /vm-media-overlay-actions/.test(editCard) &&
+  /position:absolute;bottom:10px;right:10px/.test(editCard));
 check('edit card has circular regenerate and download controls',
   /aria-label="Regenerate"/.test(editCard) && /aria-label="Download"/.test(editCard) &&
   /vm-regenerate-icon/.test(editCard) && /vm-download-icon/.test(editCard) &&
@@ -179,7 +187,11 @@ check('edit card controls carry their prompts and targets',
 const videoCard = ctx.window.VMRichRenderAddons.imageCardHtml(
   '/api/videos/clip.mp4 | Generated video | valleymind_video.mp4 | video'
 );
-check('video card renders at 16/9', /width:208px/.test(videoCard) && /height:117px/.test(videoCard) && /aspect-ratio:16\/9/.test(videoCard));
+check('video card renders the same 1:1 final media frame',
+  /vm-final-media-card/.test(videoCard) &&
+  /aspect-ratio:1\/1/.test(videoCard) &&
+  /<video\s/.test(videoCard) && /controls/.test(videoCard) &&
+  /data-vm-lightbox-kind="video"/.test(videoCard));
 
 // ── Video result card buttons are icons inside the media card ────────────────
 check('video result card uses vm-final-media-card frame',

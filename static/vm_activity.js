@@ -249,6 +249,35 @@
         }
       }
 
+      // "Understood request" is emitted once by request_understanding, then
+      // again as media_complete when the streamed media is settled. Both are
+      // the same logical step: refresh the existing row instead of pushing a
+      // second one, so the pill never reads "Understood request ×2".
+      const isCompletion =
+        event.operation === "media_complete" || event.label === "Understood request";
+      if (isCompletion) {
+        const understoodId = this.order.find((id) => {
+          if (id === event.event_id) return false;
+          const op = this.operations.get(id);
+          return op && op.label === "Understood request";
+        });
+        if (understoodId) {
+          const understood = this.operations.get(understoodId);
+          this.operations.set(understoodId, {
+            ...understood,
+            ...event,
+            event_id: understoodId,
+            status: "completed",
+            label: "Understood request",
+          });
+          this.render();
+          if (this.onChange) {
+            this.onChange(this.getSnapshot());
+          }
+          return false;
+        }
+      }
+
       const dedupKey = `${event.request_id || "default"}:${event.seq ?? ""}:${event.event_id || ""}:${event.status || ""}:${event.label || ""}`;
       if (this.seenKeys.has(dedupKey)) {
         return false;
@@ -330,6 +359,14 @@
     getSummaryLabel() {
       if (this.order.length === 0) return "Thought process";
       const steps = this.order.map((id) => this.operations.get(id)).filter(Boolean);
+      // A completed turn always reports the terminal media/understanding label
+      // rather than the first in-flight "Analyzing your request... (+N steps)".
+      const completed = steps.find(
+        (s) =>
+          s.label === "Understood request" ||
+          (s.operation === "media_complete" && TERMINAL_STATUSES.has(s.status))
+      );
+      if (completed && completed.label) return completed.label;
       const meaningful = steps.filter(
         (s) => s.operation !== "request_understanding" && s.operation !== "response_preparation"
       );

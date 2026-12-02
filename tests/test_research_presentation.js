@@ -229,8 +229,10 @@ const generatedCard = settingsCtx.window.VMRichRenderAddons.imageCardHtml(
 assert('generated image cards do not repeat the filename as a title',
   /alt="Generated image"/.test(generatedCard) &&
   generatedCard.indexOf('alt="valleymind_image.png"') === -1 &&
-  /width:124px/.test(generatedCard) && /height:186px/.test(generatedCard) &&
-  /object-fit:contain/.test(generatedCard),
+  /vm-final-media-card/.test(generatedCard) &&
+  /aspect-ratio:1\/1/.test(generatedCard) &&
+  /max-width:340px/.test(generatedCard) &&
+  /object-fit:cover/.test(generatedCard),
   generatedCard.slice(0, 320));
 
 // ── Context-aware follow-up chips ────────────────────────────────────────────

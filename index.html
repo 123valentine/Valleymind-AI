@@ -415,23 +415,27 @@
      One square frame for generation and for the finished asset, so the
      loader crossfades into the result without the card jumping size.
      Pure vortex visual — status text lives in the existing thinking pill.
-     Non-collapsible 280px square so the swirling electric-blue vortex rings
-     are 100% visible the instant media_pending fires. */
+     Full chat-card width (max 340px) with a guaranteed 280px tall 1:1 frame
+     so the swirling electric-blue vortex rings are 100% visible the instant
+     the user submits / media_pending fires. */
   .vm-chat-media-slot {
     display:block !important;
-    width:280px !important;
-    height:280px !important;
-    min-width:280px !important;
+    width:100% !important;
+    max-width:340px !important;
+    aspect-ratio:1 / 1 !important;
+    height:auto !important;
+    min-width:0 !important;
     min-height:280px !important;
     margin:10px 0 8px 0 !important;
     border-radius:18px !important;
     overflow:hidden !important;
     position:relative !important;
+    box-sizing:border-box !important;
   }
   .vm-media-loader-card {
     display:flex !important;
-    width:280px !important;
-    height:280px !important;
+    width:100% !important;
+    height:100% !important;
     min-height:280px !important;
     border-radius:18px !important;
     background:#03060f !important;
@@ -445,7 +449,7 @@
     transition:opacity 0.26s ease, transform 0.26s ease;
   }
   .vm-media-loader-card.vm-gen-video,
-  .vm-media-loader-card.vm-gen-edit { max-width:320px; }
+  .vm-media-loader-card.vm-gen-edit { max-width:340px; }
   .vm-media-loader-card.vm-loader-fadeout,
   .vm-loader-fadeout .vm-media-loader-card { opacity:0; transform:scale(0.985); }
   .vm-vortex-ring-outer {
@@ -594,24 +598,29 @@
 
   /* Finished media cards rendered inside .bubble (live stream + saved history).
      Override ALL legacy white backgrounds and portrait wrappers so there is
-     ZERO white top/bottom bar — exact 1:1 curved square, edge-to-edge media. */
+     ZERO white top/bottom bar — full chat-card width (max 340px), exact 1:1
+     curved square, edge-to-edge media. */
   .vm-final-media-card,
+  .vm-image-card,
   .generated-image-card,
   .bubble .media-card {
     position:relative !important;
     display:block !important;
-    width:280px !important;
-    height:280px !important;
-    max-width:100% !important;
+    width:100% !important;
+    max-width:340px !important;
     aspect-ratio:1 / 1 !important;
+    height:auto !important;
     padding:0 !important;
     margin:10px 0 8px 0 !important;
     background:#03060f !important;
     border-radius:18px !important;
     overflow:hidden !important;
+    box-sizing:border-box !important;
   }
   .vm-final-media-card img,
   .vm-final-media-card video,
+  .vm-image-card img,
+  .vm-image-card video,
   .generated-image-card img,
   .generated-image-card video,
   .bubble .media-card img,
@@ -684,11 +693,22 @@
     padding:24px; cursor:default;
   }
   #imageViewerOverlay.open { display:flex; }
-  #imageViewerOverlay img {
+  #imageViewerOverlay img,
+  #imageViewerOverlay video {
     max-width:min(90vw,800px); max-height:80vh; border-radius:12px;
     object-fit:contain; box-shadow:0 20px 60px rgba(0,0,0,0.5);
-    animation:viewerZoomIn 0.3s ease-out;
+    animation:viewerZoomIn 0.3s ease-out; background:#000;
   }
+  #imageViewerOverlay .viewer-close-x {
+    position:absolute; top:16px; right:16px; z-index:3;
+    width:44px; height:44px; min-width:44px; border-radius:50%;
+    display:flex; align-items:center; justify-content:center;
+    border:1px solid rgba(255,255,255,0.18);
+    background:rgba(10,20,30,0.78); color:#e2e8f0;
+    font-size:26px; line-height:1; cursor:pointer;
+    -webkit-tap-highlight-color:transparent;
+  }
+  #imageViewerOverlay .viewer-close-x:hover { background:rgba(0,212,255,0.2); color:#fff; }
   .viewer-toolbar {
     position:absolute; bottom:32px; left:50%; transform:translateX(-50%);
     display:flex; gap:8px; padding:8px 12px; border-radius:14px;
@@ -4032,10 +4052,11 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
 
 <!-- IMAGE VIEWER OVERLAY -->
 <div id="imageViewerOverlay" onclick="if(event.target===this)closeImageViewer()">
+  <button type="button" id="viewerCloseBtn" class="viewer-close-x" title="Close" aria-label="Close" onclick="closeImageViewer()">&times;</button>
   <img id="viewerImage" src="" alt="">
+  <video id="viewerVideo" controls playsinline style="display:none;"></video>
   <div class="viewer-toolbar">
     <button type="button" id="viewerDownloadBtn" class="vt-download vm-icon-download" data-download-url="" data-download-name="valleymind_image.png" title="Download" aria-label="Download"><svg class="vm-download-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></button>
-    <button class="vt-close" onclick="closeImageViewer()">Close</button>
   </div>
 </div>
 
@@ -7988,6 +8009,8 @@ function renderStreamVideoResultCard(media, displayText) {
   video.src = url;
   video.controls = true;
   video.preload = "metadata";
+  video.setAttribute("data-vm-lightbox", url);
+  video.setAttribute("data-vm-lightbox-kind", "video");
   video.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;margin:0;padding:0;border-radius:18px;background:#000;";
   if (media.thumbnailUrl) video.poster = media.thumbnailUrl;
   videoFrame.appendChild(video);
@@ -13443,24 +13466,50 @@ function formatImageDate(isoStr) {
     } catch (e) { return ""; }
 }
 
-// —— Image Viewer ————————————————————————————————————————————————————————
-function openImageViewer(src) {
+// —— Image / Video Lightbox ————————————————————————————————————————————————
+// Fullscreen dark lightbox with a top-right × close and a bottom Download
+// button. Images and videos share the same overlay; tap the backdrop to close.
+function vmOpenMediaLightbox(src, kind) {
     var overlay = document.getElementById("imageViewerOverlay");
     var img = document.getElementById("viewerImage");
+    var vid = document.getElementById("viewerVideo");
     var dlBtn = document.getElementById("viewerDownloadBtn");
-    if (!overlay || !img) return;
-    img.src = src;
+    if (!overlay) return;
+    var url = String(src || "");
+    var isVideo = kind === "video" || /\.(mp4|webm|mov)(\?|#|$)/i.test(url);
+    if (img) {
+        if (isVideo) { img.style.display = "none"; img.removeAttribute("src"); }
+        else { img.style.display = "block"; img.src = url; }
+    }
+    if (vid) {
+        if (isVideo) {
+            vid.style.display = "block";
+            vid.src = url;
+            try { var p = vid.play(); if (p && p.catch) p.catch(function(){}); } catch (e) {}
+        } else {
+            vid.style.display = "none";
+            try { vid.pause(); } catch (e) {}
+            vid.removeAttribute("src");
+        }
+    }
     if (dlBtn) {
-        dlBtn.setAttribute("data-download-url", src || "");
-        dlBtn.setAttribute("data-download-name", "valleymind_image.png");
+        dlBtn.setAttribute("data-download-url", url);
+        dlBtn.setAttribute("data-download-name", isVideo ? "valleymind_video.mp4" : "valleymind_image.png");
     }
     overlay.classList.add("open");
     document.body.style.overflow = "hidden";
 }
+window.vmOpenMediaLightbox = vmOpenMediaLightbox;
+
+function openImageViewer(src) { vmOpenMediaLightbox(src, "image"); }
+function openVideoLightbox(src) { vmOpenMediaLightbox(src, "video"); }
+window.openVideoLightbox = openVideoLightbox;
 
 function closeImageViewer() {
     var overlay = document.getElementById("imageViewerOverlay");
     if (overlay) overlay.classList.remove("open");
+    var vid = document.getElementById("viewerVideo");
+    if (vid) { try { vid.pause(); } catch (e) {} }
     document.body.style.overflow = "";
 }
 
@@ -13639,6 +13688,25 @@ function vmRenderVortexInSlot(slot, mediaType) {
     return card;
 }
 
+/* Client-side media-intent detector. Returns "image", "video", or null. Runs
+   synchronously on submit so the vortex card mounts on millisecond 0 — well
+   before the server's SSE media_pending frame (which proxies can buffer). */
+function _vmDetectMediaIntent(text, hasImage, hasVideo) {
+    var t = String(text || "").toLowerCase();
+    if (hasVideo || /\b(make|create|generate|render|animate|produce|edit)\b[\s\S]{0,40}\b(video|animation|clip|reel|movie)\b/.test(t)) {
+        return "video";
+    }
+    if (hasImage) return "image";
+    var phraseOf = /\b(photo|picture|image|portrait|painting|drawing|illustration|render|selfie|headshot)\s+of\b/;
+    var genVerb = /\b(generate|create|draw|paint|render|make|design|produce|sketch|illustrate|depict)\b/;
+    var mediaNoun = /\b(image|picture|photo|photograph|portrait|illustration|artwork|art|poster|logo|avatar|wallpaper|scene|painting|drawing|render|selfie|headshot)\b/;
+    var editVerb = /\b(edit this|change the|change my|remove the background|replace the background|reframe|restyle|recolor|recolour|make it|turn this|transform)\b/;
+    if (phraseOf.test(t)) return "image";
+    if (genVerb.test(t) && mediaNoun.test(t)) return "image";
+    if (editVerb.test(t)) return "image";
+    return null;
+}
+
 /* Mount a fresh assistant wrapper containing a .vm-chat-media-slot with the
    curved blue vortex card, then (optionally) re-run a prompt via window.send.
    Used for client-side submit and Regenerate so the loader appears instantly. */
@@ -13653,7 +13721,7 @@ function vmMountMediaSlotVortex(mediaType, onMounted) {
     var slot = document.createElement("div");
     slot.className = "vm-chat-media-slot";
     slot.style.cssText =
-        "display:block;width:280px;height:280px;min-width:280px;min-height:280px;margin:10px 0 8px 0;border-radius:18px;overflow:hidden;position:relative;";
+        "display:block;width:100%;max-width:340px;aspect-ratio:1/1;height:auto;min-height:280px;margin:10px 0 8px 0;border-radius:18px;overflow:hidden;position:relative;box-sizing:border-box;";
     vmRenderVortexInSlot(slot, mediaType);
     wrapper.appendChild(slot);
     container.appendChild(wrapper);
@@ -15038,6 +15106,58 @@ window.send = async function () {
     setInputPlaceholder("sending");
     const thinking = addThinkingIndicator();
 
+    /* ── Client-side media intent → instant vortex + smooth stage timer ────
+       Mount the curved vortex on millisecond 0 for any image/video
+       create/edit/reframe prompt (or any image attachment) and drive the
+       existing thinking pill through Analyzing → Crafting → almost ready,
+       so the UI never freezes on "Thinking..." while SSE is buffered. */
+    var _vmClientMediaType = _vmDetectMediaIntent(
+        text || _vmDisplayMessage,
+        !!(sentImage && sentImage.length) || !!_hasImage,
+        !!_hasVideo
+    );
+    var _vmClientStageTimers = [];
+    function _vmClearClientMediaTimers() {
+        for (var _t = 0; _t < _vmClientStageTimers.length; _t++) {
+            try { clearTimeout(_vmClientStageTimers[_t]); } catch (e) {}
+        }
+        _vmClientStageTimers = [];
+    }
+    if (_vmClientMediaType) {
+        try {
+            if (!document.querySelector(".vm-chat-media-slot")) {
+                vmMountMediaSlotVortex(_vmClientMediaType);
+            }
+        } catch (e) {}
+        var _vmFeedClientStage = function (stage, label, op) {
+            try {
+                if (thinking && thinking._vmActivity) {
+                    thinking._vmActivity.ingest({
+                        event_id: "media_" + stage,
+                        operation: op,
+                        status: "started",
+                        label: label
+                    });
+                }
+            } catch (e) {}
+        };
+        _vmFeedClientStage("intent", "Analyzing your request...", "media_understanding");
+        _vmClientStageTimers.push(setTimeout(function () {
+            _vmFeedClientStage(
+                "generating",
+                _vmClientMediaType === "video" ? "Crafting your video..." : "Crafting your image...",
+                "media_generation"
+            );
+        }, 3000));
+        _vmClientStageTimers.push(setTimeout(function () {
+            _vmFeedClientStage(
+                "saving",
+                _vmClientMediaType === "video" ? "Your video is almost ready..." : "Your image is almost ready...",
+                "media_saving"
+            );
+        }, 28000));
+    }
+
     var streamError = null;
     var lastSentMessage = text;
     if (text) window._lastUserText = text;   // remembered for Regenerate
@@ -15111,17 +15231,9 @@ window.send = async function () {
             if (sentImage && sentImage.length > 0) body.image = sentImage[0];
         }
 
-        // Mount the curved vortex card instantly on client-side submit for an
-        // image/video edit/reframe, so it appears the moment the user sends.
-        // The persistent .vm-chat-media-slot lives inside the assistant bubble
-        // wrapper so streaming text tokens never wipe it out; the SSE
-        // media_pending frame reuses this same slot (and corrects media type).
-        var _vmSubmitMediaType = (_hasVideo ? "video" : "image");
-        if ((sentImage && sentImage.length > 0) || _hasVideo) {
-            if (!document.querySelector(".vm-chat-media-slot")) {
-                vmMountMediaSlotVortex(_vmSubmitMediaType);
-            }
-        }
+        // The persistent .vm-chat-media-slot (mounted above for any media
+        // intent) lives inside the assistant bubble wrapper so streaming text
+        // tokens never wipe it out; the SSE media_pending frame reuses it.
 
         var streamRes = await fetch(apiUrl("/chat/stream"), {
             method: "POST",
@@ -15312,7 +15424,7 @@ window.send = async function () {
                             slot = document.createElement("div");
                             slot.className = "vm-chat-media-slot";
                             slot.style.cssText =
-                                "display:block;width:280px;height:280px;min-width:280px;min-height:280px;margin:10px 0 8px 0;border-radius:18px;overflow:hidden;position:relative;";
+                                "display:block;width:100%;max-width:340px;aspect-ratio:1/1;height:auto;min-height:280px;margin:10px 0 8px 0;border-radius:18px;overflow:hidden;position:relative;box-sizing:border-box;";
                             var bubble = wrapper.querySelector(".bubble");
                             if (bubble && bubble.parentNode === wrapper) {
                                 wrapper.insertBefore(slot, bubble);
@@ -15585,7 +15697,8 @@ window.send = async function () {
         /* Render queued SSE media only now that the complete assistant reply is
            known. The rich marker in fullReply is authoritative; duplicate
            standalone cards are dropped. */
-        if (!streamError && _vmPendingStreamMedia.length && _vmTurnIsActive()) {
+        var _vmHadStreamMedia = !!(_vmPendingStreamMedia && _vmPendingStreamMedia.length);
+        if (!streamError && _vmHadStreamMedia && _vmTurnIsActive()) {
             if (statusIndicator) {
                 try { statusIndicator.remove(); } catch (e) {}
                 statusIndicator = null;
@@ -15595,7 +15708,8 @@ window.send = async function () {
                 try { slot.innerHTML = ""; slot.style.display = "none"; } catch (e) {}
             });
             /* Settle the existing thinking pill cleanly (single status source,
-               no second pill). */
+               no second pill). The tracker dedupes a repeated completion step,
+               so "Understood request" is never added twice. */
             if (thinking && thinking._vmActivity) {
                 thinking._vmActivity.ingest({
                     event_id: "media_complete",
@@ -15607,6 +15721,29 @@ window.send = async function () {
             }
             _vmFlushPendingStreamMedia(_vmPendingStreamMedia, fullReply, lastSentMessage || "");
             _vmPendingStreamMedia.length = 0;
+        }
+
+        /* Client mounted a vortex but the turn produced no media (e.g. a
+           clarification / text fallback): tear the stale slot down and settle
+           the pill so it never lingers on "Analyzing your request...". */
+        if (!streamError && !_vmHadStreamMedia && _vmClientMediaType) {
+            var _vmStaleHost = bubbleEl || document.getElementById("messages");
+            if (_vmStaleHost) {
+                var _vmStaleSlots = _vmStaleHost.querySelectorAll
+                    ? _vmStaleHost.querySelectorAll(".vm-chat-media-slot") : [];
+                for (var _si = 0; _si < _vmStaleSlots.length; _si++) {
+                    try { _vmStaleSlots[_si].remove(); } catch (e) {}
+                }
+            }
+            if (thinking && thinking._vmActivity) {
+                thinking._vmActivity.ingest({
+                    event_id: "media_complete",
+                    operation: "media_complete",
+                    status: "completed",
+                    label: "Understood request"
+                });
+                thinking._vmActivity.finish();
+            }
         }
 
         /* Collapse the unified activity indicator into a clickable gray summary
@@ -15698,6 +15835,7 @@ window.send = async function () {
         break;
     }
     try { document.removeEventListener("visibilitychange", _vmVisRetryHandler); } catch(e){}
+    _vmClearClientMediaTimers();
     window._vmChatStreamActive = false;
     // A newer send may have taken ownership while this stream was finishing.
     // Do not render a JSON fallback or error into its bubble.
@@ -17314,6 +17452,11 @@ function vmNormalizeMediaCards(bub) {
         card.appendChild(el);
         // Edge-to-edge fill inside the card.
         el.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;margin:0;padding:0;border-radius:18px;background:transparent;";
+        el.setAttribute("data-vm-lightbox", src);
+        el.setAttribute(
+            "data-vm-lightbox-kind",
+            /\.(mp4|webm|mov)(\?|#|$)/i.test(src) ? "video" : "image"
+        );
         vmInjectMediaOverlayActions(card, src, "valleymind_image.png", "");
     }
 }

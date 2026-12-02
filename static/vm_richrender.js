@@ -187,30 +187,36 @@
     if (!url) return "";
     var fileName = parts[2] || "valleymind_image.png";
     var alt = cleanMediaTitle(parts[1], fileName) || "Generated image";
-    var hint = parts[3] || (/\.(mp4|webm|mov)$/i.test(url) ? "video" : "");
-    var geo = mediaGeometry(hint);
+    var hint = parts[3] || "";
     var prompt = parts[4] || alt;
-    var onload = "var r=this.naturalWidth/this.naturalHeight;var w=this.parentNode;" +
-      "if(w&&r>1.2){w.style.width='208px';w.style.height='117px';w.style.aspectRatio='16/9';}" +
-      "else if(w){w.style.width='" + geo.width + "px';w.style.height='" + geo.height + "px';w.style.aspectRatio='" + geo.aspect + "';}";
+    var isVideo = /video|\.(mp4|webm|mov)(\?|#|$)/i.test(hint + " " + url);
     var onerror = "this.style.display='none';var f=document.createElement('span');" +
       "f.className='vm-media-fallback';f.textContent='Preview unavailable';" +
-      "f.style.cssText='position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:8px;text-align:center;font-size:10px;color:rgba(15,23,42,0.65);';" +
+      "f.style.cssText='position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:8px;text-align:center;font-size:10px;color:rgba(255,255,255,0.55);';" +
       "if(this.parentNode)this.parentNode.appendChild(f);";
-    var buttonStyle = "width:36px;height:36px;min-width:36px;padding:0;display:flex;align-items:center;justify-content:center;border-radius:50%;border:1px solid rgba(255,255,255,0.45);background:rgba(15,23,42,0.72);color:#fff;cursor:pointer;";
-    // One card: image frame first, then a dedicated action bar. Overlaying the
-    // circles on the picture caused overlap with captions on narrow screens.
-    return '<div class="vm-image-card vm-chat-media-card" data-vm-card="image" style="display:block;width:100%;max-width:100%;margin:8px 0;border-radius:16px;box-sizing:border-box;">' +
-      '<div class="vm-media-frame" style="position:relative;width:' + geo.width + 'px;height:' + geo.height + 'px;aspect-ratio:' + geo.aspect + ';max-width:100%;border-radius:16px;overflow:hidden;border:1px solid rgba(148,163,184,0.28);background:#f8fafc;">' +
-        '<img src="' + escapeHtml(url) + '" alt="' + escapeHtml(alt) + '" loading="lazy" onload="' + onload + '" onerror="' + onerror + '" style="display:block;width:100%;height:100%;max-width:100%;object-fit:contain;">' +
-      '</div>' +
-      '<div class="vm-media-card-actions" style="display:flex;gap:8px;justify-content:flex-end;align-items:center;flex-wrap:wrap;margin-top:8px;">' +
-        '<button type="button" class="vm-file-download vm-icon-download vm-media-regenerate" title="Regenerate" aria-label="Regenerate" ' +
+    var buttonStyle = "width:36px;height:36px;min-width:36px;padding:0;display:flex;align-items:center;justify-content:center;border-radius:50%;border:1px solid rgba(0,212,255,0.28);background:rgba(3,6,15,0.72);color:#00d4ff;cursor:pointer;";
+    // Unified 1:1 full-bleed card: no white portrait frame, no white bars.
+    // The Regenerate / Download buttons are pinned INSIDE the bottom-right of
+    // the card (never in a separate right-aligned row under the image).
+    var media = isVideo
+      ? '<video src="' + escapeHtml(url) + '" controls playsinline preload="metadata" ' +
+          'data-vm-lightbox="' + escapeHtml(url) + '" data-vm-lightbox-kind="video" ' +
+          'style="display:block;width:100%;height:100%;object-fit:cover;margin:0;padding:0;border-radius:18px;background:#000;"></video>'
+      : '<img src="' + escapeHtml(url) + '" alt="' + escapeHtml(alt) + '" loading="lazy" ' +
+          'data-vm-lightbox="' + escapeHtml(url) + '" data-vm-lightbox-kind="image" ' +
+          'onerror="' + onerror + '" ' +
+          'style="display:block;width:100%;height:100%;max-width:100%;object-fit:cover;margin:0;padding:0;border-radius:18px;background:transparent;cursor:zoom-in;">';
+    return '<div class="vm-image-card vm-final-media-card vm-chat-media-card" data-vm-card="image" ' +
+        'data-media-url="' + escapeHtml(url) + '" data-prompt="' + escapeHtml(prompt) + '" ' +
+        'style="position:relative;display:block;width:100%;max-width:340px;aspect-ratio:1/1;height:auto;border-radius:18px;overflow:hidden;background:#03060f;padding:0;margin:10px 0 8px;box-sizing:border-box;">' +
+      media +
+      '<div class="vm-media-overlay-actions" style="position:absolute;bottom:10px;right:10px;z-index:30;display:flex;gap:8px;">' +
+        '<button type="button" class="vm-file-download vm-icon-download vm-media-regenerate vm-media-action-btn vm-regenerate-btn" title="Regenerate" aria-label="Regenerate" ' +
           'data-regenerate-url="' + escapeHtml(url) + '" data-regenerate-prompt="' + escapeHtml(prompt) + '" ' +
           'style="' + buttonStyle + '">' +
           regenerateIconSvg() +
         '</button>' +
-        '<button type="button" class="vm-file-download vm-icon-download vm-media-download" title="Download" aria-label="Download" ' +
+        '<button type="button" class="vm-file-download vm-icon-download vm-media-download vm-media-action-btn vm-download-btn" title="Download" aria-label="Download" ' +
           'data-download-url="' + escapeHtml(url) + '" data-download-name="' + escapeHtml(fileName) + '" ' +
           'style="' + buttonStyle + '">' +
           downloadIconSvg() +
@@ -586,6 +592,20 @@
     document.addEventListener("click", function (event) {
       var node = event && event.target;
       while (node && node !== document) {
+        // Tap-to-open fullscreen lightbox for generated media. Overlay action
+        // buttons carry data-download-url / data-regenerate-prompt (handled
+        // below), so they never trigger the lightbox.
+        var lightboxUrl = attr(node, "data-vm-lightbox");
+        if (lightboxUrl) {
+          event.preventDefault();
+          var lightboxKind = attr(node, "data-vm-lightbox-kind") || "image";
+          if (typeof window.vmOpenMediaLightbox === "function") {
+            window.vmOpenMediaLightbox(lightboxUrl, lightboxKind);
+          } else if (typeof window.openImageViewer === "function") {
+            window.openImageViewer(lightboxUrl);
+          }
+          return;
+        }
         var copyId = attr(node, "data-copy-id");
         var downloadUrl = attr(node, "data-download-url");
         var regeneratePrompt = attr(node, "data-regenerate-prompt");
