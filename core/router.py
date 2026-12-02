@@ -182,6 +182,43 @@ _QUERY_STOPWORDS = frozenset({
 })
 
 
+# ── Deterministic image-generation intent detection ───────────────────
+# Zero-latency structural check (runs before the LLM classifier at P3) so
+# that explicit requests to generate/create/draw/render/design/edit a visual
+# always activate the [image] pipeline.  A generation verb must appear close
+# to an image/media noun to avoid false positives on ordinary chat.
+_IMAGE_GEN_VERBS = (
+    r"\b(generate|create|draw|render|paint|design|make|produce|sketch|illustrate|"
+    r"imagine|compose|craft|build|edit|restyle|recolor)\b"
+)
+_IMAGE_NOUNS = (
+    r"\b(image|picture|photo|portrait|illustration|artwork|poster|logo|wallpaper|"
+    r"banner|flyer|visual|graphic|icon|scene|character|avatar|headshot|mockup|diagram|"
+    r"cityscape|landscape|painting|sketch|clipart|infographic|render|design)\b"
+)
+_IMAGE_GENERATION_RE = re.compile(
+    r"(?:" + _IMAGE_GEN_VERBS + r".{0,80}?" + _IMAGE_NOUNS + r"|"
+     + _IMAGE_NOUNS + r".{0,40}?" + _IMAGE_GEN_VERBS + r")",
+    re.IGNORECASE,
+)
+# The user only wants a text prompt to paste elsewhere — never generate.
+_TEXT_ONLY_PROMPT_RE = re.compile(
+    r"\b(write|give|provide|make|draft|compose)\s+(?:me\s+)?(?:a\s+)?"
+    r"(?:midjourney|dalle|stable diffusion|ai\s+)?(?:image\s+)?prompt\b",
+    re.IGNORECASE,
+)
+
+
+def _is_image_generation(text: str) -> bool:
+    """True when the text asks to generate/create/draw/render/design/edit a visual."""
+    return bool(_IMAGE_GENERATION_RE.search(text or ""))
+
+
+def _is_text_only_prompt(text: str) -> bool:
+    """True when the user only wants a text prompt to paste into another tool."""
+    return bool(_TEXT_ONLY_PROMPT_RE.search(text or ""))
+
+
 def _history_text(history, limit: int = 6) -> str:
     """Flatten the last ``limit`` turns into a compact classifier string."""
     if not history:
@@ -422,6 +459,13 @@ class CapabilityRouter:
         # Image attached but no text → user is sharing, not generating
         if not text and has_image:
             return RouteDecision((Capability.TEXT,), 0.9, "Image attachment without text intent — treating as chat")
+
+        # ── Deterministic image-generation intent (zero latency) ──────
+        # Explicit requests to generate/create/draw/render/design/edit a
+        # visual always activate the [image] pipeline, unless the user is
+        # only asking for a text prompt to paste elsewhere.
+        if _is_image_generation(text) and not _is_text_only_prompt(text):
+            return RouteDecision((Capability.IMAGE,), 1.0, "Deterministic image-generation intent")
 
         return None  # genuinely ambiguous → escalate to P3
 
