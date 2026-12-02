@@ -415,13 +415,13 @@
      One square frame for generation and for the finished asset, so the
      loader crossfades into the result without the card jumping size.
      Pure vortex visual — status text lives in the existing thinking pill.
-     Full chat-card width (max 340px) with a guaranteed 280px tall 1:1 frame
+     Full chat-card width (max 320px) with a guaranteed 280px tall 1:1 frame
      so the swirling electric-blue vortex rings are 100% visible the instant
      the user submits / media_pending fires. */
   .vm-chat-media-slot {
     display:block !important;
     width:100% !important;
-    max-width:340px !important;
+    max-width:320px !important;
     aspect-ratio:1 / 1 !important;
     height:auto !important;
     min-width:0 !important;
@@ -449,7 +449,7 @@
     transition:opacity 0.26s ease, transform 0.26s ease;
   }
   .vm-media-loader-card.vm-gen-video,
-  .vm-media-loader-card.vm-gen-edit { max-width:340px; }
+  .vm-media-loader-card.vm-gen-edit { max-width:320px; }
   .vm-media-loader-card.vm-loader-fadeout,
   .vm-loader-fadeout .vm-media-loader-card { opacity:0; transform:scale(0.985); }
   .vm-vortex-ring-outer {
@@ -598,7 +598,7 @@
 
   /* Finished media cards rendered inside .bubble (live stream + saved history).
      Override ALL legacy white backgrounds and portrait wrappers so there is
-     ZERO white top/bottom bar — full chat-card width (max 340px), exact 1:1
+     ZERO white top/bottom bar - full chat-card width (max 320px), exact 1:1
      curved square, edge-to-edge media. */
   .vm-final-media-card,
   .vm-image-card,
@@ -607,7 +607,7 @@
     position:relative !important;
     display:block !important;
     width:100% !important;
-    max-width:340px !important;
+    max-width:320px !important;
     aspect-ratio:1 / 1 !important;
     height:auto !important;
     padding:0 !important;
@@ -1837,11 +1837,67 @@
 .ctx-item:hover { background:rgba(0,212,255,0.08); color:#00d4ff; }
 .ctx-item.danger:hover { background:rgba(255,45,70,0.08); color:#ff4560; }
 .plus-menu-item:hover { background:rgba(0,212,255,0.08); color:#00d4ff; }
-.message-context-menu { display:none; position:fixed; z-index:1000; background:rgba(10,20,30,0.96); backdrop-filter:blur(20px); border:1px solid rgba(0,212,255,0.2); border-radius:12px; padding:6px; min-width:190px; box-shadow:0 12px 40px rgba(0,0,0,0.7); }
+.message-context-menu { display:none; position:fixed; z-index:1000; background:rgba(10,20,30,0.96); backdrop-filter:blur(20px); border:1px solid rgba(0,212,255,0.2); border-radius:12px; padding:6px; min-width:190px; max-width:calc(100vw - 24px); box-shadow:0 12px 40px rgba(0,0,0,0.7); }
 .message-context-menu.open { display:block; }
 .message-context-item { display:flex; align-items:center; gap:10px; padding:9px 14px; border-radius:8px; font-size:13px; color:#bbc9cf; cursor:pointer; transition:all 0.12s; white-space:nowrap; }
 .message-context-item:hover { background:rgba(0,212,255,0.08); color:#00d4ff; }
 .message-context-item svg { width:16px; height:16px; flex-shrink:0; }
+
+/* —— Draft in Email modal (in-app sheet — never navigates WebView top frame) —— */
+.vm-email-draft-modal { display:none; position:fixed; inset:0; z-index:200000; background:rgba(0,0,0,0.55); backdrop-filter:blur(4px); align-items:center; justify-content:center; }
+.vm-email-draft-backdrop { position:absolute; inset:0; z-index:1; }
+.vm-email-draft-sheet {
+  position:relative; z-index:2; width:92vw; max-width:460px; max-height:82vh;
+  background:#0b1120; border:1px solid rgba(0,212,255,0.2); border-radius:16px;
+  box-shadow:0 20px 60px rgba(0,0,0,0.8); display:flex; flex-direction:column;
+  overflow:hidden; animation: vmSheetSlide 0.22s ease-out forwards;
+}
+@keyframes vmSheetSlide {
+  from { opacity:0; transform:translateY(24px); }
+  to   { opacity:1; transform:translateY(0); }
+}
+.vm-email-draft-header {
+  display:flex; align-items:center; justify-content:space-between;
+  padding:14px 18px; border-bottom:1px solid rgba(255,255,255,0.06);
+  background:rgba(15,23,42,0.4);
+}
+.vm-email-draft-title { font-size:15px; font-weight:700; color:#e2e8f0; letter-spacing:0.02em; }
+.vm-email-draft-close {
+  background:none; border:none; color:#94a3b8; font-size:24px; line-height:1;
+  cursor:pointer; padding:0 4px; border-radius:6px;
+}
+.vm-email-draft-close:hover { color:#00d4ff; background:rgba(0,212,255,0.1); }
+.vm-email-draft-body { padding:18px; overflow-y:auto; flex:1; }
+.vm-email-draft-label { display:block; font-size:11px; font-weight:700; color:#94a3b8;
+  text-transform:uppercase; letter-spacing:0.08em; margin:0 0 6px 0; }
+.vm-email-draft-input, .vm-email-draft-textarea {
+  width:100%; box-sizing:border-box; background:#070c16; border:1px solid rgba(255,255,255,0.08);
+  border-radius:10px; color:#e2e8f0; padding:10px 14px; font-size:13px; font-family:inherit;
+  margin-bottom:12px; outline:none;
+}
+.vm-email-draft-input:focus, .vm-email-draft-textarea:focus {
+  border-color:rgba(0,212,255,0.4); box-shadow:0 0 0 3px rgba(0,212,255,0.08);
+}
+.vm-email-draft-textarea { resize:vertical; min-height:130px; }
+.vm-email-draft-actions {
+  display:flex; gap:10px; padding:14px 18px; border-top:1px solid rgba(255,255,255,0.06);
+  background:rgba(15,23,42,0.4); justify-content:flex-end;
+}
+.vm-email-draft-btn {
+  border:none; border-radius:10px; font-size:13px; font-weight:700; cursor:pointer;
+  padding:9px 16px; display:inline-flex; align-items:center; gap:8px; white-space:nowrap;
+}
+.vm-email-draft-btn-cancel { background:rgba(255,255,255,0.04); color:#94a3b8; }
+.vm-email-draft-btn-cancel:hover { background:rgba(255,255,255,0.1); color:#e2e8f0; }
+.vm-email-draft-btn-copy { background:rgba(0,212,255,0.12); color:#00d4ff; border:1px solid rgba(0,212,255,0.25); }
+.vm-email-draft-btn-copy:hover { background:rgba(0,212,255,0.2); }
+.vm-email-draft-btn-open { background:rgba(0,212,255,0.18); color:#00d4ff; border:1px solid rgba(0,212,255,0.3); }
+.vm-email-draft-btn-open:hover { background:rgba(0,212,255,0.28); }
+@media (max-width: 640px) {
+  .vm-email-draft-sheet { width:94vw; max-width:94vw; max-height:88vh; }
+  .vm-email-draft-actions { flex-direction:column-reverse; }
+  .vm-email-draft-btn { width:100%; justify-content:center; }
+}
   .message-wrap { position:relative; }
   .copy-float-btn {
     position:absolute; top:8px; right:8px; z-index:5;
@@ -3332,6 +3388,36 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
     <i data-lucide="alert-triangle" style="width:16px;height:16px;"></i> Report an issue
   </div>
 </div>
+
+<!-- Draft in Email modal (in-app sheet — never navigates the WebView top frame) -->
+<div class="vm-email-draft-modal" id="vmEmailDraftModal" style="display:none;">
+  <div class="vm-email-draft-backdrop" onclick="vmCloseEmailDraft()"></div>
+  <div class="vm-email-draft-sheet">
+    <div class="vm-email-draft-header">
+      <div class="vm-email-draft-title">Draft in Email</div>
+      <button class="vm-email-draft-close" onclick="vmCloseEmailDraft()" aria-label="Close">×</button>
+    </div>
+    <div class="vm-email-draft-body">
+      <label class="vm-email-draft-label">To</label>
+      <input type="email" id="vmEmailDraftTo" class="vm-email-draft-input" placeholder="recipient@example.com">
+      <label class="vm-email-draft-label">Subject</label>
+      <input type="text" id="vmEmailDraftSubject" class="vm-email-draft-input" placeholder="ValleyMind AI — response">
+      <label class="vm-email-draft-label">Body</label>
+      <textarea id="vmEmailDraftBody" class="vm-email-draft-textarea" rows="6" placeholder="Paste your message here..."></textarea>
+    </div>
+    <div class="vm-email-draft-actions">
+      <button class="vm-email-draft-btn vm-email-draft-btn-copy" onclick="vmCopyEmailDraft()" aria-label="Copy email contents">Copy Email</button>
+      <button class="vm-email-draft-btn vm-email-draft-btn-open" onclick="vmOpenMailAppDraft()" aria-label="Open mail app">Open Mail App</button>
+      <button class="vm-email-draft-btn vm-email-draft-btn-cancel" onclick="vmCloseEmailDraft()">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- Safe hidden mailto anchor: only activated by user-tap on "Open Mail App".
+     Never navigates the WebView top frame unless the user explicitly chooses
+     to open the system mail app. Kept hidden (display:none) so it never
+     flashes or steals focus. -->
+<a id="vmEmailDraftMailto" href="" style="display:none;" target="_blank" rel="noopener"></a>
 
 <!-- User Message Context Menu (long-press / right-click) -->
 <div class="message-context-menu" id="userMessageMenu">
@@ -6226,6 +6312,7 @@ function positionMenuAbove(menuId, btnId) {
     menu.style.display = "block";
     menu.style.position = "fixed";
     menu.style.zIndex = "1000";
+    menu.style.maxWidth = "calc(100vw - 24px)";
     var mh = menu.offsetHeight || 240;
     var mw = menu.offsetWidth || 220;
     // Measure against the VISIBLE viewport, not the layout viewport: with the
@@ -6234,6 +6321,7 @@ function positionMenuAbove(menuId, btnId) {
     var vv = window.visualViewport || null;
     var viewTop = (vv && typeof vv.offsetTop === "number") ? vv.offsetTop : 0;
     var viewHeight = (vv && vv.height) ? vv.height : window.innerHeight;
+    var viewWidth = (vv && vv.width) ? vv.width : window.innerWidth;
     var viewBottom = viewTop + viewHeight;
     var gap = 8;
     // Prefer above the button; drop below only when there is no room above.
@@ -6247,7 +6335,7 @@ function positionMenuAbove(menuId, btnId) {
     // Left clamped inside the visible viewport with 8px margin.
     var left = rect.left;
     if (left < gap) left = gap;
-    if (left + mw > window.innerWidth - gap) left = window.innerWidth - mw - gap;
+    if (left + mw > viewWidth - gap) left = viewWidth - mw - gap;
     if (left < gap) left = gap;
     menu.style.left = Math.round(left) + "px";
     menu.style.maxHeight = Math.max(120, Math.round(viewHeight - gap * 2)) + "px";
@@ -6347,19 +6435,22 @@ function vmPositionMessageContextMenu(menu, btn) {
     menu.style.zIndex = "1000";
     menu.style.right = "auto";
     menu.style.bottom = "auto";
+    menu.style.maxWidth = "calc(100vw - 24px)";
     var rect = (btn && btn.getBoundingClientRect) ? btn.getBoundingClientRect() : null;
     if (rect && (rect.width || rect.height)) {
         try { positionMenuAbove("messageContextMenu", btn); return; } catch (e) {}
     }
     var mh = menu.offsetHeight || 240;
     var mw = menu.offsetWidth || 190;
-    var vh = window.innerHeight || 800;
-    var vw = window.innerWidth || 1024;
+    var vv = window.visualViewport || null;
+    var viewTop = (vv && typeof vv.offsetTop === "number") ? vv.offsetTop : 0;
+    var vh = (vv && vv.height) ? vv.height : window.innerHeight || 800;
+    var vw = (vv && vv.width) ? vv.width : window.innerWidth || 1024;
     var r = rect || { left: vw - mw - 20, top: vh - 110, height: 32 };
     var left = Math.max(8, Math.min(r.left, vw - mw - 8));
     var top = r.top - mh - 8;
-    if (top < 8) top = Math.min(r.top + (r.height || 32) + 8, vh - mh - 8);
-    top = Math.max(8, Math.min(top, vh - mh - 8));
+    if (top < viewTop + 8) top = Math.min(r.top + (r.height || 32) + 8, vh - mh - 8);
+    top = Math.max(viewTop + 8, Math.min(top, vh - mh - 8));
     menu.style.left = Math.round(left) + "px";
     menu.style.top = Math.round(top) + "px";
     menu.style.maxHeight = Math.max(120, vh - 16) + "px";
@@ -6439,10 +6530,22 @@ function handleMessageContextAction(action) {
     switch (action) {
         case "listen":
             var pb = wrap ? wrap.querySelector(".playback-ctrl") : null;
+            if (!pb && wrap) {
+                pb = document.createElement("button");
+                pb.className = "util-btn playback-ctrl";
+                pb.innerHTML = typeof VM_SPEAK_SVG === "string" ? VM_SPEAK_SVG : '<i data-lucide="volume-2"></i>';
+                pb.title = "Read aloud";
+                pb.onclick = function () { toggleVoicePlayback(this); };
+                // Insert into the wrapper's toolbar if present, else append to bubble.
+                var tb = wrap.querySelector(".msg-toolbar");
+                if (tb) tb.appendChild(pb);
+                else { var b = wrap.querySelector(".bubble"); if (b) b.appendChild(pb); }
+                if (typeof lucide !== "undefined" && lucide.createIcons) { try { lucide.createIcons(); } catch (e) {} }
+            }
             if (pb) toggleVoicePlayback(pb);
             break;
         case "email":
-            draftResponseEmail(text);
+            vmOpenEmailDraft(text);
             break;
         case "details":
             showResponseDetails(wrap);
@@ -6455,12 +6558,74 @@ function handleMessageContextAction(action) {
     }
 }
 
-// Open the user's mail client with the response prefilled as a draft.
-function draftResponseEmail(text) {
+// Open an in-app "Draft in Email" sheet (never navigates the WebView top frame.
+// Only user-tap on "Open Mail App" may trigger the hidden mailto anchor below).
+function vmOpenEmailDraft(text) {
     if (!text) return;
     var body = text.slice(0, 1500) + (text.length > 1500 ? "\n\n…(truncated)" : "") + "\n\n— via ValleyMind AI";
-    window.location.href = "mailto:?subject=" + encodeURIComponent("ValleyMind AI — response") +
-        "&body=" + encodeURIComponent(body);
+    var toInput = document.getElementById("vmEmailDraftTo");
+    var subjInput = document.getElementById("vmEmailDraftSubject");
+    var bodyInput = document.getElementById("vmEmailDraftBody");
+    var modal = document.getElementById("vmEmailDraftModal");
+    if (toInput) toInput.value = "";
+    if (subjInput) subjInput.value = "ValleyMind AI — response";
+    if (bodyInput) bodyInput.value = body;
+    if (modal) {
+        modal.style.display = "flex";
+        // Trap focus: move focus into the sheet.
+        try { if (toInput) toInput.focus(); } catch (e) {}
+        // Store the body so "Open Mail App" can build a safe mailto link.
+        modal._vmEmailBody = body;
+        modal._vmEmailSubject = "ValleyMind AI — response";
+    }
+    closeMessageContextMenu();
+}
+
+// Close the Draft in Email sheet.
+function vmCloseEmailDraft() {
+    var modal = document.getElementById("vmEmailDraftModal");
+    if (modal) modal.style.display = "none";
+    try { modal._vmEmailBody = null; modal._vmEmailSubject = null; } catch (e) {}
+}
+
+// Copy the composed email draft (To/Subject/Body) to the clipboard.
+function vmCopyEmailDraft() {
+    var toInput = document.getElementById("vmEmailDraftTo");
+    var subjInput = document.getElementById("vmEmailDraftSubject");
+    var bodyInput = document.getElementById("vmEmailDraftBody");
+    var toVal = (toInput && toInput.value) ? toInput.value.trim() : "";
+    var subjVal = (subjInput && subjInput.value) ? subjInput.value.trim() : "";
+    var bodyVal = (bodyInput && bodyInput.value) ? bodyInput.value.trim() : "";
+    var emailText = "To: " + toVal + "\nSubject: " + subjVal + "\n\n" + bodyVal;
+    if (!emailText.trim()) { try { _vmToast("Nothing to copy."); } catch (e) {} return; }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(emailText).then(function () {
+            try { _vmToast("Email copied to clipboard."); } catch (e) {}
+        }).catch(function () { try { _vmToast("Copy unavailable."); } catch (e) {} });
+    } else {
+        try { _vmToast("Copy unavailable."); } catch (e) {}
+    }
+}
+
+// Open the system mail app with a prefilled draft. Only reachable via user tap.
+// Uses a hidden anchor (target="_blank") so the WebView top frame is NOT
+// navigated. On Android WebView, if no mail handler is installed the link
+// simply does nothing — no black screen.
+function vmOpenMailAppDraft() {
+    var modal = document.getElementById("vmEmailDraftModal");
+    var toInput = document.getElementById("vmEmailDraftTo");
+    var subjInput = document.getElementById("vmEmailDraftSubject");
+    var bodyInput = document.getElementById("vmEmailDraftBody");
+    var toVal = (toInput && toInput.value) ? encodeURIComponent(toInput.value.trim()) : "";
+    var subjVal = (subjInput && subjInput.value) ? encodeURIComponent(subjInput.value.trim()) : "";
+    var bodyVal = (bodyInput && bodyInput.value) ? encodeURIComponent(bodyInput.value.trim()) : "";
+    var anchor = document.getElementById("vmEmailDraftMailto");
+    if (!anchor) return;
+    var href = "mailto:" + toVal + "?subject=" + subjVal + "&body=" + bodyVal;
+    anchor.href = href;
+    // User gesture: opening in a new tab/window never replaces the WebView top frame.
+    try { anchor.click(); } catch (e) {}
+    vmCloseEmailDraft();
 }
 
 // Report a bad response - routed to the same /suggestions feedback channel.
@@ -8407,6 +8572,13 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
         if (sourceMetadata && sourceMetadata.length) {
             try { renderSourcesPanel(bubble, sourceMetadata, undefined); } catch (e) {}
         }
+    }
+
+    // Normalize any legacy media cards (white-bordered portrait, external
+    // action rows, bare images) into the unified 1:1 .vm-final-media-card so
+    # restored history sessions match the live full-bleed card exactly.
+    if (type === "ai" && bubble && typeof window.vmNormalizeMediaCards === "function") {
+        try { window.vmNormalizeMediaCards(bubble); } catch (e) {}
     }
 
     container.appendChild(wrapper);
@@ -13721,7 +13893,7 @@ function vmMountMediaSlotVortex(mediaType, onMounted) {
     var slot = document.createElement("div");
     slot.className = "vm-chat-media-slot";
     slot.style.cssText =
-        "display:block;width:100%;max-width:340px;aspect-ratio:1/1;height:auto;min-height:280px;margin:10px 0 8px 0;border-radius:18px;overflow:hidden;position:relative;box-sizing:border-box;";
+        "display:block;width:100%;max-width:320px;aspect-ratio:1/1;height:auto;min-height:280px;margin:10px 0 8px 0;border-radius:18px;overflow:hidden;position:relative;box-sizing:border-box;";
     vmRenderVortexInSlot(slot, mediaType);
     wrapper.appendChild(slot);
     container.appendChild(wrapper);
@@ -15424,7 +15596,7 @@ window.send = async function () {
                             slot = document.createElement("div");
                             slot.className = "vm-chat-media-slot";
                             slot.style.cssText =
-                                "display:block;width:100%;max-width:340px;aspect-ratio:1/1;height:auto;min-height:280px;margin:10px 0 8px 0;border-radius:18px;overflow:hidden;position:relative;box-sizing:border-box;";
+                                "display:block;width:100%;max-width:320px;aspect-ratio:1/1;height:auto;min-height:280px;margin:10px 0 8px 0;border-radius:18px;overflow:hidden;position:relative;box-sizing:border-box;";
                             var bubble = wrapper.querySelector(".bubble");
                             if (bubble && bubble.parentNode === wrapper) {
                                 wrapper.insertBefore(slot, bubble);
@@ -17429,9 +17601,66 @@ function vmInjectMediaOverlayActions(cardEl, imageUrl, downloadName, prompt) {
 /* Normalize any bare  /  rendered by markdown inside .bubble into a
    .vm-final-media-card (exact 1:1 curved square, zero white bar) and inject
    Regenerate / Download overlay buttons AFTER markdown sanitization, so the
-   <button> elements cannot be stripped by DOMPurify. Safe to call repeatedly. */
+   <button> elements cannot be stripped by DOMPurify. Also converts legacy
+   white-bordered .img-result-card portrait cards and external .vm-media-card-
+   actions rows into the unified .vm-final-media-card with inside bottom-right
+   overlay buttons. Safe to call repeatedly. */
 function vmNormalizeMediaCards(bub) {
     if (!bub || typeof bub.querySelectorAll !== "function") return;
+
+    // ── 1. Convert legacy .img-result-card (white-bordered portrait) cards ──
+    var legacyCards = bub.querySelectorAll(".img-result-card");
+    for (var ci = 0; ci < legacyCards.length; ci++) {
+        var lc = legacyCards[ci];
+        if (!lc || !lc.parentNode) continue;
+        // Find the image/video inside the legacy card.
+        var mediaEl = lc.querySelector("img, video");
+        var src = mediaEl ? (mediaEl.getAttribute("src") || mediaEl.currentSrc || "") : "";
+        if (!src) {
+            // No media — just strip the legacy wrapper class/styles.
+            lc.className = "vm-final-media-card";
+            lc.removeAttribute("style");
+            lc.style.cssText = "position:relative;display:block;width:100%;max-width:320px;aspect-ratio:1/1;height:auto;padding:0;margin:10px 0 8px 0;background:#03060f;border-radius:18px;overflow:hidden;box-sizing:border-box;";
+            continue;
+        }
+        // Promote the inner media to fill the card edge-to-edge.
+        if (mediaEl) {
+            mediaEl.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;margin:0;padding:0;border-radius:18px;background:transparent;";
+            mediaEl.setAttribute("data-vm-lightbox", src);
+            mediaEl.setAttribute("data-vm-lightbox-kind", /\.(mp4|webm|mov)(\?|#|$)/i.test(src) ? "video" : "image");
+        }
+        // Replace legacy wrapper with unified card class + styles.
+        lc.className = "vm-final-media-card";
+        lc.removeAttribute("style");
+        lc.style.cssText = "position:relative;display:block;width:100%;max-width:320px;aspect-ratio:1/1;height:auto;padding:0;margin:10px 0 8px 0;background:#03060f;border-radius:18px;overflow:hidden;box-sizing:border-box;";
+        lc.title = "Tap to open image";
+        // Remove any external action row that lives inside the legacy card.
+        var oldActions = lc.querySelector(".vm-media-card-actions, .card-actions-row");
+        if (oldActions) oldActions.remove();
+        vmInjectMediaOverlayActions(lc, src, "valleymind_image.png", "");
+    }
+
+    // ── 2. Pull external .vm-media-card-actions rows into their card ──
+    var actionRows = bub.querySelectorAll(".vm-media-card-actions");
+    for (var ai = 0; ai < actionRows.length; ai++) {
+        var ar = actionRows[ai];
+        if (!ar || !ar.parentNode) continue;
+        // Skip rows already inside an overlay (they're already correct).
+        if (ar.closest(".vm-media-overlay-actions")) continue;
+        var card = ar.closest(".vm-final-media-card, .vm-media-result-frame, .generated-image-card, .bubble .media-card, .img-result-card");
+        if (!card) continue;
+        // Move each button into an overlay container.
+        var overlay = card.querySelector(".vm-media-overlay-actions");
+        if (!overlay) {
+            overlay = document.createElement("div");
+            overlay.className = "vm-media-overlay-actions";
+            card.appendChild(overlay);
+        }
+        while (ar.firstChild) overlay.appendChild(ar.firstChild);
+        ar.remove();
+    }
+
+    // ── 3. Wrap bare img/video not already in a card ──
     var selectors = "img, video";
     var els = bub.querySelectorAll(selectors);
     for (var i = 0; i < els.length; i++) {

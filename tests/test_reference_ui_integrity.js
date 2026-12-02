@@ -166,7 +166,7 @@ const editCard = ctx.window.VMRichRenderAddons.imageCardHtml(
 );
 check('edit card is a full-width 1:1 final media card',
   /class="vm-image-card vm-final-media-card/.test(editCard) &&
-  /display:block;width:100%;max-width:340px;aspect-ratio:1\/1/.test(editCard) &&
+  /display:block;width:100%;max-width:320px;aspect-ratio:1\/1/.test(editCard) &&
   /background:#03060f/.test(editCard) && /padding:0/.test(editCard));
 check('edit card has no white portrait frame or white bars',
   /object-fit:cover/.test(editCard) &&

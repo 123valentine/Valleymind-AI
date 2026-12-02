@@ -231,7 +231,7 @@ assert('generated image cards do not repeat the filename as a title',
   generatedCard.indexOf('alt="valleymind_image.png"') === -1 &&
   /vm-final-media-card/.test(generatedCard) &&
   /aspect-ratio:1\/1/.test(generatedCard) &&
-  /max-width:340px/.test(generatedCard) &&
+  /max-width:320px/.test(generatedCard) &&
   /object-fit:cover/.test(generatedCard),
   generatedCard.slice(0, 320));
 
