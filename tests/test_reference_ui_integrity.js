@@ -166,7 +166,7 @@ const editCard = ctx.window.VMRichRenderAddons.imageCardHtml(
 );
 check('edit card is a full-width 1:1 final media card',
   /class="vm-image-card vm-final-media-card/.test(editCard) &&
-  /display:block;width:100%;max-width:320px;aspect-ratio:1\/1/.test(editCard) &&
+  /display:block;width:280px;height:280px/.test(editCard) &&
   /background:#03060f/.test(editCard) && /padding:0/.test(editCard));
 check('edit card has no white portrait frame or white bars',
   /object-fit:cover/.test(editCard) &&
@@ -189,7 +189,8 @@ const videoCard = ctx.window.VMRichRenderAddons.imageCardHtml(
 );
 check('video card renders the same 1:1 final media frame',
   /vm-final-media-card/.test(videoCard) &&
-  /aspect-ratio:1\/1/.test(videoCard) &&
+  /width:280px/.test(videoCard) &&
+  /height:280px/.test(videoCard) &&
   /<video\s/.test(videoCard) && /controls/.test(videoCard) &&
   /data-vm-lightbox-kind="video"/.test(videoCard));
 

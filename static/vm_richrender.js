@@ -208,7 +208,7 @@
           'style="display:block;width:100%;height:100%;max-width:100%;object-fit:cover;margin:0;padding:0;border-radius:18px;background:transparent;cursor:zoom-in;">';
     return '<div class="vm-image-card vm-final-media-card vm-chat-media-card" data-vm-card="image" ' +
         'data-media-url="' + escapeHtml(url) + '" data-prompt="' + escapeHtml(prompt) + '" ' +
-        'style="position:relative;display:block;width:100%;max-width:320px;aspect-ratio:1/1;height:auto;border-radius:18px;overflow:hidden;background:#03060f;padding:0;margin:10px 0 8px;box-sizing:border-box;">' +
+        'style="position:relative;display:block;width:280px;height:280px;border-radius:18px;overflow:hidden;background:#03060f;padding:0;margin:10px 0 8px;box-sizing:border-box;">' +
       media +
       '<div class="vm-media-overlay-actions" style="position:absolute;bottom:10px;right:10px;z-index:30;display:flex;gap:8px;">' +
         '<button type="button" class="vm-file-download vm-icon-download vm-media-regenerate vm-media-action-btn vm-regenerate-btn" title="Regenerate" aria-label="Regenerate" ' +

@@ -420,12 +420,9 @@
      the user submits / media_pending fires. */
   .vm-chat-media-slot {
     display:block !important;
-    width:100% !important;
-    max-width:320px !important;
-    aspect-ratio:1 / 1 !important;
-    height:auto !important;
+    width:280px !important;
+    height:280px !important;
     min-width:0 !important;
-    min-height:280px !important;
     margin:10px 0 8px 0 !important;
     border-radius:18px !important;
     overflow:hidden !important;
@@ -449,7 +446,7 @@
     transition:opacity 0.26s ease, transform 0.26s ease;
   }
   .vm-media-loader-card.vm-gen-video,
-  .vm-media-loader-card.vm-gen-edit { max-width:320px; }
+  .vm-media-loader-card.vm-gen-edit { width:280px; }
   .vm-media-loader-card.vm-loader-fadeout,
   .vm-loader-fadeout .vm-media-loader-card { opacity:0; transform:scale(0.985); }
   .vm-vortex-ring-outer {
@@ -566,34 +563,6 @@
     border-radius:18px;
   }
   /* Regenerate / Download buttons live inside the bottom-right of the card. */
-  .vm-media-result-frame .vm-media-card-actions {
-    position:absolute;
-    bottom:10px;
-    right:10px;
-    z-index:20;
-    display:flex;
-    gap:8px;
-    opacity:1;
-    visibility:visible;
-  }
-  .vm-media-result-frame .vm-media-card-actions .vm-icon-download {
-    width:36px; height:36px; min-width:36px; padding:0; border-radius:50%;
-    background:rgba(0,212,255,0.15); color:#00d4ff;
-    border:1px solid rgba(0,212,255,0.25) !important;
-    display:inline-flex; align-items:center; justify-content:center; cursor:pointer;
-  }
-  .vm-media-result-frame .vm-media-card-actions .vm-icon-download:hover {
-    background:rgba(0,212,255,0.3);
-  }
-  .vm-media-result-frame .vm-media-card-actions .btn-regenerate {
-    width:36px; height:36px; min-width:36px; padding:0; border-radius:50%;
-    background:rgba(148,163,184,0.14); color:#94a3b8;
-    border:1px solid rgba(148,163,184,0.28) !important;
-    display:inline-flex; align-items:center; justify-content:center; cursor:pointer;
-  }
-  .vm-media-result-frame .vm-media-card-actions .btn-regenerate:hover {
-    background:rgba(148,163,184,0.26); color:#e2e8f0;
-  }
   .vm-media-result-frame-video video { object-fit:contain; }
 
   /* Finished media cards rendered inside .bubble (live stream + saved history).
@@ -606,10 +575,8 @@
   .bubble .media-card {
     position:relative !important;
     display:block !important;
-    width:100% !important;
-    max-width:320px !important;
-    aspect-ratio:1 / 1 !important;
-    height:auto !important;
+    width:280px !important;
+    height:280px !important;
     padding:0 !important;
     margin:10px 0 8px 0 !important;
     background:#03060f !important;
@@ -1796,41 +1763,7 @@
   }
 
   /* —— Result Card Edit Mode ———————————————————————————————————— */
-  .img-result-card .card-edit-area { display:none; padding:16px 20px; }
-  .img-result-card.editing .card-actions-row { display:none; }
-  .img-result-card.editing .card-image-wrap { opacity:0.3; pointer-events:none; }
-  .img-result-card.editing .card-edit-area { display:block; }
-  .img-result-card .edit-prompt-input {
-    width:100%; background:#0f172a; border:1px solid rgba(255,255,255,0.1);
-    border-radius:10px; padding:10px 14px; color:white; font-size:13px;
-    outline:none; resize:none; font-family:'Inter',sans-serif; box-sizing:border-box;
-  }
-  .img-result-card .edit-prompt-input:focus { border-color:rgba(0,212,255,0.4); }
-  .img-result-card .edit-actions { display:flex; gap:8px; margin-top:10px; }
-  .img-result-card .edit-actions button {
-    flex:1; padding:8px 12px; border-radius:10px; border:none;
-    font-size:12px; font-weight:700; cursor:pointer; transition:all 0.2s;
-    display:flex; align-items:center; justify-content:center; gap:6px;
-  }
-  .img-result-card .btn-edit-gen {
-    background:rgba(0,212,255,0.15); color:#00d4ff;
-    border:1px solid rgba(0,212,255,0.25) !important;
-  }
-  .img-result-card .btn-edit-gen:hover { background:rgba(0,212,255,0.3); }
-  .img-result-card .btn-edit-cancel {
-    background:rgba(148,163,184,0.1); color:#94a3b8;
-    border:1px solid rgba(148,163,184,0.2) !important;
-  }
-  .img-result-card .btn-edit-cancel:hover { background:rgba(148,163,184,0.2); color:#e2e8f0; }
 
-  /* —— Result Card Fade-Out ———————————————————————————————————— */
-  @keyframes cardFadeOut {
-    0% { opacity:1; transform:translateY(0) scale(1); }
-    100% { opacity:0; transform:translateY(-8px) scale(0.98); max-height:0; margin:0; padding:0; overflow:hidden; }
-  }
-  .img-result-card.fading-out {
-    animation:cardFadeOut 0.6s ease-in forwards;
-  }
 .ctx-menu { display:none; position:fixed; z-index:1000; background:rgba(10,20,30,0.95); backdrop-filter:blur(20px); border:1px solid rgba(0,212,255,0.2); border-radius:12px; padding:6px; min-width:170px; box-shadow:0 12px 40px rgba(0,0,0,0.7); }
 .ctx-menu.open { display:block; }
 .ctx-item { display:flex; align-items:center; gap:10px; padding:9px 14px; border-radius:8px; font-size:13px; color:#bbc9cf; cursor:pointer; transition:all 0.12s; }
@@ -13910,7 +13843,7 @@ function vmMountMediaSlotVortex(mediaType, onMounted) {
     var slot = document.createElement("div");
     slot.className = "vm-chat-media-slot";
     slot.style.cssText =
-        "display:block;width:100%;max-width:320px;aspect-ratio:1/1;height:auto;min-height:280px;margin:10px 0 8px 0;border-radius:18px;overflow:hidden;position:relative;box-sizing:border-box;";
+        "display:block;width:280px;height:280px;margin:10px 0 8px 0;border-radius:18px;overflow:hidden;position:relative;box-sizing:border-box;";
     vmRenderVortexInSlot(slot, mediaType);
     wrapper.appendChild(slot);
     container.appendChild(wrapper);
@@ -15613,7 +15546,7 @@ window.send = async function () {
                             slot = document.createElement("div");
                             slot.className = "vm-chat-media-slot";
                             slot.style.cssText =
-                                "display:block;width:100%;max-width:320px;aspect-ratio:1/1;height:auto;min-height:280px;margin:10px 0 8px 0;border-radius:18px;overflow:hidden;position:relative;box-sizing:border-box;";
+                                "display:block;width:280px;height:280px;margin:10px 0 8px 0;border-radius:18px;overflow:hidden;position:relative;box-sizing:border-box;";
                             var bubble = wrapper.querySelector(".bubble");
                             if (bubble && bubble.parentNode === wrapper) {
                                 wrapper.insertBefore(slot, bubble);
@@ -17637,7 +17570,7 @@ function vmNormalizeMediaCards(bub) {
             // No media — just strip the legacy wrapper class/styles.
             lc.className = "vm-final-media-card";
             lc.removeAttribute("style");
-            lc.style.cssText = "position:relative;display:block;width:100%;max-width:320px;aspect-ratio:1/1;height:auto;padding:0;margin:10px 0 8px 0;background:#03060f;border-radius:18px;overflow:hidden;box-sizing:border-box;";
+            lc.style.cssText = "position:relative;display:block;width:280px;height:280px;padding:0;margin:10px 0 8px 0;background:#03060f;border-radius:18px;overflow:hidden;box-sizing:border-box;";
             continue;
         }
         // Promote the inner media to fill the card edge-to-edge.
@@ -17649,7 +17582,7 @@ function vmNormalizeMediaCards(bub) {
         // Replace legacy wrapper with unified card class + styles.
         lc.className = "vm-final-media-card";
         lc.removeAttribute("style");
-        lc.style.cssText = "position:relative;display:block;width:100%;max-width:320px;aspect-ratio:1/1;height:auto;padding:0;margin:10px 0 8px 0;background:#03060f;border-radius:18px;overflow:hidden;box-sizing:border-box;";
+        lc.style.cssText = "position:relative;display:block;width:280px;height:280px;padding:0;margin:10px 0 8px 0;background:#03060f;border-radius:18px;overflow:hidden;box-sizing:border-box;";
         lc.title = "Tap to open image";
         // Remove any external action row that lives inside the legacy card.
         var oldActions = lc.querySelector(".vm-media-card-actions, .card-actions-row");
