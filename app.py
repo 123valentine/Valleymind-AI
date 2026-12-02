@@ -3096,22 +3096,33 @@ def _dispatch_image_json(user_id, message, chat_id, image_data, reference_image=
         image_data=image_data, attachments=attachments,
     )
 
-    config = get_config()
+    hf_token = os.getenv("HF_TOKEN") or ""
     prompt = _build_image_user_context(user_id, message)
-    result = pm.get_manager().execute(
-        pm.Capability.IMAGE,
-        prompt=prompt,
-        api_key=config.gemini_api_key or None,
-        enhance=True,
-        steps=8,
-        reference_image=reference_image,
-        mode="image_to_image" if reference_image else "text_to_image",
-        prefer="hf_only" if reference_image else None,
-    )
+
+    # HF_TOKEN is the permanent default image route. Try HF first with
+    # cold-start retry (503/timeout) before reporting failure.
+    last_error = None
+    for attempt in range(3):
+        result = pm.get_manager().execute(
+            pm.Capability.IMAGE,
+            prompt=prompt,
+            api_key=hf_token or None,
+            enhance=True,
+            steps=8,
+            reference_image=reference_image,
+            mode="image_to_image" if reference_image else "text_to_image",
+            prefer="hf_only",
+        )
+        if result.success:
+            break
+        last_error = result.error
+        if attempt < 2:
+            print(f"[Router]   IMAGE attempt {attempt + 1} failed: {last_error}; retrying...")
+            time.sleep(2)
 
     if not result.success:
-        print(f"[Router]   IMAGE failed: {result.error}")
-        message = REFERENCE_EDIT_RETRY_MESSAGE if reference_image else "Image generation failed. Please try again."
+        print(f"[Router]   IMAGE failed after retries: {last_error}")
+        message = REFERENCE_EDIT_RETRY_MESSAGE if reference_image else "Generating your image, please wait — the model is warming up. Try again shortly."
         return jsonify({"status": "error", "message": message}), 500
 
     image_url = result.data.get("image_url", "")
@@ -3164,7 +3175,7 @@ def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_sessi
         except Exception:
             pass
 
-    config = get_config()
+    hf_token = os.getenv("HF_TOKEN") or ""
 
     def generate():
         yield _sse_padding_frame()
@@ -3205,20 +3216,29 @@ def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_sessi
         )
         yield _sse_frame({'token': intro}, request_id, turn_id, attempt_id)
 
-        result = pm.get_manager().execute(
-            pm.Capability.IMAGE,
-            prompt=_build_image_user_context(user_id, message),
-            api_key=config.gemini_api_key or None,
-            enhance=True,
-            steps=8,
-            reference_image=reference_image,
-            mode="image_to_image" if reference_image else "text_to_image",
-            prefer="hf_only" if reference_image else None,
-        )
+        # HF_TOKEN is the permanent default image route with cold-start retry.
+        last_error = None
+        for attempt in range(3):
+            result = pm.get_manager().execute(
+                pm.Capability.IMAGE,
+                prompt=_build_image_user_context(user_id, message),
+                api_key=hf_token or None,
+                enhance=True,
+                steps=8,
+                reference_image=reference_image,
+                mode="image_to_image" if reference_image else "text_to_image",
+                prefer="hf_only",
+            )
+            if result.success:
+                break
+            last_error = result.error
+            if attempt < 2:
+                print(f"[Router]   IMAGE attempt {attempt + 1} failed: {last_error}; retrying...")
+                time.sleep(2)
 
         if not result.success:
-            print(f"[Router]   IMAGE failed: {result.error}")
-            error_copy = REFERENCE_EDIT_RETRY_MESSAGE if reference_image else "Image generation failed. Please try again."
+            print(f"[Router]   IMAGE failed after retries: {last_error}")
+            error_copy = REFERENCE_EDIT_RETRY_MESSAGE if reference_image else "Generating your image, please wait — the model is warming up. Try again shortly."
             yield _sse_frame({'error': error_copy}, request_id, turn_id, attempt_id)
             yield _sse_frame({'done': True, 'chat_id': resolved_chat_id, 'updated_title': updated_title}, request_id, turn_id, attempt_id)
             return
@@ -3494,14 +3514,23 @@ def _dispatch_multi_json(user_id, message, chat_id, image_data, display_message=
         )
     meta = getattr(marcus, "last_response_meta", {}) or {} if marcus else {}
 
-    # ── 2. Generate image via ProviderManager ─────────────────────────
-    config = get_config()
-    image_result = pm.get_manager().execute(
-        pm.Capability.IMAGE,
-        prompt=_build_image_user_context(user_id, message),
-        api_key=config.gemini_api_key or None,
-        enhance=True,
-    )
+    # ── 2. Generate image via ProviderManager (HF_TOKEN default route) ────
+    hf_token = os.getenv("HF_TOKEN") or ""
+    last_error = None
+    for attempt in range(3):
+        image_result = pm.get_manager().execute(
+            pm.Capability.IMAGE,
+            prompt=_build_image_user_context(user_id, message),
+            api_key=hf_token or None,
+            enhance=True,
+            prefer="hf_only",
+        )
+        if image_result.success:
+            break
+        last_error = image_result.error
+        if attempt < 2:
+            print(f"[Router]   IMAGE attempt {attempt + 1} failed: {last_error}; retrying...")
+            time.sleep(2)
 
     image_url = ""
     revised = ""
@@ -3518,7 +3547,7 @@ def _dispatch_multi_json(user_id, message, chat_id, image_data, display_message=
         stored_url = _safe_persist_url(media_record, image_url)
         image_url = _public_media_url(stored_url) if stored_url else ""
     else:
-        print(f"[Router]   IMAGE failed: {image_result.error}")
+        print(f"[Router]   IMAGE failed after retries: {last_error}")
 
     # ── 3. Persist ────────────────────────────────────────────────────
     if image_url:
@@ -3567,7 +3596,7 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
     if marcus:
         _initialize_user_memory(marcus, auth.get("email", ""))
 
-    config = get_config()
+    hf_token = os.getenv("HF_TOKEN") or ""
 
     def generate():
         yield _sse_padding_frame()
@@ -3621,13 +3650,23 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
         yield _vm_media_status_frame(media_type, "generating", request_id, turn_id, attempt_id)
         yield _sse_frame({"intent": "generating_image", "query": message}, request_id, turn_id, attempt_id)
 
-        image_result = pm.get_manager().execute(
-            pm.Capability.IMAGE,
-            prompt=_build_image_user_context(user_id, message),
-            api_key=config.gemini_api_key or None,
-            enhance=True,
-            steps=8,
-        )
+        # HF_TOKEN is the permanent default image route with cold-start retry.
+        last_error = None
+        for attempt in range(3):
+            image_result = pm.get_manager().execute(
+                pm.Capability.IMAGE,
+                prompt=_build_image_user_context(user_id, message),
+                api_key=hf_token or None,
+                enhance=True,
+                steps=8,
+                prefer="hf_only",
+            )
+            if image_result.success:
+                break
+            last_error = image_result.error
+            if attempt < 2:
+                print(f"[Router]   IMAGE attempt {attempt + 1} failed: {last_error}; retrying...")
+                time.sleep(2)
 
         if image_result.success:
             image_url = image_result.data.get("image_url", "")
@@ -3660,8 +3699,8 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
                 except Exception:
                     pass
         else:
-            print(f"[Router]   IMAGE failed: {image_result.error}")
-            yield _sse_frame({"error": "Image generation failed. The text response above is still valid."}, request_id, turn_id, attempt_id)
+            print(f"[Router]   IMAGE failed after retries: {last_error}")
+            yield _sse_frame({"error": "Generating your image, please wait — the model is warming up. Try again shortly."}, request_id, turn_id, attempt_id)
 
         yield _sse_frame({
             "done": True,
@@ -4190,27 +4229,35 @@ def api_generate_image():
                 "text": clarification,
             })
 
-        config = get_config()
-        api_key = config.gemini_api_key
+        hf_token = os.getenv("HF_TOKEN") or ""
 
         manager = pm.get_manager()
-        result = manager.execute(
-            pm.Capability.IMAGE,
-            prompt=_build_image_user_context(user_id, prompt),
-            api_key=api_key or None,
-            enhance=True,
-            reference_image=reference_image,
-            size=size,
-            mode=mode or ("image_to_image" if reference_image else "text_to_image"),
-            model=requested_model,
-            prefer=prefer,
-        )
+        # HF_TOKEN is the permanent default image route — always prefer HF.
+        last_error = None
+        for attempt in range(3):
+            result = manager.execute(
+                pm.Capability.IMAGE,
+                prompt=_build_image_user_context(user_id, prompt),
+                api_key=hf_token or None,
+                enhance=True,
+                reference_image=reference_image,
+                size=size,
+                mode=mode or ("image_to_image" if reference_image else "text_to_image"),
+                model=requested_model,
+                prefer="hf_only",
+            )
+            if result.success:
+                break
+            last_error = result.error
+            if attempt < 2:
+                print(f"[IMAGE] attempt {attempt + 1} failed: {last_error}; retrying...")
+                time.sleep(2)
 
         if not result.success:
-            print(f"[IMAGE] Provider execution failed: {result.error}")
+            print(f"[IMAGE] Provider execution failed after retries: {last_error}")
             return jsonify({
                 "status": "error",
-                "message": REFERENCE_EDIT_RETRY_MESSAGE if reference_image else "Image generation failed. Please try again.",
+                "message": REFERENCE_EDIT_RETRY_MESSAGE if reference_image else "Generating your image, please wait — the model is warming up. Try again shortly.",
             }), 500
 
         image_url = result.data["image_url"]
@@ -4264,7 +4311,7 @@ def api_generate_image():
         traceback.print_exc()
         return jsonify({
             "status": "error",
-            "message": REFERENCE_EDIT_RETRY_MESSAGE if reference_image else "Image generation failed. Please try again.",
+            "message": REFERENCE_EDIT_RETRY_MESSAGE if reference_image else "Generating your image, please wait — the model is warming up. Try again shortly.",
         }), 500
 
 
@@ -6323,11 +6370,11 @@ def _crew_file_reference(path: str) -> dict | None:
 def _crew_generate_restage(user_id: str, message: str, reference: dict,
                            chat_id: str = "studio") -> tuple[str, str]:
     """Use image generation only for a true full outfit/background replacement."""
-    config = get_config()
+    hf_token = os.getenv("HF_TOKEN") or ""
     result = pm.get_manager().execute(
         pm.Capability.IMAGE,
         prompt=_build_image_user_context(user_id, message),
-        api_key=config.gemini_api_key or None,
+        api_key=hf_token or None,
         enhance=True,
         reference_image=reference,
         mode="image_to_image",
@@ -7312,10 +7359,11 @@ def api_studio_run():
                     # Late direction can land between frames — pick it up per frame
                     prompt = studio.storyboard_prompt(scene, sheet_text, look, notes=fold_notes())
                     try:
+                        hf_token = os.getenv("HF_TOKEN") or ""
                         result = pm.get_manager().execute(
                             pm.Capability.IMAGE, prompt=prompt,
                             prefer=pm.studio_image_provider(),
-                            api_key=config.gemini_api_key or None, enhance=False,
+                            api_key=hf_token or None, enhance=False,
                         )
                         if not result.success:
                             raise RuntimeError(result.error or "image provider failed")
