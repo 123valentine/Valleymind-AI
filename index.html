@@ -4960,6 +4960,23 @@ function vmCloseCameraModal() {
 }
 </script>
 
+<!-- Hard failsafe: always dismiss the splash screen within 2500ms,
+     even if the main app script fails to parse or execute. -->
+<script>
+(function () {
+    var splash = document.getElementById("brandSplashScreen");
+    if (!splash) return;
+    setTimeout(function () {
+        try {
+            splash.style.opacity = "0";
+            setTimeout(function () { splash.style.display = "none"; }, 500);
+        } catch (e) {
+            try { splash.style.display = "none"; } catch (e2) {}
+        }
+    }, 2500);
+})();
+</script>
+
 </body>
 <script>
 function resolveApiBaseUrl() {
@@ -8576,7 +8593,7 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
 
     // Normalize any legacy media cards (white-bordered portrait, external
     // action rows, bare images) into the unified 1:1 .vm-final-media-card so
-    # restored history sessions match the live full-bleed card exactly.
+    // restored history sessions match the live full-bleed card exactly.
     if (type === "ai" && bubble && typeof window.vmNormalizeMediaCards === "function") {
         try { window.vmNormalizeMediaCards(bubble); } catch (e) {}
     }
