@@ -3063,10 +3063,16 @@ def _vm_filter_fake_image_gen(message: str, capabilities):
         if not has_img:
             return caps
         text = (message or '').lower()
-        # Explicit creative generation verbs — allow image gen
-        creative = re.search(r'\b(create|design|draw|generate|make|paint|illustrate|render|sketch|imagine|produce|compose|craft|build)\b.{0,60}\b(image|picture|photo|logo|poster|flyer|banner|artwork|illustration|graphic|icon|art|visual|infographic|diagram)\b|\b(generate|create|draw|make|design)\s+(an?\s+)?(image|picture|logo|poster|artwork|illustration)\b', text)
-        # Also allow if user clearly says "design/create a logo FOR..." (creative)
+        # Explicit creative generation verbs — allow image gen.  A generation
+        # verb anywhere in the prompt, paired with any visual/art noun, means
+        # the user wants to CREATE (not look up) an image.  "portrait",
+        # "character", "scene", etc. are valid image nouns here.
+        creative_nouns = r"image|picture|photo|portrait|character|scene|figure|logo|poster|flyer|banner|artwork|illustration|graphic|icon|art|visual|infographic|diagram|rendering|sketch|painting|wallpaper|avatar|headshot|mockup"
+        creative = re.search(r'\b(create|design|draw|generate|make|paint|illustrate|render|sketch|imagine|produce|compose|craft|build|edit|restyle|recolor)\b.{0,100}?' + creative_nouns + r'|' + creative_nouns + r'.{0,60}?\b(create|design|draw|generate|make|paint|illustrate|render|sketch|imagine|produce|compose|craft|build|edit|restyle|recolor)\b', text)
         if creative:
+            return caps
+        # Generation verb anywhere + any visual noun anywhere → always create.
+        if re.search(r'\b(generate|create|draw|render|paint|design|make|produce|sketch|illustrate|imagine|compose|craft|build|edit|restyle|recolor)\b', text) and re.search(creative_nouns, text):
             return caps
         # Real-entity lookup patterns: show/find/display/what does X look like / logo of / photo of
         lookup = re.search(r'\b(show|find|get|display|see|view|what does|what do|look like|looks like|picture of|photo of|image of|logo of|logos? of|logo for|brand logo|product image|headshot of|portrait of)\b', text)
