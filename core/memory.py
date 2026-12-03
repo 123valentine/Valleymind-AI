@@ -538,6 +538,34 @@ class MemorySystem:
         lock = self._get_lock(chat_id)
         with lock:
             messages = self._get_cached(chat_id)
+            # vm-fix dedup: never store two copies of the same user prompt.
+            #   (a) the client's _vm_dedup_id was already persisted in this chat
+            #       (client stream retry or stream → /chat fallback re-send), or
+            #   (b) the immediately previous message is an identical user message
+            #       stored within the last 15 seconds (rapid double-send race).
+            if role == "user":
+                try:
+                    if dedup_id:
+                        for prev in reversed(messages[-5:]):
+                            if prev.get("dedup_id") and prev.get("dedup_id") == dedup_id:
+                                print(f"[MEMORY] add_message: duplicate dedup_id '{dedup_id}' in {chat_id}; skipping.")
+                                return
+                    if messages:
+                        prev = messages[-1]
+                        if (
+                            str(prev.get("role") or "") == "user"
+                            and content.strip()
+                            and str(prev.get("content") or "").strip() == content.strip()
+                        ):
+                            try:
+                                prev_ts = datetime.fromisoformat(str(prev.get("time") or ""))
+                            except (ValueError, TypeError):
+                                prev_ts = None
+                            if prev_ts is not None and prev_ts >= datetime.now() - timedelta(seconds=15):
+                                print(f"[MEMORY] add_message: consecutive identical user message within 15s in {chat_id}; skipping.")
+                                return
+                except Exception as exc:
+                    print(f"[MEMORY] dedup check failed (non-fatal): {exc}")
             msg = {
                 "role": role,
                 "content": content or "(media attached)",

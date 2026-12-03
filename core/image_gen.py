@@ -433,7 +433,7 @@ def _call_zerogpu_image(
                 prompt=prompt,
                 image_bytes=image_bytes,
                 size=(int(size[0]), int(size[1])),
-                timeout=int(os.getenv("HF_IMAGE_ZEROGPU_TIMEOUT", "240")),
+                timeout=int(os.getenv("HF_IMAGE_ZEROGPU_TIMEOUT", "60")),
             )
             if data:
                 print("[IMAGE FLOW] ZeroGPU edit completed")
@@ -459,7 +459,7 @@ def _call_zerogpu_text_image(
                 prompt=prompt,
                 image_bytes=None,
                 size=(int(size[0]), int(size[1])),
-                timeout=int(os.getenv("HF_IMAGE_ZEROGPU_TIMEOUT", "240")),
+                timeout=int(os.getenv("HF_IMAGE_ZEROGPU_TIMEOUT", "60")),
             )
             if data:
                 print("[IMAGE FLOW] ZeroGPU text-to-image completed")

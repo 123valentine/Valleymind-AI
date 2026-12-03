@@ -4666,7 +4666,7 @@ class MarcusBrain:
         reply = video_edit_clarification_message(message)
         return self._record_direct_reply(cid, reply, timestamp, "video_edit_clarification", "ask")
 
-    def respond(self, message: str, chat_id: str = "", image_data: str = "", mongo_history: list = None, persist_image_data: bool = True, route=None, display_message: str | None = None, attachments: list = None) -> str:
+    def respond(self, message: str, chat_id: str = "", image_data: str = "", mongo_history: list = None, persist_image_data: bool = True, dedup_id: str = "", route=None, display_message: str | None = None, attachments: list = None) -> str:
         try:
             self.memory.reload()
             # Initialize activity event tracking for non-streaming responses.
@@ -4709,7 +4709,7 @@ class MarcusBrain:
             if display_message is None and stored_image_data:
                 user_msg = (user_msg + "\n[Image attached]").strip()
 
-            persist_user_kwargs = {"image_data": stored_image_data}
+            persist_user_kwargs = {"image_data": stored_image_data, "dedup_id": dedup_id}
             if attachments:
                 persist_user_kwargs["attachments"] = attachments
             try:
@@ -5031,7 +5031,7 @@ class MarcusBrain:
             )
             stored_image_data = image_data if (image_data and persist_image_data) else ""
 
-            persist_user_kwargs = {"image_data": stored_image_data}
+            persist_user_kwargs = {"image_data": stored_image_data, "dedup_id": dedup_id}
             if attachments:
                 persist_user_kwargs["attachments"] = attachments
             try:

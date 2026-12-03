@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -2640,15 +2641,15 @@ def chat():
             if has_video:
                 return _dispatch_video_json(user_id, message, chat_id, image_data, **_request_meta)
             if has_text and has_image:
-                return _dispatch_multi_json(user_id, message, chat_id, image_data, **_request_meta)
+                return _dispatch_multi_json(user_id, message, chat_id, image_data, dedup_id=dedup_id, **_request_meta)
             if has_image:
                 return _dispatch_image_json(
                     user_id, message, chat_id, image_data, reference_image=reference_image,
-                    **_request_meta,
+                    dedup_id=dedup_id, **_request_meta,
                 )
             return _dispatch_chat_json(
                 user_id, message, chat_id, image_data, persona=persona,
-                activity_session=activity_session, **_request_meta,
+                activity_session=activity_session, dedup_id=dedup_id, **_request_meta,
             )
 
         finally:
@@ -2720,12 +2721,14 @@ def _request_attachments(data: dict, image_data: str = "") -> list:
 def _persist_chat_message(
     user_id: str, chat_id: str, role: str, content: str,
     image_url: str = "", video_url: str = "", image_data: str = "",
-    attachments: list = None,
+    attachments: list = None, dedup_id: str = "",
 ):
     """Persist a single message to Marcus memory (best-effort).
 
     ``image_data`` keeps a user's uploaded reference photo attached to the chat
     bubble after reload; generated media continues to use ``image_url``.
+    ``dedup_id`` marks the user's single logical send so a stream retry or
+    stream → /chat fallback re-send is recognised and dropped.
     """
     marcus = load_marcus(user_id)
     if not marcus:
@@ -2736,6 +2739,8 @@ def _persist_chat_message(
     }
     if attachments:
         persist_kwargs["attachments"] = attachments
+    if dedup_id:
+        persist_kwargs["dedup_id"] = dedup_id
     try:
         marcus.memory.add_message(resolved, role, content, **persist_kwargs)
     except Exception as exc:
@@ -3093,42 +3098,93 @@ def _vm_filter_fake_image_gen(message: str, capabilities):
         return capabilities
 
 
-def _dispatch_image_json(user_id, message, chat_id, image_data, reference_image=None, display_message=None, attachments=None):
+def _execute_image_chain(user_id, message, reference_image=None, size=None, model=None, steps=None):
+    """One full pass over the image providers, in two bounded stages:
+
+    1. the HF-preferred chain (``prefer="hf_only"``) — Comfy Space cold-start
+       retries already happen inside ``_call_comfy_space_image`` and dead
+       ZeroGPU spaces are capped at 60s, so NO outer retry loop is needed here;
+    2. a single fallback over the remaining secondary (non-HF) providers so a
+       fully-dead HF chain degrades instead of failing.
+
+    Replaces the old 3×retry+``sleep(2)`` loops that could stall a turn for
+    20+ minutes.  Never raises; returns a (possibly failed) ProviderResult.
+    """
+    hf_token = os.getenv("HF_TOKEN") or ""
+    prompt = _build_image_user_context(user_id, message)
+    kwargs = {
+        "prompt": prompt,
+        "api_key": hf_token or None,
+        "enhance": True,
+        "reference_image": reference_image,
+        "mode": "image_to_image" if reference_image else "text_to_image",
+    }
+    if steps is not None:
+        kwargs["steps"] = steps
+    if size is not None:
+        kwargs["size"] = size
+    if model:
+        kwargs["model"] = model
+
+    manager = pm.get_manager()
+    try:
+        result = manager.execute(pm.Capability.IMAGE, prefer="hf_only", **kwargs)
+    except Exception as exc:
+        print(f"[Router]   IMAGE hf_only chain crashed: {exc}")
+        result = pm.ProviderResult(success=False, error=str(exc))
+    if result.success:
+        return result
+
+    # Identity-preserving reference edits must never reach a hosted backup
+    # provider (see ProviderManager.execute), so the secondary fallback is
+    # text-to-image only.
+    if reference_image:
+        return result
+
+    for sec in sorted(
+        manager._providers.get(pm.Capability.IMAGE, []), key=lambda p: p.priority
+    ):
+        if str(getattr(sec, "name", "")).lower() in ("huggingface", "hugging face", "hf"):
+            continue
+        try:
+            sec_kwargs = dict(kwargs)
+            sec_kwargs["reference_image"] = None
+            sec_kwargs["mode"] = "text_to_image"
+            sec_res = sec.execute(**sec_kwargs)
+            sec.record(sec_res)
+        except Exception as sec_exc:
+            print(f"[Router]   secondary provider {getattr(sec, 'name', '?')} failed: {sec_exc}")
+            continue
+        if sec_res.success:
+            print(f"[Router]   IMAGE succeeded on secondary provider {getattr(sec, 'name', '?')}")
+            return sec_res
+        print(f"[Router]   secondary provider {getattr(sec, 'name', '?')} failed: {sec_res.error}")
+    return result
+
+
+def _image_failure_copy(reference_image, error):
+    """User-facing copy for a fully-failed image chain: surface the real
+    provider error instead of a misleading 'model is warming up' line."""
+    if reference_image:
+        return REFERENCE_EDIT_RETRY_MESSAGE
+    real = str(error or "provider error").strip()[:300]
+    return f"Image generation is currently unavailable ({real}). Please try again in a moment."
+
+
+def _dispatch_image_json(user_id, message, chat_id, image_data, reference_image=None, display_message=None, attachments=None, dedup_id=""):
     """IMAGE → non-streaming JSON.  Reuses the existing ProviderManager image pipeline."""
     print(f"[Router]   Dispatch: IMAGE (json) — prompt={message[:120]!r}")
 
     _persist_chat_message(
         user_id, chat_id, "user", clean_user_display_text(display_message or message),
-        image_data=image_data, attachments=attachments,
+        image_data=image_data, attachments=attachments, dedup_id=dedup_id,
     )
 
-    hf_token = os.getenv("HF_TOKEN") or ""
-    prompt = _build_image_user_context(user_id, message)
-
-    # HF_TOKEN is the permanent default image route. Try HF first with
-    # cold-start retry (503/timeout) before reporting failure.
-    last_error = None
-    for attempt in range(3):
-        result = pm.get_manager().execute(
-            pm.Capability.IMAGE,
-            prompt=prompt,
-            api_key=hf_token or None,
-            enhance=True,
-            steps=8,
-            reference_image=reference_image,
-            mode="image_to_image" if reference_image else "text_to_image",
-            prefer="hf_only",
-        )
-        if result.success:
-            break
-        last_error = result.error
-        if attempt < 2:
-            print(f"[Router]   IMAGE attempt {attempt + 1} failed: {last_error}; retrying...")
-            time.sleep(2)
+    result = _execute_image_chain(user_id, message, reference_image=reference_image, steps=8)
 
     if not result.success:
-        print(f"[Router]   IMAGE failed after retries: {last_error}")
-        message = REFERENCE_EDIT_RETRY_MESSAGE if reference_image else "Generating your image, please wait — the model is warming up. Try again shortly."
+        print(f"[Router]   IMAGE failed: {result.error}")
+        message = _image_failure_copy(reference_image, result.error)
         return jsonify({"status": "error", "message": message}), 500
 
     image_url = result.data.get("image_url", "")
@@ -3165,7 +3221,7 @@ def _dispatch_image_json(user_id, message, chat_id, image_data, reference_image=
     })
 
 
-def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_session=None, request_id="", turn_id="", attempt_id="", reference_image=None, display_message=None, attachments=None):
+def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_session=None, request_id="", turn_id="", attempt_id="", reference_image=None, display_message=None, attachments=None, dedup_id=""):
     """IMAGE → SSE stream.  Reuses the existing ProviderManager image pipeline."""
     print(f"[Router]   Dispatch: IMAGE (stream) — prompt={message[:120]!r}")
 
@@ -3176,12 +3232,10 @@ def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_sessi
         try:
             marcus.memory.add_message(
                 resolved_chat_id, "user", clean_user_display_text(display_message or message),
-                image_data=image_data, attachments=attachments,
+                image_data=image_data, attachments=attachments, dedup_id=dedup_id,
             )
         except Exception:
             pass
-
-    hf_token = os.getenv("HF_TOKEN") or ""
 
     def generate():
         yield _sse_padding_frame()
@@ -3222,29 +3276,41 @@ def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_sessi
         )
         yield _sse_frame({'token': intro}, request_id, turn_id, attempt_id)
 
-        # HF_TOKEN is the permanent default image route with cold-start retry.
-        last_error = None
-        for attempt in range(3):
-            result = pm.get_manager().execute(
-                pm.Capability.IMAGE,
-                prompt=_build_image_user_context(user_id, message),
-                api_key=hf_token or None,
-                enhance=True,
-                steps=8,
-                reference_image=reference_image,
-                mode="image_to_image" if reference_image else "text_to_image",
-                prefer="hf_only",
+        # Run the image provider chain in a worker thread and emit a
+        # lightweight heartbeat every 10s so the client's 45s inactivity
+        # timeout (index.html _vmReadWithTimeout) never kills a valid
+        # CPU-Space render mid-generation.
+        _img_state = {"result": None, "error": None}
+
+        def _image_worker():
+            try:
+                _img_state["result"] = _execute_image_chain(
+                    user_id, message, reference_image=reference_image, steps=8,
+                )
+            except Exception as exc:
+                _img_state["error"] = str(exc)
+
+        _worker = threading.Thread(target=_image_worker, daemon=True)
+        _worker.start()
+        _beat_elapsed = 0.0
+        while _worker.is_alive():
+            _worker.join(2.0)
+            _beat_elapsed += 2.0
+            if _beat_elapsed >= 10.0:
+                _beat_elapsed = 0.0
+                yield _sse_frame({'status': 'generating', 'heartbeat': True}, request_id, turn_id, attempt_id)
+        _worker.join()
+
+        result = _img_state["result"]
+        if result is None:
+            result = pm.ProviderResult(
+                success=False,
+                error=_img_state["error"] or "Image generation failed unexpectedly",
             )
-            if result.success:
-                break
-            last_error = result.error
-            if attempt < 2:
-                print(f"[Router]   IMAGE attempt {attempt + 1} failed: {last_error}; retrying...")
-                time.sleep(2)
 
         if not result.success:
-            print(f"[Router]   IMAGE failed after retries: {last_error}")
-            error_copy = REFERENCE_EDIT_RETRY_MESSAGE if reference_image else "Generating your image, please wait — the model is warming up. Try again shortly."
+            print(f"[Router]   IMAGE failed: {result.error}")
+            error_copy = _image_failure_copy(reference_image, result.error)
             yield _sse_frame({'error': error_copy}, request_id, turn_id, attempt_id)
             yield _sse_frame({'done': True, 'chat_id': resolved_chat_id, 'updated_title': updated_title}, request_id, turn_id, attempt_id)
             return
@@ -3289,7 +3355,7 @@ def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_sessi
     )
 
 
-def _dispatch_chat_json(user_id, message, chat_id, image_data, persona="marcus", activity_session=None, display_message=None, attachments=None):
+def _dispatch_chat_json(user_id, message, chat_id, image_data, persona="marcus", activity_session=None, display_message=None, attachments=None, dedup_id=""):
     """TEXT → non-streaming JSON, in the selected persona's voice."""
     marcus = load_persona_brain(user_id, persona)
     if not marcus:
@@ -3301,6 +3367,7 @@ def _dispatch_chat_json(user_id, message, chat_id, image_data, persona="marcus",
     reply = marcus.respond(
         message, chat_id=chat_id, image_data=image_data,
         display_message=display_message, attachments=attachments,
+        dedup_id=dedup_id,
     )
     meta = getattr(marcus, "last_response_meta", {}) or {}
     voice = (
@@ -3426,7 +3493,7 @@ def _tag_sse_frames(payload, request_id="", turn_id="", attempt_id=""):
     return "".join(frame + "\n\n" for frame in frames)
 
 
-def _dispatch_chat_stream(user_id, message, chat_id, image_data, persona="marcus", activity_session=None, request_id="", turn_id="", attempt_id="", display_message=None, attachments=None):
+def _dispatch_chat_stream(user_id, message, chat_id, image_data, persona="marcus", activity_session=None, request_id="", turn_id="", attempt_id="", display_message=None, attachments=None, dedup_id=""):
     """TEXT → SSE stream, in the selected persona's voice."""
     marcus = load_persona_brain(user_id, persona)
     if not marcus:
@@ -3470,6 +3537,7 @@ def _dispatch_chat_stream(user_id, message, chat_id, image_data, persona="marcus
             for token in marcus.stream_respond(
                 message, chat_id=resolved_chat_id, image_data=image_data,
                 display_message=display_message, attachments=attachments,
+                dedup_id=dedup_id,
             ):
                 if token is None:
                     continue
@@ -3504,7 +3572,7 @@ def _dispatch_chat_stream(user_id, message, chat_id, image_data, persona="marcus
 # dispatch logic internally — zero duplication of ProviderManager calls.
 
 
-def _dispatch_multi_json(user_id, message, chat_id, image_data, display_message=None, attachments=None):
+def _dispatch_multi_json(user_id, message, chat_id, image_data, display_message=None, attachments=None, dedup_id=""):
     """TEXT + IMAGE → non-streaming JSON.  Returns both text reply and image URL."""
     print(f"[Router]   Dispatch: TEXT+IMAGE (json) — prompt={message[:120]!r}")
 
@@ -3517,26 +3585,12 @@ def _dispatch_multi_json(user_id, message, chat_id, image_data, display_message=
         text_reply = marcus.respond(
             message, chat_id=chat_id, image_data=image_data,
             display_message=display_message, attachments=attachments,
+            dedup_id=dedup_id,
         )
     meta = getattr(marcus, "last_response_meta", {}) or {} if marcus else {}
 
     # ── 2. Generate image via ProviderManager (HF_TOKEN default route) ────
-    hf_token = os.getenv("HF_TOKEN") or ""
-    last_error = None
-    for attempt in range(3):
-        image_result = pm.get_manager().execute(
-            pm.Capability.IMAGE,
-            prompt=_build_image_user_context(user_id, message),
-            api_key=hf_token or None,
-            enhance=True,
-            prefer="hf_only",
-        )
-        if image_result.success:
-            break
-        last_error = image_result.error
-        if attempt < 2:
-            print(f"[Router]   IMAGE attempt {attempt + 1} failed: {last_error}; retrying...")
-            time.sleep(2)
+    image_result = _execute_image_chain(user_id, message, steps=8)
 
     image_url = ""
     revised = ""
@@ -3587,7 +3641,7 @@ def _dispatch_multi_json(user_id, message, chat_id, image_data, display_message=
     })
 
 
-def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_session=None, request_id="", turn_id="", attempt_id="", display_message=None, attachments=None):
+def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_session=None, request_id="", turn_id="", attempt_id="", display_message=None, attachments=None, dedup_id=""):
     """TEXT + IMAGE → SSE stream.  Streams text tokens first, then sends image URL.
 
     The frontend already handles both token events and image_url events in the
@@ -3601,8 +3655,6 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
 
     if marcus:
         _initialize_user_memory(marcus, auth.get("email", ""))
-
-    hf_token = os.getenv("HF_TOKEN") or ""
 
     def generate():
         yield _sse_padding_frame()
@@ -3636,6 +3688,7 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
                 for token in marcus.stream_respond(
                     message, chat_id=resolved_chat_id, image_data=image_data,
                     display_message=display_message, attachments=attachments,
+                    dedup_id=dedup_id,
                 ):
                     if token is None:
                         continue
@@ -3656,23 +3709,35 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
         yield _vm_media_status_frame(media_type, "generating", request_id, turn_id, attempt_id)
         yield _sse_frame({"intent": "generating_image", "query": message}, request_id, turn_id, attempt_id)
 
-        # HF_TOKEN is the permanent default image route with cold-start retry.
-        last_error = None
-        for attempt in range(3):
-            image_result = pm.get_manager().execute(
-                pm.Capability.IMAGE,
-                prompt=_build_image_user_context(user_id, message),
-                api_key=hf_token or None,
-                enhance=True,
-                steps=8,
-                prefer="hf_only",
+        # Run the image provider chain in a worker thread and emit a
+        # lightweight heartbeat every 10s so the client's 45s inactivity
+        # timeout (index.html _vmReadWithTimeout) never kills a valid
+        # CPU-Space render mid-generation.
+        _img_state = {"result": None, "error": None}
+
+        def _image_worker():
+            try:
+                _img_state["result"] = _execute_image_chain(user_id, message, steps=8)
+            except Exception as exc:
+                _img_state["error"] = str(exc)
+
+        _worker = threading.Thread(target=_image_worker, daemon=True)
+        _worker.start()
+        _beat_elapsed = 0.0
+        while _worker.is_alive():
+            _worker.join(2.0)
+            _beat_elapsed += 2.0
+            if _beat_elapsed >= 10.0:
+                _beat_elapsed = 0.0
+                yield _sse_frame({'status': 'generating', 'heartbeat': True}, request_id, turn_id, attempt_id)
+        _worker.join()
+
+        image_result = _img_state["result"]
+        if image_result is None:
+            image_result = pm.ProviderResult(
+                success=False,
+                error=_img_state["error"] or "Image generation failed unexpectedly",
             )
-            if image_result.success:
-                break
-            last_error = image_result.error
-            if attempt < 2:
-                print(f"[Router]   IMAGE attempt {attempt + 1} failed: {last_error}; retrying...")
-                time.sleep(2)
 
         if image_result.success:
             image_url = image_result.data.get("image_url", "")
@@ -3705,8 +3770,8 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
                 except Exception:
                     pass
         else:
-            print(f"[Router]   IMAGE failed after retries: {last_error}")
-            yield _sse_frame({"error": "Generating your image, please wait — the model is warming up. Try again shortly."}, request_id, turn_id, attempt_id)
+            print(f"[Router]   IMAGE failed: {image_result.error}")
+            yield _sse_frame({"error": _image_failure_copy(None, image_result.error)}, request_id, turn_id, attempt_id)
 
         yield _sse_frame({
             "done": True,
@@ -4135,17 +4200,17 @@ def chat_stream():
         if has_text and has_image:
             return _dispatch_multi_stream(
                 user_id, message, chat_id, image_data,
-                activity_session=activity_session, **_turn_ids, **_request_meta,
+                activity_session=activity_session, **_turn_ids, dedup_id=dedup_id, **_request_meta,
             )
         if has_image:
             return _dispatch_image_stream(
                 user_id, message, chat_id, image_data,
                 activity_session=activity_session, **_turn_ids,
-                reference_image=reference_image, **_request_meta,
+                reference_image=reference_image, dedup_id=dedup_id, **_request_meta,
             )
         return _dispatch_chat_stream(
             user_id, message, chat_id, image_data, persona=persona,
-            activity_session=activity_session, **_turn_ids, **_request_meta,
+            activity_session=activity_session, **_turn_ids, dedup_id=dedup_id, **_request_meta,
         )
 
     except Exception as e:
@@ -4214,10 +4279,6 @@ def api_generate_image():
             reference_image = {"data": reference_image_raw.strip()}
 
         size = data.get("size")
-        mode = str(data.get("mode") or "").strip() or None
-        prefer = str(data.get("prefer") or "").strip() or None
-        if reference_image:
-            prefer = "hf_only"
         requested_model = str(data.get("model") or "").strip() or None
         chat_id = str(data.get("chat_id") or data.get("session_id") or "").strip()
 
@@ -4235,35 +4296,15 @@ def api_generate_image():
                 "text": clarification,
             })
 
-        hf_token = os.getenv("HF_TOKEN") or ""
-
-        manager = pm.get_manager()
-        # HF_TOKEN is the permanent default image route — always prefer HF.
-        last_error = None
-        for attempt in range(3):
-            result = manager.execute(
-                pm.Capability.IMAGE,
-                prompt=_build_image_user_context(user_id, prompt),
-                api_key=hf_token or None,
-                enhance=True,
-                reference_image=reference_image,
-                size=size,
-                mode=mode or ("image_to_image" if reference_image else "text_to_image"),
-                model=requested_model,
-                prefer="hf_only",
-            )
-            if result.success:
-                break
-            last_error = result.error
-            if attempt < 2:
-                print(f"[IMAGE] attempt {attempt + 1} failed: {last_error}; retrying...")
-                time.sleep(2)
+        result = _execute_image_chain(
+            user_id, prompt, reference_image=reference_image, size=size, model=requested_model,
+        )
 
         if not result.success:
-            print(f"[IMAGE] Provider execution failed after retries: {last_error}")
+            print(f"[IMAGE] Provider execution failed: {result.error}")
             return jsonify({
                 "status": "error",
-                "message": REFERENCE_EDIT_RETRY_MESSAGE if reference_image else "Generating your image, please wait — the model is warming up. Try again shortly.",
+                "message": _image_failure_copy(reference_image, result.error),
             }), 500
 
         image_url = result.data["image_url"]
@@ -4317,7 +4358,7 @@ def api_generate_image():
         traceback.print_exc()
         return jsonify({
             "status": "error",
-            "message": REFERENCE_EDIT_RETRY_MESSAGE if reference_image else "Generating your image, please wait — the model is warming up. Try again shortly.",
+            "message": _image_failure_copy(reference_image, e),
         }), 500
 
 

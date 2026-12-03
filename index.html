@@ -8582,9 +8582,21 @@ function renderChatHistory(messages) {
     clearVisibleMessages();
     messageStore.length = 0;
     if (!Array.isArray(messages) || messages.length === 0) return;
+    // Bug 1 fix: older threads may contain the same user prompt twice
+    // (stream→JSON re-send). Collapse consecutive identical user bubbles.
+    var _vmPrevUserContent = null;
     messages.forEach(function (message) {
         const role = message.role === "assistant" ? "ai" : "user";
         var content = message.content || "";
+        if (role === "user") {
+            var _vmUserContent = String(content || "").trim();
+            if (_vmUserContent && _vmUserContent === _vmPrevUserContent) {
+                return; // duplicate consecutive user message — skip rendering
+            }
+            _vmPrevUserContent = _vmUserContent;
+        } else {
+            _vmPrevUserContent = null;
+        }
         var imageData = message.image_data || null;
 
         var mediaUrl = message.image_url || "";
@@ -14886,6 +14898,64 @@ window.onVmCircleSelected = function (value, label, el) {
     _vmSubmitChoice(value, label, el);
 };
 
+// ── Per-turn guard (Bug 2 fix) ────────────────────────────────────────────
+// Each logical user send owns exactly ONE guard object. begin() deactivates
+// any previously-active guard, so a stale/aborted stream can no longer mutate
+// a newer turn's bubble. retry() keeps the same turn but mints a fresh
+// attemptId, and accepts() rejects SSE frames whose ids contradict the live
+// guard (frames without ids always pass).
+window.VMTurnGuard = (function () {
+    var _guardSeq = 0;
+    function _newToken(prefix) {
+        _guardSeq += 1;
+        var rand = (typeof crypto !== "undefined" && crypto && typeof crypto.randomUUID === "function")
+            ? crypto.randomUUID()
+            : (Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
+        return prefix + "-" + _guardSeq + "-" + rand;
+    }
+    return {
+        begin: function (opts) {
+            opts = opts || {};
+            // Regeneration reuses the wrapper's turn id so it updates the same
+            // bubble; every other send is a genuinely new turn.
+            var existingTurnId = opts.turnId ? String(opts.turnId) : "";
+            var guard = {
+                turnId: existingTurnId || _newToken("turn"),
+                requestId: existingTurnId || "",
+                attemptId: _newToken("att"),
+                attempt: 0,
+                active: true
+            };
+            if (!guard.requestId) guard.requestId = guard.turnId;
+            // Invalidate the previous owner so its async body fails
+            // _vmTurnIsActive()/accepts() and leaves the UI alone.
+            try {
+                if (window._vmActiveTurnGuard && window._vmActiveTurnGuard !== guard) {
+                    window._vmActiveTurnGuard.active = false;
+                }
+            } catch (e) {}
+            window._vmActiveTurnGuard = guard;
+            return guard;
+        },
+        retry: function (guard) {
+            if (!guard || !guard.active) return null;
+            if (window._vmActiveTurnGuard !== guard) return null;
+            guard.attempt = (guard.attempt || 0) + 1;
+            guard.attemptId = _newToken("att");
+            return guard;
+        },
+        accepts: function (guard, evt) {
+            if (!evt) return true;
+            if (!guard || !guard.active) return true;
+            if (window._vmActiveTurnGuard !== guard) return true;
+            if (evt.request_id && guard.requestId && String(evt.request_id) !== String(guard.requestId)) return false;
+            if (evt.turn_id && guard.turnId && String(evt.turn_id) !== String(guard.turnId)) return false;
+            if (evt.attempt_id && guard.attemptId && String(evt.attempt_id) !== String(guard.attemptId)) return false;
+            return true;
+        }
+    };
+})();
+
 window.handleSendClick = function () {
     if (_sendAborted || _sendAbortController) {
         cancelSend();
@@ -14899,6 +14969,17 @@ window.handleSendClick = function () {
 
 window.send = async function () {
     if (!authCheckComplete || isThinking) return;
+    // Bug 2 fix: lock the composer for EVERY send type immediately so a
+    // duplicate Enter/click cannot spawn a second in-flight turn. The finally
+    // block at the end of send() guarantees the lock is always released.
+    setThinkingState(true);
+    // Bug 1 fix: one logical user send = one dedup id. It travels with both
+    // the /chat/stream request and the /chat fallback so the server can drop
+    // a re-send of the same turn (stream retry or fallback duplication).
+    var _vmDedupId = (typeof crypto !== "undefined" && crypto && typeof crypto.randomUUID === "function")
+        ? crypto.randomUUID()
+        : "vmd-" + Date.now() + "-" + Math.random().toString(36).slice(2);
+    try {
     // Choice chips may carry the original brief out-of-band. Only the short
     // visible wording is shown/persisted; context/confirmation go to the API.
     var _vmSendOpts = (arguments[0] && typeof arguments[0] === "object") ? arguments[0] : {};
@@ -15284,6 +15365,9 @@ window.send = async function () {
     }
 
     var streamError = null;
+    // Bug 1 fix: set when the server answers a duplicate _vm_dedup_id with a
+    // JSON {"dedup": true} body instead of an SSE stream — finalize quietly.
+    var _vmDedupNoop = false;
     var lastSentMessage = text;
     if (text) window._lastUserText = text;   // remembered for Regenerate
     // vm-fix20: stream timeout (~45s inactivity) + retry once before showing error;
@@ -15340,6 +15424,8 @@ window.send = async function () {
             persona: currentPersona
         };
         if (currentChatId) body.chat_id = currentChatId;
+        // Bug 1 fix: per-send dedup id (server drops a re-sent logical turn).
+        body._vm_dedup_id = _vmDedupId;
         if (_vmTurnGuard) {
             body.request_id = _vmTurnGuard.requestId;
             body.turn_id = _vmTurnGuard.turnId;
@@ -15369,6 +15455,22 @@ window.send = async function () {
         });
 
         if (!streamRes.ok) throw new Error("Stream endpoint returned " + streamRes.status);
+
+        // Bug 1 fix: a duplicate _vm_dedup_id is answered with a JSON
+        // {"dedup": true} body rather than an SSE stream. Detect it and
+        // finalize quietly (the turn was already handled/persisted).
+        var _vmStreamCtype = "";
+        try { _vmStreamCtype = String(streamRes.headers.get("content-type") || "").toLowerCase(); } catch (e) {}
+        if (_vmStreamCtype.indexOf("text/event-stream") === -1) {
+            var _vmDedupProbe = null;
+            try { _vmDedupProbe = await streamRes.json(); } catch (e) {}
+            if (_vmDedupProbe && _vmDedupProbe.dedup === true) {
+                console.warn("[stream] duplicate turn detected server-side; finalizing quietly");
+                _vmDedupNoop = true;
+                break;
+            }
+            throw new Error("Stream endpoint returned an unexpected response type");
+        }
 
         setInputPlaceholder("thinking");
         var reader = streamRes.body.getReader();
@@ -15441,7 +15543,19 @@ window.send = async function () {
                     continue;
                 }
 
-                if (evt.error) { streamError = evt.error; break; }
+                // Bug 3 fix: heartbeat frames only keep the 45s inactivity
+                // timer alive; they carry no UI payload and must never break
+                // the stream loop or touch the bubble.
+                if (evt.heartbeat) continue;
+
+                if (evt.error) {
+                    streamError = evt.error;
+                    // Bug 2 fix: never leave the image shimmer card or status
+                    // bubble stuck on screen when the provider fails.
+                    try { removeImageGenSkeleton(); } catch (e) {}
+                    try { if (statusIndicator && statusIndicator.parentNode) statusIndicator.remove(); } catch (e) {}
+                    break;
+                }
 
                 /* ---- LAYER 2: INTENT → STATUS BUBBLE (never leaks into chat) ---- */
                 if (evt.intent) {
@@ -15944,6 +16058,10 @@ window.send = async function () {
             speakPersona(fullReply, currentPersona);
         }
     } catch (err) {
+        // Bug 2 fix: timeouts/aborts/exceptions must also clear the shimmer
+        // card so it never stays stuck while the retry/fallback takes over.
+        try { removeImageGenSkeleton(); } catch(e) {}
+        try { if (statusIndicator && statusIndicator.parentNode) statusIndicator.remove(); } catch(e) {}
         if (_sendAborted) { streamError = streamError || "aborted"; }
         else if (_vmStreamTimedOut || (err && err.message === '__vm_stream_timeout__')) { if (!streamError) streamError = 'Stream timed out. Retrying failed - please try again.'; }
         else { if (!streamError) streamError = (err && err.message) ? err.message : "Connection error"; }
@@ -15966,14 +16084,24 @@ window.send = async function () {
     // Do not render a JSON fallback or error into its bubble.
     if (!_vmTurnIsActive()) return;
 
+    // Bug 1 fix: the server skipped this logical turn as a duplicate — the
+    // original send already owns the bubble/persistence. Finalize quietly.
+    if (_vmDedupNoop) return;
+
     // Fallback to non-streaming if streaming failed
     if (streamError) {
         try {
             if (!_vmTurnIsActive()) return;
+            // Bug 2 fix: a failed stream must not leave the shimmer card up
+            // while the JSON fallback runs.
+            try { removeImageGenSkeleton(); } catch (e) {}
             removeThinkingIndicator(thinking);
             if (thinking && thinking._vmActivity) thinking._vmActivity.abort("Request interrupted");
             var body2 = { message: text || "(image attached)", persona: currentPersona };
             if (currentChatId) body2.chat_id = currentChatId;
+            // Bug 1 fix: the same dedup id as the stream attempt, so the
+            // fallback cannot persist the user prompt a second time.
+            body2._vm_dedup_id = _vmDedupId;
             if (_vmTurnGuard) {
                 body2.request_id = _vmTurnGuard.requestId;
                 body2.turn_id = _vmTurnGuard.turnId;
@@ -15992,11 +16120,20 @@ window.send = async function () {
             if (!_vmTurnIsActive()) return;
             var fallbackData = await fallbackRes.json();
             if (!_vmTurnIsActive()) return;
+            // Bug 1 fix: duplicate turn already persisted by the stream attempt
+            // — nothing new to render, finalize quietly.
+            if (fallbackData && fallbackData.dedup === true) {
+                try { removeImageGenSkeleton(); } catch (e) {}
+                removeThinkingIndicator(thinking);
+                if (currentChatId) saveLastChatId(currentChatId);
+                return;
+            }
             // Ingest activity events from the JSON response into the unified tracker.
             if (fallbackData && fallbackData.activities && Array.isArray(fallbackData.activities)) {
                 if (thinking && thinking._vmActivity) thinking._vmActivity.ingestBatch(fallbackData.activities);
             }
             if (fallbackRes.status === 401) {
+                try { removeImageGenSkeleton(); } catch (e) {}
                 if (thinking && thinking._vmActivity) thinking._vmActivity.abort("Request interrupted");
                 removeThinkingIndicator(thinking);
                 clearAuthToken(); setAppVisible(false);
@@ -16047,6 +16184,9 @@ window.send = async function () {
             }
         } catch (fallbackErr) {
             if (!_vmTurnIsActive()) return;
+            // Bug 2 fix: the JSON fallback failed too — clear the shimmer card
+            // and show the real error instead of leaving the UI locked.
+            try { removeImageGenSkeleton(); } catch (e) {}
             removeThinkingIndicator(thinking);
             var _errMsg = streamError || fallbackErr.message || "Connection error. Please try again.";
             var _ebWrapper = _vmWrapperIsCurrent(bubbleEl)
@@ -16104,6 +16244,24 @@ window.send = async function () {
     setThinkingState(false);
     clearImageUpload();
     focusChatInput();
+    } finally {
+        // Bug 2 fix: the composer can never stay frozen on "Sending...".
+        // Only release the UI when this turn still owns it: a superseded turn
+        // (newer send began) or a cancelled turn (cancelSend already reset the
+        // UI itself) must not clear the newer turn's thinking state.
+        var _vmStillOwnsUI = !window._vmActiveTurnGuard ||
+            (!!_vmTurnGuard && window._vmActiveTurnGuard === _vmTurnGuard && !!_vmTurnGuard.active);
+        if (_vmStillOwnsUI) {
+            // Early returns (dedup noop, unexpected throw) skip the normal
+            // cleanup tail — drop the abort controller here so the send
+            // button never stays stuck in "cancel" mode.
+            try { if (_sendAbortController) _sendAbortController.abort(); } catch (e) {}
+            try { _sendAbortController = null; } catch (e) {}
+            try { _sendAborted = false; } catch (e) {}
+            try { setThinkingState(false); } catch (e) {}
+            try { setInputPlaceholder("idle"); } catch (e) {}
+        }
+    }
 };
 
 // Cancel an in-flight chat request: abort the fetch, remove the pending user
