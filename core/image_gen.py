@@ -17,6 +17,7 @@ copy; all provider detail is internal and only logged server-side.
 import base64
 import os
 import re
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -72,6 +73,14 @@ TEMP_IMAGE_HOST = os.getenv("VM_TEMP_IMAGE_HOST", "https://0x0.st").rstrip("/")
 TEMP_IMAGE_FALLBACK_HOST = "https://litterbox.catbox.moe/resources/internals/api.php"
 
 MAX_REFERENCE_BYTES = 12 * 1024 * 1024
+
+# Strict (connect, read) budgets for every external image call. A multiplied
+# requests timeout is NOT enough: the Space can accept the TCP connection and
+# then never send a byte, so the read budget is what actually bounds a hang.
+COMFY_SPACE_CONNECT_TIMEOUT = float(os.getenv("COMFY_SPACE_CONNECT_TIMEOUT", "10"))
+COMFY_SPACE_IMAGE_TIMEOUT = float(os.getenv("COMFY_SPACE_IMAGE_TIMEOUT", "30"))
+IMAGE_BACKUP_CONNECT_TIMEOUT = float(os.getenv("IMAGE_BACKUP_CONNECT_TIMEOUT", "10"))
+IMAGE_BACKUP_READ_TIMEOUT = float(os.getenv("IMAGE_BACKUP_READ_TIMEOUT", "45"))
 
 IDENTITY_PRESERVATION_INSTRUCTIONS = (
     "Using the attached photo as the identity reference, preserve the subject's "
@@ -224,7 +233,7 @@ def _reference_parts(reference_image):
 
 
 def _download_reference(url: str) -> tuple[bytes, str]:
-    response = requests.get(url, timeout=30)
+    response = requests.get(url, timeout=(IMAGE_BACKUP_CONNECT_TIMEOUT, 30))
     if response.status_code != 200 or not response.content:
         raise RuntimeError(f"Reference image download failed: HTTP {response.status_code}")
     if len(response.content) > MAX_REFERENCE_BYTES:
@@ -354,7 +363,7 @@ def _call_gemini_image(
     mime: str = "image/jpeg",
     size=(1024, 1024),
     model_id: str | None = None,
-    timeout: int = 120,
+    timeout: float | None = None,
 ) -> tuple[bytes, str]:
     key = _google_image_api_key(api_key)
     if not key:
@@ -380,11 +389,15 @@ def _call_gemini_image(
     }
     model = model_id or GEMINI_IMAGE_MODEL
     url = f"{GEMINI_IMAGE_BASE}/models/{quote(model, safe='/')}:generateContent"
+    try:
+        read_timeout = float(timeout) if timeout is not None else IMAGE_BACKUP_READ_TIMEOUT
+    except (TypeError, ValueError):
+        read_timeout = IMAGE_BACKUP_READ_TIMEOUT
     response = requests.post(
         url,
         headers={"Content-Type": "application/json", "x-goog-api-key": key},
         json=payload,
-        timeout=timeout,
+        timeout=(IMAGE_BACKUP_CONNECT_TIMEOUT, max(5.0, read_timeout)),
     )
     if response.status_code != 200:
         detail = str(getattr(response, "text", ""))[:300]
@@ -503,13 +516,17 @@ def _call_comfy_space_image(
     size=(1024, 1024),
     steps: int = 8,
     strength: float = 0.65,
-    timeout: int = 120,
+    timeout: float | None = None,
 ) -> bytes:
     """Call our HF Space unified image endpoint and return its PNG bytes.
 
-    The Space sleeps when idle, so a 502/503/504 or a connection timeout is
-    treated as a cold start: retry exactly once with the same generous timeout
-    before the outer provider chain is allowed to try a backup.
+    Every request uses a strict ``(connect, read)`` timeout pair: the previous
+    single 120s timeout let a wedged Space hold the request (and the whole
+    turn) open for minutes because it accepted the connection and then stalled
+    without ever sending a response. A timeout/connection failure is NOT
+    retried — the same sleeping worker will just stall again — so the caller
+    can fall back to a fast backup host immediately. Only a fast 502/503/504
+    (cold start) gets one quick retry.
     """
     token = hf_connectors.hf_token()
     if not token:
@@ -535,11 +552,24 @@ def _call_comfy_space_image(
         payload["strength"] = max(0.05, min(0.95, float(strength or 0.65)))
 
     endpoint = f"{COMFY_SPACE_IMAGE_URL}/generate-image"
+    # Strict connect+read budgets. `timeout` (if supplied) overrides the read
+    # budget only; connect is always short so a dead host fails over quickly.
+    try:
+        read_timeout = float(timeout) if timeout is not None else COMFY_SPACE_IMAGE_TIMEOUT
+    except (TypeError, ValueError):
+        read_timeout = COMFY_SPACE_IMAGE_TIMEOUT
+    request_timeout = (COMFY_SPACE_CONNECT_TIMEOUT, max(5.0, read_timeout))
     attempts = 2
     response = None
     last_detail = ""
     mode_label = "edit" if image_bytes is not None else "create"
+    print(
+        f"[ComfySpaceImageProvider] {mode_label} POST {endpoint} "
+        f"timeout=(connect={request_timeout[0]:.0f}s, read={request_timeout[1]:.0f}s)",
+        flush=True,
+    )
     for attempt in range(1, attempts + 1):
+        started = time.monotonic()
         try:
             response = requests.post(
                 endpoint,
@@ -548,17 +578,28 @@ def _call_comfy_space_image(
                     "Content-Type": "application/json",
                 },
                 json=payload,
-                timeout=timeout,
+                timeout=request_timeout,
             )
         except Exception as exc:
             response = None
+            elapsed = time.monotonic() - started
             last_detail = f"{type(exc).__name__}: {exc}"
             print(
                 f"[ComfySpaceImageProvider] attempt {attempt}/{attempts} "
-                f"{mode_label} request failed — {last_detail}"
+                f"{mode_label} request failed after {elapsed:.1f}s — {last_detail}",
+                flush=True,
             )
+            # Connect/read timeouts will not heal by re-hitting the same
+            # stalled worker; fail fast so the backup host can take over.
+            break
         else:
+            elapsed = time.monotonic() - started
             if response.status_code == 200:
+                print(
+                    f"[ComfySpaceImageProvider] attempt {attempt}/{attempts} "
+                    f"{mode_label} HTTP 200 in {elapsed:.1f}s",
+                    flush=True,
+                )
                 break
             last_detail = (
                 f"HTTP {response.status_code}: "
@@ -566,15 +607,17 @@ def _call_comfy_space_image(
             )
             print(
                 f"[ComfySpaceImageProvider] attempt {attempt}/{attempts} "
-                f"{mode_label} {last_detail}"
+                f"{mode_label} {last_detail} (after {elapsed:.1f}s)",
+                flush=True,
             )
             if response.status_code not in (502, 503, 504):
                 break
-        if attempt < attempts:
-            print(
-                "[ComfySpaceImageProvider] HF Space looks asleep; retrying once "
-                f"with a {timeout}s timeout..."
-            )
+            if attempt < attempts:
+                print(
+                    "[ComfySpaceImageProvider] HF Space looks asleep; retrying "
+                    f"once (budget {request_timeout[1]:.0f}s)...",
+                    flush=True,
+                )
 
     if response is None or response.status_code != 200:
         raise RuntimeError(f"Image service unavailable ({last_detail or 'no response'})")
@@ -655,7 +698,7 @@ def _call_pollinations(
     reference_url: str | None = None,
     size=(1024, 1024),
     model_id: str | None = None,
-    timeout: int = 90,
+    timeout: float | None = None,
 ) -> tuple[bytes, str]:
     model = model_id or ("kontext" if reference_url else "flux")
     if reference_url and not _pollinations_api_key():
@@ -675,10 +718,33 @@ def _call_pollinations(
         params["key"] = key
     url = f"{_pollinations_image_base()}/{quote(prompt, safe='')}"
     headers = {"Authorization": f"Bearer {key}"} if key else None
-    response = requests.get(url, params=params, headers=headers, timeout=timeout)
+    try:
+        read_timeout = float(timeout) if timeout is not None else IMAGE_BACKUP_READ_TIMEOUT
+    except (TypeError, ValueError):
+        read_timeout = IMAGE_BACKUP_READ_TIMEOUT
+    request_timeout = (IMAGE_BACKUP_CONNECT_TIMEOUT, max(5.0, read_timeout))
+    started = time.monotonic()
+    print(
+        f"[PollinationsImageProvider] GET {_pollinations_image_base()} "
+        f"model={model} timeout=(connect={request_timeout[0]:.0f}s, "
+        f"read={request_timeout[1]:.0f}s)",
+        flush=True,
+    )
+    response = requests.get(url, params=params, headers=headers, timeout=request_timeout)
+    elapsed = time.monotonic() - started
     if response.status_code != 200 or not response.content:
         detail = str(getattr(response, "text", ""))[:300]
+        print(
+            f"[PollinationsImageProvider] FAILED HTTP {response.status_code} "
+            f"in {elapsed:.1f}s — {detail}",
+            flush=True,
+        )
         raise RuntimeError(f"Image HTTP {response.status_code}: {detail}")
+    print(
+        f"[PollinationsImageProvider] success HTTP 200 in {elapsed:.1f}s "
+        f"({len(response.content or b'')} bytes)",
+        flush=True,
+    )
     return response.content, response.headers.get("content-type", "image/png")
 
 
@@ -849,6 +915,7 @@ def generate_image(
             retryable = is_retryable_provider_error(exc)
             print(f"[IMAGE FLOW] {engine} attempt failed (retryable={retryable}): {exc}")
 
+    print(f"[IMAGE FLOW] all image providers failed — last error: {last_error}", flush=True)
     if is_edit:
         raise RuntimeError(REFERENCE_EDIT_RETRY_MESSAGE)
-    raise RuntimeError(GENERIC_PROVIDER_ERROR)
+    raise RuntimeError(str(last_error) if last_error else GENERIC_PROVIDER_ERROR)

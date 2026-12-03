@@ -6252,6 +6252,48 @@ function setThinkingState(thinking) {
     if (typeof window.applyIconFallback === 'function') window.applyIconFallback();
 }
 
+/* Explicit Send-button mode. "send" guarantees a clickable, idle button;
+   "stop" keeps the same button clickable so handleSendClick() can cancel. */
+function setSendBtnMode(mode) {
+    var sendBtn = document.getElementById("sendBtn");
+    var sendIcon = document.getElementById("sendIcon");
+    var stopping = mode === "stop" || mode === "cancel" || mode === "thinking";
+    if (sendBtn) {
+        sendBtn.disabled = false;
+        sendBtn.style.pointerEvents = "auto";
+        sendBtn.style.background = "#00d4ff";
+        sendBtn.style.opacity = "1";
+        sendBtn.style.cursor = "pointer";
+    }
+    if (sendIcon) {
+        sendIcon.setAttribute("data-lucide", stopping ? "circle-stop" : "send");
+        try {
+            if (typeof lucide !== "undefined" && lucide.createIcons) lucide.createIcons();
+        } catch (e) {}
+    }
+}
+window.setSendBtnMode = setSendBtnMode;
+
+/* Hard reset used by every send() exit path. Guarantees the composer can
+   never stay locked on "Sending..." with a disabled/dim Send button after an
+   image generation failure, timeout, or fallback error. */
+function vmResetComposerAfterTurn() {
+    try { setThinkingState(false); } catch (e) {}
+    try { setInputPlaceholder("idle"); } catch (e) {}
+    try { setSendBtnMode("send"); } catch (e) {}
+    var sendBtn = document.getElementById("sendBtn");
+    if (sendBtn) {
+        sendBtn.disabled = false;
+        sendBtn.style.pointerEvents = "auto";
+        sendBtn.style.opacity = "1";
+        sendBtn.style.cursor = "pointer";
+    }
+    var input = document.getElementById("chatInput");
+    if (input) input.disabled = false;
+    try { if (typeof updateSendButtonDim === "function") updateSendButtonDim(); } catch (e) {}
+}
+window.vmResetComposerAfterTurn = vmResetComposerAfterTurn;
+
 // Shared helper: position a menu ABOVE its button using position:fixed
 // (escapes any overflow:hidden/composed ancestors). Recomputed on open,
 // window resize, and visualViewport resize (keyboard).
@@ -14969,10 +15011,6 @@ window.handleSendClick = function () {
 
 window.send = async function () {
     if (!authCheckComplete || isThinking) return;
-    // Bug 2 fix: lock the composer for EVERY send type immediately so a
-    // duplicate Enter/click cannot spawn a second in-flight turn. The finally
-    // block at the end of send() guarantees the lock is always released.
-    setThinkingState(true);
     // Bug 1 fix: one logical user send = one dedup id. It travels with both
     // the /chat/stream request and the /chat fallback so the server can drop
     // a re-send of the same turn (stream retry or fallback duplication).
@@ -14980,6 +15018,9 @@ window.send = async function () {
         ? crypto.randomUUID()
         : "vmd-" + Date.now() + "-" + Math.random().toString(36).slice(2);
     try {
+    // Bug 2 fix: lock the composer for EVERY send type immediately so a
+    // duplicate Enter/click cannot spawn a second in-flight turn. The finally
+    // block at the end of send() guarantees the lock is always released.
     // Choice chips may carry the original brief out-of-band. Only the short
     // visible wording is shown/persisted; context/confirmation go to the API.
     var _vmSendOpts = (arguments[0] && typeof arguments[0] === "object") ? arguments[0] : {};
@@ -15023,6 +15064,9 @@ window.send = async function () {
         stopListening();
     }
     var text = String(_vmSendOpts.message || _vmSendOpts.displayMessage || input.value || "").trim();
+    // Bug 2 fix: tracks whether the user's bubble is already in the thread.
+    // Once it is, an error must never dump the prompt back into the composer.
+    var _vmUserMessageAppended = false;
     var _vmDisplayMessage = String(_vmSendOpts.displayMessage || _vmSendOpts.message || text || "").trim();
     // Detect pasted conversations and offer contextual actions (explain, suggest reply, rewrite, summarise).
     try { VMSuggestConversationalActions(text); } catch (e) {}
@@ -15305,6 +15349,7 @@ window.send = async function () {
         } else if (sentImage && sentImage.length > 0) {
             addMessage("Image attached", "user", sentImage, null, null, null, null, null, _vmStructuredAttachments);
         }
+        _vmUserMessageAppended = !!(_vmDisplayMessage || sentDocs.length || (sentImage && sentImage.length));
         input.value = ""; clearImageUpload(); if (typeof clearDocumentUpload === "function") clearDocumentUpload(); resetComposerHeight(); updateSendButtonDim();
         if (currentChatId) clearChatDraft(currentChatId);
     }
@@ -15368,6 +15413,16 @@ window.send = async function () {
     // Bug 1 fix: set when the server answers a duplicate _vm_dedup_id with a
     // JSON {"dedup": true} body instead of an SSE stream — finalize quietly.
     var _vmDedupNoop = false;
+    // Preserved across the automatic stream retry so a dedup-skipped retry can
+    // still show the real error from the failed first attempt.
+    var _vmLastAttemptError = null;
+    // Set when an image/video SSE error has already been rendered directly;
+    // prevents the JSON fallback from re-running the slow provider chain.
+    var _vmMediaErrorRendered = false;
+    // True once the server (or the prompt detector) has confirmed this turn is
+    // an image/video generation. A media error is terminal — retrying through
+    // /chat would just re-run the same dead provider chain.
+    var _vmSawMediaIntent = !!_vmClientMediaType;
     var lastSentMessage = text;
     if (text) window._lastUserText = text;   // remembered for Regenerate
     // vm-fix20: stream timeout (~45s inactivity) + retry once before showing error;
@@ -15554,11 +15609,36 @@ window.send = async function () {
                     // bubble stuck on screen when the provider fails.
                     try { removeImageGenSkeleton(); } catch (e) {}
                     try { if (statusIndicator && statusIndicator.parentNode) statusIndicator.remove(); } catch (e) {}
+                    // Image/video generation already failed server-side. Render
+                    // the real error into the assistant bubble right away and
+                    // skip the JSON fallback (it would re-run the same dead
+                    // provider chain). Text errors keep the fallback path.
+                    if (_vmSawMediaIntent) {
+                        try {
+                            var _emWrapper = _vmWrapperIsCurrent(bubbleEl)
+                                ? bubbleEl
+                                : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : null);
+                            var _emText = String(evt.error || "").trim() || "Generation failed. Please try again.";
+                            if (_emWrapper) {
+                                VMFinalizeStreamedAssistant(_emWrapper, _emText);
+                            } else {
+                                addMessage(_emText, "ai");
+                            }
+                            _vmMediaErrorRendered = true;
+                        } catch (e) {}
+                        try { removeThinkingIndicator(thinking); } catch (e) {}
+                        try {
+                            if (thinking && thinking._vmActivity) thinking._vmActivity.abort("Generation failed");
+                        } catch (e) {}
+                    }
                     break;
                 }
 
                 /* ---- LAYER 2: INTENT → STATUS BUBBLE (never leaks into chat) ---- */
                 if (evt.intent) {
+                    if (evt.intent === "generating_image" || evt.intent === "generating_video") {
+                        _vmSawMediaIntent = true;
+                    }
                     if (!statusIndicator) {
                         // Keep the thinking/activity indicator mounted through
                         // every intermediate routing and tool step. Only the
@@ -15627,6 +15707,7 @@ window.send = async function () {
                    and render the curved blue vortex card inside a persistent
                    media slot above any streaming text tokens. */
                 if (evt.type === "media_pending" || evt.media_status) {
+                    _vmSawMediaIntent = true;
                     var mType = String(evt.media_type || "image");
                     var mStage = String(evt.stage || "");
 
@@ -15841,6 +15922,13 @@ window.send = async function () {
 
                 /* ---- COMPLETION / FINAL REPLY (chunked or non-chunked) ---- */
                 if (evt.done || evt.reply !== undefined || evt.response !== undefined) {
+                    // A media error was already rendered into the bubble; the
+                    // trailing done frame must not overwrite it with the intro.
+                    if (_vmMediaErrorRendered) {
+                        streamDone = true;
+                        _vmStreamDone = true;
+                        continue;
+                    }
                     if (statusIndicator) {
                         statusIndicator.remove();
                         statusIndicator = null;
@@ -16070,6 +16158,7 @@ window.send = async function () {
         var _vmCanRetry = !_sendAborted && (_vmStreamAttempt < _vmStreamRetryMax - 1) && !fullReply && !bubbleEl;
         if (_vmCanRetry) {
             console.warn("[stream] transient failure, will retry once:", streamError);
+            _vmLastAttemptError = streamError;
             streamError = null;
             continue;
         }
@@ -16084,9 +16173,30 @@ window.send = async function () {
     // Do not render a JSON fallback or error into its bubble.
     if (!_vmTurnIsActive()) return;
 
+    // An image/video SSE error was already rendered directly into the
+    // assistant bubble — never re-run the slow provider chain as a fallback.
+    if (_vmMediaErrorRendered) return;
+
     // Bug 1 fix: the server skipped this logical turn as a duplicate — the
     // original send already owns the bubble/persistence. Finalize quietly.
-    if (_vmDedupNoop) return;
+    if (_vmDedupNoop) {
+        // A dedup-skipped retry may have no SSE stream at all. If the first
+        // attempt already failed, surface that real error instead of leaving
+        // the user with a frozen empty bubble.
+        var _dnErr = streamError || _vmLastAttemptError;
+        if (_dnErr) {
+            try { removeImageGenSkeleton(); } catch (e) {}
+            try { removeThinkingIndicator(thinking); } catch (e) {}
+            var _dnWrapper = _vmWrapperIsCurrent(bubbleEl)
+                ? bubbleEl
+                : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : null);
+            try {
+                if (_dnWrapper) VMFinalizeStreamedAssistant(_dnWrapper, _dnErr);
+                else addMessage(_dnErr, "ai");
+            } catch (e) {}
+        }
+        return;
+    }
 
     // Fallback to non-streaming if streaming failed
     if (streamError) {
@@ -16125,6 +16235,18 @@ window.send = async function () {
             if (fallbackData && fallbackData.dedup === true) {
                 try { removeImageGenSkeleton(); } catch (e) {}
                 removeThinkingIndicator(thinking);
+                // The stream attempt failed and the fallback was dedup-skipped:
+                // show the original failure instead of a silent empty thread.
+                var _fdErr = streamError || _vmLastAttemptError;
+                if (_fdErr) {
+                    var _fdWrapper = _vmWrapperIsCurrent(bubbleEl)
+                        ? bubbleEl
+                        : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : null);
+                    try {
+                        if (_fdWrapper) VMFinalizeStreamedAssistant(_fdWrapper, _fdErr);
+                        else addMessage(_fdErr, "ai");
+                    } catch (e) {}
+                }
                 if (currentChatId) saveLastChatId(currentChatId);
                 return;
             }
@@ -16170,6 +16292,33 @@ window.send = async function () {
             VMCollapseThinkingIndicator(thinking);
             removeThinkingIndicator(thinking);
 
+            /* A JSON fallback that produced an image must render the actual
+               card, exactly like the SSE path, so the user never gets a text
+               confirmation with no picture. */
+            try {
+                var _fbMedia = [];
+                var _fbImage = String((fallbackData && fallbackData.image_url) || "").trim();
+                var _fbAnyUrl = String((fallbackData && fallbackData.url) || "").trim();
+                if (_fbImage) {
+                    _fbMedia.push({
+                        kind: "image",
+                        url: _fbImage,
+                        revisedPrompt: (fallbackData && fallbackData.revised_prompt) || ""
+                    });
+                } else if (_fbAnyUrl && /\.(png|jpe?g|webp|gif|avif)(\?|#|$)/i.test(_fbAnyUrl)) {
+                    _fbMedia.push({
+                        kind: "image",
+                        url: _fbAnyUrl,
+                        revisedPrompt: (fallbackData && fallbackData.revised_prompt) || ""
+                    });
+                }
+                if (_fbMedia.length) {
+                    _vmFlushPendingStreamMedia(_fbMedia, reply, lastSentMessage || "");
+                }
+            } catch (e) {
+                console.warn("[stream] fallback media render failed:", e);
+            }
+
             /* Backend already persisted messages in /chat — no duplicate save needed */
             if (currentChatId) saveLastChatId(currentChatId);
             if (!window._sessionsRefreshPending) {
@@ -16196,10 +16345,13 @@ window.send = async function () {
                 VMFinalizeStreamedAssistant(_ebWrapper, _errMsg);
             } else {
                 addMessage(_errMsg, "ai");
-                // Keep user's text restorable on failure.
+                // Keep user's text restorable on failure — but only when the
+                // user bubble was never appended. Once it is in the thread,
+                // dumping the prompt back into the composer is a duplicate.
                 try {
                     var _ri = document.getElementById("chatInput");
-                    if (_ri && !_ri.value.trim() && (lastSentMessage || _sendOriginalText)) {
+                    if (!_vmUserMessageAppended && _ri && !_ri.value.trim() &&
+                        (lastSentMessage || _sendOriginalText)) {
                         _ri.value = lastSentMessage || _sendOriginalText || "";
                         if (typeof autoGrowInput === "function") autoGrowInput();
                     }
@@ -16258,7 +16410,14 @@ window.send = async function () {
             try { if (_sendAbortController) _sendAbortController.abort(); } catch (e) {}
             try { _sendAbortController = null; } catch (e) {}
             try { _sendAborted = false; } catch (e) {}
+            // A failed image turn must never leave the shimmer card or a
+            // disabled/dim Send button behind.
+            try { removeImageGenSkeleton(); } catch (e) {}
+            try {
+                if (typeof vmResetComposerAfterTurn === "function") vmResetComposerAfterTurn();
+            } catch (e) {}
             try { setThinkingState(false); } catch (e) {}
+            try { setSendBtnMode("send"); } catch (e) {}
             try { setInputPlaceholder("idle"); } catch (e) {}
         }
     }

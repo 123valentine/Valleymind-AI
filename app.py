@@ -3098,17 +3098,64 @@ def _vm_filter_fake_image_gen(message: str, capabilities):
         return capabilities
 
 
+def _image_primary_budget():
+    """Hard wall-clock budget for the HF stage (default 35s).
+
+    Kept slightly above the Comfy Space read budget (30s) so a normal
+    cold-start failure lands inside the window, while the hard cap still
+    bounds any third-party client that exposes no timeout.
+    """
+    try:
+        return max(5.0, float(os.getenv("HF_IMAGE_PRIMARY_BUDGET", "35")))
+    except (TypeError, ValueError):
+        return 35.0
+
+
+def _run_image_stage(fn, deadline_s, label):
+    """Run one provider stage with a hard wall-clock deadline.
+
+    The individual HTTP calls now have strict (connect, read) timeouts, but a
+    wedged Space can still stall inside a third-party client (InferenceClient,
+    ``view_api``) that exposes no timeout. Running the stage in a daemon thread
+    and abandoning it at the deadline is the only way to guarantee the request
+    falls back to a fast backup instead of hanging the turn.
+    """
+    state = {"result": None, "error": None, "done": False}
+
+    def _worker():
+        try:
+            state["result"] = fn()
+        except Exception as exc:  # reported to the caller, never raised here
+            state["error"] = exc
+        finally:
+            state["done"] = True
+
+    thread = threading.Thread(target=_worker, daemon=True, name=f"image-{label}")
+    thread.start()
+    thread.join(max(1.0, deadline_s))
+    if not state["done"]:
+        detail = f"{label} timed out after {deadline_s:.0f}s"
+        print(f"[Router]   IMAGE {detail} — abandoning stage and falling back", flush=True)
+        return None, detail
+    if state["error"] is not None:
+        err = f"{label} crashed: {state['error']}"
+        print(f"[Router]   IMAGE {err}", flush=True)
+        return None, err
+    return state["result"], None
+
+
 def _execute_image_chain(user_id, message, reference_image=None, size=None, model=None, steps=None):
     """One full pass over the image providers, in two bounded stages:
 
-    1. the HF-preferred chain (``prefer="hf_only"``) — Comfy Space cold-start
-       retries already happen inside ``_call_comfy_space_image`` and dead
-       ZeroGPU spaces are capped at 60s, so NO outer retry loop is needed here;
-    2. a single fallback over the remaining secondary (non-HF) providers so a
-       fully-dead HF chain degrades instead of failing.
+    1. the HF-preferred chain (``prefer="hf_only"``), hard-capped at
+       ``HF_IMAGE_PRIMARY_BUDGET`` seconds (default 35s). Every HTTP call also
+       uses strict (connect, read) timeouts, so a sleeping/stalled Space cannot
+       hold the turn open for minutes;
+    2. fast backups — Pollinations first (usually a few seconds), then any
+       other configured non-HF provider — so a dead HF chain still returns an
+       image instead of failing.
 
-    Replaces the old 3×retry+``sleep(2)`` loops that could stall a turn for
-    20+ minutes.  Never raises; returns a (possibly failed) ProviderResult.
+    Never raises; returns a (possibly failed) ProviderResult.
     """
     hf_token = os.getenv("HF_TOKEN") or ""
     prompt = _build_image_user_context(user_id, message)
@@ -3127,13 +3174,31 @@ def _execute_image_chain(user_id, message, reference_image=None, size=None, mode
         kwargs["model"] = model
 
     manager = pm.get_manager()
-    try:
-        result = manager.execute(pm.Capability.IMAGE, prefer="hf_only", **kwargs)
-    except Exception as exc:
-        print(f"[Router]   IMAGE hf_only chain crashed: {exc}")
-        result = pm.ProviderResult(success=False, error=str(exc))
-    if result.success:
+    primary_budget = _image_primary_budget()
+    print(
+        f"[Router]   IMAGE stage 1: HF chain (budget {primary_budget:.0f}s, "
+        f"mode={'edit' if reference_image else 'create'})",
+        flush=True,
+    )
+    result, stage_error = _run_image_stage(
+        lambda: manager.execute(pm.Capability.IMAGE, prefer="hf_only", **kwargs),
+        primary_budget,
+        "HF image chain",
+    )
+    if result is not None and result.success:
+        print(
+            f"[Router]   IMAGE stage 1 OK — provider={result.provider_name} "
+            f"latency={result.latency_ms:.0f}ms",
+            flush=True,
+        )
         return result
+    if result is None:
+        result = pm.ProviderResult(
+            success=False,
+            error=stage_error or "Image generation failed unexpectedly",
+        )
+    else:
+        print(f"[Router]   IMAGE stage 1 failed — {result.error}", flush=True)
 
     # Identity-preserving reference edits must never reach a hosted backup
     # provider (see ProviderManager.execute), so the secondary fallback is
@@ -3141,11 +3206,23 @@ def _execute_image_chain(user_id, message, reference_image=None, size=None, mode
     if reference_image:
         return result
 
-    for sec in sorted(
-        manager._providers.get(pm.Capability.IMAGE, []), key=lambda p: p.priority
-    ):
-        if str(getattr(sec, "name", "")).lower() in ("huggingface", "hugging face", "hf"):
-            continue
+    # Stage 2: fast backups. Pollinations is the guaranteed low-latency host,
+    # so try it before any other (possibly slow) configured provider.
+    candidates = [
+        provider
+        for provider in manager._providers.get(pm.Capability.IMAGE, [])
+        if str(getattr(provider, "name", "")).lower()
+        not in ("huggingface", "hugging face", "hf")
+    ]
+    candidates.sort(
+        key=lambda p: (
+            0 if "pollinations" in str(getattr(p, "name", "")).lower() else 1,
+            getattr(p, "priority", 100),
+        )
+    )
+    for sec in candidates:
+        sec_name = getattr(sec, "name", "?")
+        print(f"[Router]   IMAGE stage 2: trying secondary provider {sec_name}", flush=True)
         try:
             sec_kwargs = dict(kwargs)
             sec_kwargs["reference_image"] = None
@@ -3153,12 +3230,22 @@ def _execute_image_chain(user_id, message, reference_image=None, size=None, mode
             sec_res = sec.execute(**sec_kwargs)
             sec.record(sec_res)
         except Exception as sec_exc:
-            print(f"[Router]   secondary provider {getattr(sec, 'name', '?')} failed: {sec_exc}")
+            print(
+                f"[Router]   secondary provider {sec_name} crashed: {sec_exc}",
+                flush=True,
+            )
             continue
         if sec_res.success:
-            print(f"[Router]   IMAGE succeeded on secondary provider {getattr(sec, 'name', '?')}")
+            print(
+                f"[Router]   IMAGE stage 2 OK — provider={sec_name} "
+                f"latency={sec_res.latency_ms:.0f}ms",
+                flush=True,
+            )
             return sec_res
-        print(f"[Router]   secondary provider {getattr(sec, 'name', '?')} failed: {sec_res.error}")
+        print(
+            f"[Router]   secondary provider {sec_name} failed: {sec_res.error}",
+            flush=True,
+        )
     return result
 
 
