@@ -3099,16 +3099,17 @@ def _vm_filter_fake_image_gen(message: str, capabilities):
 
 
 def _image_primary_budget():
-    """Hard wall-clock budget for the HF stage (default 35s).
+    """Hard wall-clock budget for the HF Comfy stage (default 75s).
 
-    Kept slightly above the Comfy Space read budget (30s) so a normal
-    cold-start failure lands inside the window, while the hard cap still
-    bounds any third-party client that exposes no timeout.
+    Kept slightly above the Comfy Space read budget (70s) so a normal CPU
+    diffusion render (including a cold model load) lands inside the window,
+    while the hard cap still bounds any third-party client that exposes no
+    timeout.
     """
     try:
-        return max(5.0, float(os.getenv("HF_IMAGE_PRIMARY_BUDGET", "35")))
+        return max(5.0, float(os.getenv("HF_IMAGE_PRIMARY_BUDGET", "75")))
     except (TypeError, ValueError):
-        return 35.0
+        return 75.0
 
 
 def _run_image_stage(fn, deadline_s, label):
@@ -3147,12 +3148,13 @@ def _run_image_stage(fn, deadline_s, label):
 def _execute_image_chain(user_id, message, reference_image=None, size=None, model=None, steps=None):
     """One full pass over the image providers, in two bounded stages:
 
-    1. the HF-preferred chain (``prefer="hf_only"``), hard-capped at
-       ``HF_IMAGE_PRIMARY_BUDGET`` seconds (default 35s). Every HTTP call also
+    1. our own HF Comfy Space, called directly so a stale "down" health flag
+       can never route around the primary provider, hard-capped at
+       ``HF_IMAGE_PRIMARY_BUDGET`` seconds (default 75s). Every HTTP call also
        uses strict (connect, read) timeouts, so a sleeping/stalled Space cannot
        hold the turn open for minutes;
     2. fast backups — Pollinations first (usually a few seconds), then any
-       other configured non-HF provider — so a dead HF chain still returns an
+       other configured non-Comfy provider — so a dead primary still returns an
        image instead of failing.
 
     Never raises; returns a (possibly failed) ProviderResult.
@@ -3175,16 +3177,34 @@ def _execute_image_chain(user_id, message, reference_image=None, size=None, mode
 
     manager = pm.get_manager()
     primary_budget = _image_primary_budget()
+
+    # Primary stage: always our own Comfy Space, in both create and edit mode.
+    # Calling the provider object directly (instead of manager.execute) keeps
+    # a health flag left "down" by an earlier failure from routing around it.
+    comfy = next(
+        (
+            provider
+            for provider in manager._providers.get(pm.Capability.IMAGE, [])
+            if isinstance(provider, pm.ComfySpaceImageProvider)
+        ),
+        None,
+    ) or pm.ComfySpaceImageProvider()
+
     print(
-        f"[Router]   IMAGE stage 1: HF chain (budget {primary_budget:.0f}s, "
+        f"[Router]   IMAGE stage 1: HF Comfy Space (budget {primary_budget:.0f}s, "
         f"mode={'edit' if reference_image else 'create'})",
         flush=True,
     )
     result, stage_error = _run_image_stage(
-        lambda: manager.execute(pm.Capability.IMAGE, prefer="hf_only", **kwargs),
+        lambda: comfy.execute(**kwargs),
         primary_budget,
-        "HF image chain",
+        "HF Comfy image",
     )
+    if result is not None:
+        try:
+            comfy.record(result)
+        except Exception as record_exc:
+            print(f"[Router]   IMAGE stage 1 record failed: {record_exc}", flush=True)
     if result is not None and result.success:
         print(
             f"[Router]   IMAGE stage 1 OK — provider={result.provider_name} "

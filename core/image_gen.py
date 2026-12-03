@@ -1,12 +1,15 @@
 """Resilient image generation and identity-preserving reference editing.
 
 Automatic chain:
-    1. Google AI Studio ``gemini-2.5-flash-image`` when a Google key is present
-    2. Hugging Face (Inference Providers, then free ZeroGPU Kontext/schnell
-       Spaces inspected through ``gradio_client.view_api``) when ``HF_TOKEN``
-       is available
-    3. Pollinations ``kontext`` (edits, authenticated only) or ``flux`` (text)
-       as the last backup
+    1. Our own Hugging Face Comfy CPU Space
+       (``valentineegbujie-comfy-video-server.hf.space``) as the primary
+       provider for both text-to-image and image-to-image
+    2. Google AI Studio ``gemini-2.5-flash-image`` when explicitly requested
+    3. Hugging Face (Inference Providers, then free ZeroGPU Kontext/schnell
+       Spaces inspected through ``gradio_client.view_api``) for edits when
+       ``HF_TOKEN`` is available
+    4. Pollinations ``kontext`` (edits, authenticated only) or ``flux`` (text)
+       as the fast backup
 
 An edit never falls back to a text-only model or an unauthenticated image host:
 without an identity-preserving path the reference photo is preserved and a
@@ -78,7 +81,11 @@ MAX_REFERENCE_BYTES = 12 * 1024 * 1024
 # requests timeout is NOT enough: the Space can accept the TCP connection and
 # then never send a byte, so the read budget is what actually bounds a hang.
 COMFY_SPACE_CONNECT_TIMEOUT = float(os.getenv("COMFY_SPACE_CONNECT_TIMEOUT", "10"))
-COMFY_SPACE_IMAGE_TIMEOUT = float(os.getenv("COMFY_SPACE_IMAGE_TIMEOUT", "30"))
+# CPU diffusion plus a cold model load needs far longer than the old 30s read
+# budget, so the public Space gets 70s. The app's stage deadline (75s) is kept
+# slightly above this so a normal slow render completes, while a wedged Space
+# is abandoned and the fast Pollinations backup takes over.
+COMFY_SPACE_IMAGE_TIMEOUT = float(os.getenv("COMFY_SPACE_IMAGE_TIMEOUT", "70"))
 IMAGE_BACKUP_CONNECT_TIMEOUT = float(os.getenv("IMAGE_BACKUP_CONNECT_TIMEOUT", "10"))
 IMAGE_BACKUP_READ_TIMEOUT = float(os.getenv("IMAGE_BACKUP_READ_TIMEOUT", "45"))
 
@@ -528,14 +535,13 @@ def _call_comfy_space_image(
     can fall back to a fast backup host immediately. Only a fast 502/503/504
     (cold start) gets one quick retry.
     """
+    # The Space is public, so it generates without any token. When a token is
+    # configured it is still sent (private Space / higher quota), but its
+    # absence is never allowed to skip the primary provider.
     token = hf_connectors.hf_token()
-    if not token:
-        print(
-            "[ComfySpaceImageProvider] ERROR: HF_TOKEN is not set. "
-            "Set HF_TOKEN in the Render dashboard Environment tab so the "
-            "private HF image Space can be called."
-        )
-        raise RuntimeError("Cloud image token unavailable: HF_TOKEN is not configured")
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
 
     width = max(64, min(1024, int(size[0] or 512)))
     height = max(64, min(1024, int(size[1] or 512)))
@@ -573,10 +579,7 @@ def _call_comfy_space_image(
         try:
             response = requests.post(
                 endpoint,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json",
-                },
+                headers=headers,
                 json=payload,
                 timeout=request_timeout,
             )
@@ -766,9 +769,10 @@ def generate_image(
 ) -> dict:
     """Generate (or edit) an image and save it to local static storage.
 
-    ``prefer`` is internal routing only. The default tries the full automatic
-    chain (Google → Hugging Face → Pollinations); a provider name starts the
-    chain at that provider while keeping later free/backup paths available.
+    ``prefer`` is internal routing only. The default always starts on our own
+    Comfy Space (Comfy → Pollinations for text, Comfy → HF → Pollinations for
+    edits); an explicit provider name starts the chain there while keeping the
+    later free/backup paths available.
     """
     print("[IMAGE] Request Started")
     reference_bytes, reference_url, mime = _reference_parts(reference_image)
@@ -796,22 +800,30 @@ def generate_image(
     requested_model = str(model or "").strip() or None
     lowered_model = (requested_model or "").lower()
     start_engine = None
+    explicit_engine = None
 
     # Internal convenience prefixes force a starting provider without leaking
     # infrastructure names into the provider's model path.
-    for prefix, engine in (("gemini:", "gemini"), ("google:", "gemini"), ("hf:", "hf")):
+    for prefix, engine in (
+        ("comfy:", "comfy"),
+        ("gemini:", "gemini"),
+        ("google:", "gemini"),
+        ("hf:", "hf"),
+    ):
         if lowered_model.startswith(prefix):
-            start_engine = engine
+            explicit_engine = start_engine = engine
             requested_model = requested_model[len(prefix):].strip() or None
             lowered_model = (requested_model or "").lower()
             break
 
     preference = str(prefer or "").strip().lower()
-    # Reference edits are identity-sensitive: never let a text-only or hosted
-    # backup path substitute an unrelated face. The original bytes go straight
-    # to FLUX.1-Kontext (Router or free ZeroGPU/Qwen-Image-Edit Spaces).
-    if is_edit:
-        preference = "hf_only"
+    # Reference edits are identity-sensitive: keep the Comfy/HF image-to-image
+    # paths and a key-gated Pollinations last. A plain "gemini" request is not
+    # allowed to replace a photo, matching the previous guardrail.
+    if is_edit and preference in (
+        "", "gemini", "google", "google ai studio", "gemini_only", "gemini-only",
+    ):
+        preference = ""
     forced_only = None
     if preference in ("gemini_only", "gemini-only"):
         forced_only = start_engine = "gemini"
@@ -825,6 +837,8 @@ def generate_image(
             start_engine = "gemini"
         elif preference in ("hf", "huggingface", "hugging face"):
             start_engine = "hf"
+        elif preference in ("comfy", "comfy_space", "comfy-space", "hf_comfy"):
+            start_engine = "comfy"
         elif "gemini" in lowered_model or "google" in lowered_model:
             start_engine = "gemini"
         elif "kontext-dev" in lowered_model or "schnell" in lowered_model:
@@ -832,22 +846,35 @@ def generate_image(
         elif lowered_model in ("kontext", "flux"):
             start_engine = "pollinations"
 
+    # An edit never starts on a text-only/backup route by model inference;
+    # only an explicit provider prefix or ``prefer=`` can move it.
+    if is_edit and explicit_engine is None and not forced_only:
+        start_engine = None
+
     if start_engine == "hf" and lowered_model in ("kontext", "flux"):
         requested_model = HF_KONTEXT_MODEL if lowered_model == "kontext" else HF_SCHNELL_MODEL
 
-    chain = ["gemini", "hf", "pollinations"]
+    # Default routing: our own Comfy Space first, then the fast free backup.
+    # Edits additionally keep the HF Kontext path because it preserves
+    # identity better than a text host ever could.
+    full_chain = ["comfy", "hf", "pollinations"]
     if forced_only:
         engines = [forced_only]
     elif start_engine == "pollinations":
         engines = ["pollinations"]
     elif start_engine:
-        engines = chain[chain.index(start_engine):]
+        engines = full_chain[full_chain.index(start_engine):]
     else:
-        engines = list(chain)
+        engines = list(full_chain)
+    if not is_edit and start_engine != "hf":
+        # Text requests do not need the Router when the Comfy Space is primary;
+        # Pollinations is the guaranteed low-latency backup.
+        engines = [engine for engine in engines if engine != "hf"]
 
     # A model override belongs to the provider that was explicitly selected;
     # backup providers must receive their own defaults, never that model id.
     engine_models = {
+        "comfy": requested_model if start_engine == "comfy" else None,
         "gemini": requested_model if start_engine == "gemini" else None,
         "hf": requested_model if start_engine == "hf" else None,
         "pollinations": requested_model if start_engine == "pollinations" else None,
@@ -856,7 +883,15 @@ def generate_image(
     last_error: Exception | None = None
     for engine in engines:
         try:
-            if engine == "gemini":
+            if engine == "comfy":
+                data = _call_comfy_space_image(
+                    effective_prompt,
+                    reference_bytes if is_edit else None,
+                    (width, height),
+                    steps=8,
+                )
+                content_type = "image/png"
+            elif engine == "gemini":
                 data, content_type = _call_gemini_image(
                     effective_prompt,
                     api_key,
