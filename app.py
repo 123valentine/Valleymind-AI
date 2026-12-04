@@ -3099,18 +3099,18 @@ def _vm_filter_fake_image_gen(message: str, capabilities):
 
 
 def _image_primary_budget():
-    """Hard wall-clock budget for the HF Comfy stage (default 100s).
+    """Hard wall-clock budget for the HF Comfy stage (default 180s).
 
-    Kept above the Comfy Space read budget (90s) so a normal CPU diffusion
-    render (~67s inference, ~70s with transfer) lands inside the window even
-    under load, while the hard cap still bounds any third-party client that
-    exposes no timeout. 100s + the fast Pollinations backup and post-processing
-    stays inside the 120s Gunicorn timeout (Procfile / Dockerfile).
+    Raised from 100s to 180s: a cold Comfy Space can take up to ~150s for a
+    first render (model load + inference), so the router stage must survive
+    that without killing a valid render. The 150s post-wake read timeout in
+    ``core/image_gen.py`` plus the 35s wake-poll keeps the worst case at
+    ~185s, which this 180s wall-clock budget covers for the common warm case.
     """
     try:
-        return max(5.0, float(os.getenv("HF_IMAGE_PRIMARY_BUDGET", "100")))
+        return max(5.0, float(os.getenv("HF_IMAGE_PRIMARY_BUDGET", "180")))
     except (TypeError, ValueError):
-        return 100.0
+        return 180.0
 
 
 def _run_image_stage(fn, deadline_s, label):
@@ -3151,7 +3151,7 @@ def _execute_image_chain(user_id, message, reference_image=None, size=None, mode
 
     1. our own HF Comfy Space, called directly so a stale "down" health flag
        can never route around the primary provider, hard-capped at
-       ``HF_IMAGE_PRIMARY_BUDGET`` seconds (default 100s). Every HTTP call also
+       ``HF_IMAGE_PRIMARY_BUDGET`` seconds (default 180s). Every HTTP call also
        uses strict (connect, read) timeouts, so a sleeping/stalled Space cannot
        hold the turn open for minutes;
     2. fast backups — Pollinations first (usually a few seconds), then any
@@ -3295,7 +3295,7 @@ def _dispatch_image_json(user_id, message, chat_id, image_data, reference_image=
         image_data=image_data, attachments=attachments, dedup_id=dedup_id,
     )
 
-    result = _execute_image_chain(user_id, message, reference_image=reference_image, steps=8)
+    result = _execute_image_chain(user_id, message, reference_image=reference_image, steps=4)
 
     if not result.success:
         print(f"[Router]   IMAGE failed: {result.error}")
@@ -3400,7 +3400,7 @@ def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_sessi
         def _image_worker():
             try:
                 _img_state["result"] = _execute_image_chain(
-                    user_id, message, reference_image=reference_image, steps=8,
+                    user_id, message, reference_image=reference_image, steps=4,
                 )
             except Exception as exc:
                 _img_state["error"] = str(exc)
@@ -3705,7 +3705,7 @@ def _dispatch_multi_json(user_id, message, chat_id, image_data, display_message=
     meta = getattr(marcus, "last_response_meta", {}) or {} if marcus else {}
 
     # ── 2. Generate image via ProviderManager (HF_TOKEN default route) ────
-    image_result = _execute_image_chain(user_id, message, steps=8)
+    image_result = _execute_image_chain(user_id, message, steps=4)
 
     image_url = ""
     revised = ""
@@ -3832,7 +3832,7 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
 
         def _image_worker():
             try:
-                _img_state["result"] = _execute_image_chain(user_id, message, steps=8)
+                _img_state["result"] = _execute_image_chain(user_id, message, steps=4)
             except Exception as exc:
                 _img_state["error"] = str(exc)
 
@@ -8628,6 +8628,27 @@ try:
     _sj_boot.start_watchdog()
 except Exception as _exc:  # never let a watchdog hiccup stop the app from serving
     print(f"[BOOT] could not start studio assembly watchdog: {_exc}")
+
+
+# ── Comfy Space keep-alive ──────────────────────────────────────────────────
+# HITS the public HF Space /health endpoint every 600s so it never falls
+# asleep between image requests. Without this, a cold-start (container boot)
+# can take 180–420s on the first POST, blowing past the 180s router budget.
+# The thread is a daemon (dies with the process) and swallows every exception
+# — a dead network or a renamed endpoint must never take the app down.
+def _comfy_space_keepalive():
+    import time as _t
+    import requests as _r
+    url = "https://valentineegbujie-comfy-video-server.hf.space/health"
+    while True:
+        _t.sleep(600)
+        try:
+            _r.get(url, timeout=15)
+        except Exception:
+            pass  # network down, Space renamed, whatever — just keep going
+
+
+threading.Thread(target=_comfy_space_keepalive, daemon=True).start()
 
 
 # ── Startup auth migration (runs once per process, idempotent) ──────────────

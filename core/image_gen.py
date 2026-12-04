@@ -81,14 +81,14 @@ MAX_REFERENCE_BYTES = 12 * 1024 * 1024
 # requests timeout is NOT enough: the Space can accept the TCP connection and
 # then never send a byte, so the read budget is what actually bounds a hang.
 COMFY_SPACE_CONNECT_TIMEOUT = float(os.getenv("COMFY_SPACE_CONNECT_TIMEOUT", "10"))
-# CPU diffusion on the 2-vCPU Space measures ~67s for a 512px / 8-step render;
-# including JSON+base64 transfer the wall time is ~70.5s. The old 70s read
-# budget was therefore ~0.5s too short and abandoned a healthy render, which
-# then piled a retry behind the single server-side render lock. 90s leaves a
-# safe margin; the app stage deadline (100s) sits just above it so a normal
-# slow render completes, while a wedged Space is abandoned and the fast
-# Pollinations backup takes over.
-COMFY_SPACE_IMAGE_TIMEOUT = float(os.getenv("COMFY_SPACE_IMAGE_TIMEOUT", "90"))
+# A warm 512px / 4-step render on the 2-vCPU Space takes ~16–26s wall. A cold
+# Space (first request after sleep) can take up to ~150s for model load +
+# inference. 150s read covers the cold case; the 35s wake-poll + retry in
+# ``_wake_comfy_space`` handles the 502/503/504 cold-start path before the
+# read timeout even fires. The app stage deadline (180s) sits just above it so
+# a normal slow render completes, while a wedged Space is abandoned and the
+# fast Pollinations backup takes over.
+COMFY_SPACE_IMAGE_TIMEOUT = float(os.getenv("COMFY_SPACE_IMAGE_TIMEOUT", "150"))
 # A sleeping CPU Space accepts the TCP connection but needs tens of seconds to
 # boot its worker. Poll ``/health`` for up to this long before the single retry
 # so the wake wait is spent once, not repeated on every doomed POST.
@@ -633,12 +633,12 @@ def _call_comfy_space_image(
                 timeout=request_timeout,
             )
         except requests.exceptions.ReadTimeout:
-            # A healthy 512px render is ~70s, so a 90s read timeout means the
-            # Space is overloaded or its single render lock is already busy.
-            # Retrying would only queue a second render behind that lock (and,
-            # since the app stage deadline cannot kill this thread, could leak a
-            # render past the 100s budget). Fail fast so the caller falls back
-            # to a fast backup, and log the exact reason.
+            # A warm 512px render is ~16–26s, so a 150s read timeout means the
+            # Space is overloaded, stuck, or its single render lock is already
+            # busy. Retrying would only queue a second render behind that lock
+            # (and, since the app stage deadline cannot kill this thread, could
+            # leak a render past the 180s budget). Fail fast so the caller
+            # falls back to a fast backup, and log the exact reason.
             elapsed = time.monotonic() - started
             last_detail = f"ReadTimeout after {elapsed:.1f}s"
             print(
