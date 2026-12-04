@@ -3228,7 +3228,13 @@ def _execute_image_chain(user_id, message, reference_image=None, size=None, mode
         return result
 
     # Stage 2: fast backups. Pollinations is the guaranteed low-latency host,
-    # so try it before any other (possibly slow) configured provider.
+    # so try it before any other (possibly slow) configured provider. Log the
+    # exact primary failure once so a fallback is never silent in the logs.
+    primary_reason = str(getattr(result, "error", "") or "unknown")
+    print(
+        f"[Router]   IMAGE fallback — primary HF Comfy failed: {primary_reason}",
+        flush=True,
+    )
     candidates = [
         provider
         for provider in manager._providers.get(pm.Capability.IMAGE, [])
@@ -3259,7 +3265,8 @@ def _execute_image_chain(user_id, message, reference_image=None, size=None, mode
         if sec_res.success:
             print(
                 f"[Router]   IMAGE stage 2 OK — provider={sec_name} "
-                f"latency={sec_res.latency_ms:.0f}ms",
+                f"latency={sec_res.latency_ms:.0f}ms "
+                f"(served after primary HF Comfy failed: {primary_reason})",
                 flush=True,
             )
             return sec_res
@@ -3715,7 +3722,7 @@ def _dispatch_multi_json(user_id, message, chat_id, image_data, display_message=
         stored_url = _safe_persist_url(media_record, image_url)
         image_url = _public_media_url(stored_url) if stored_url else ""
     else:
-        print(f"[Router]   IMAGE failed after retries: {last_error}")
+        print(f"[Router]   IMAGE failed after retries: {image_result.error}")
 
     # ── 3. Persist ────────────────────────────────────────────────────
     if image_url:

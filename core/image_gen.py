@@ -93,6 +93,12 @@ COMFY_SPACE_IMAGE_TIMEOUT = float(os.getenv("COMFY_SPACE_IMAGE_TIMEOUT", "90"))
 # boot its worker. Poll ``/health`` for up to this long before the single retry
 # so the wake wait is spent once, not repeated on every doomed POST.
 COMFY_SPACE_WAKE_TIMEOUT = float(os.getenv("COMFY_SPACE_WAKE_TIMEOUT", "35"))
+# The public CPU Space is tuned for 512px (its own _DEFAULT_IMAGE_SIZE). Its
+# diffusion cost scales with pixel count, so a 1024px request is ~4x slower and
+# blows straight past the 90s read budget, silently forcing the Pollinations
+# backup. Clamp every request to the Space's tuned size; raise this env var only
+# if you also raise the read budget and accept much slower renders.
+COMFY_SPACE_MAX_DIMENSION = int(os.getenv("COMFY_SPACE_MAX_DIMENSION", "512"))
 IMAGE_BACKUP_CONNECT_TIMEOUT = float(os.getenv("IMAGE_BACKUP_CONNECT_TIMEOUT", "10"))
 IMAGE_BACKUP_READ_TIMEOUT = float(os.getenv("IMAGE_BACKUP_READ_TIMEOUT", "45"))
 
@@ -567,12 +573,13 @@ def _call_comfy_space_image(
     turn) open for minutes because it accepted the connection and then stalled
     without ever sending a response.
 
-    A cold/sleeping CPU Space accepts the connection but needs tens of seconds
-    to boot, so on the first attempt a read timeout or a fast 502/503/504
-    triggers ``_wake_comfy_space`` (poll ``/health`` for up to
-    ``COMFY_SPACE_WAKE_TIMEOUT``), followed by exactly one post-wake retry with
-    a generous 90s read budget. If that retry fails too, the request fails fast
-    so the caller can fall back to a backup host instead of stalling again.
+    A cold/sleeping Space that answers with a fast 502/503/504 (container still
+    booting) triggers ``_wake_comfy_space`` (poll ``/health`` for up to
+    ``COMFY_SPACE_WAKE_TIMEOUT``) followed by one retry. A read timeout means
+    the Space is overloaded/queued, so the request fails fast instead of piling
+    a second render onto its single lock; the caller then falls back to a quick
+    backup host. Every stage logs ``[IMAGE_CHAIN]`` stage/url/status/elapsed/
+    reason so a fallback is never silent.
     """
     # The Space is public, so it generates without any token. When a token is
     # configured it is still sent (private Space / higher quota), but its
@@ -582,8 +589,9 @@ def _call_comfy_space_image(
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
-    width = max(64, min(1024, int(size[0] or 512)))
-    height = max(64, min(1024, int(size[1] or 512)))
+    max_dim = max(64, int(COMFY_SPACE_MAX_DIMENSION))
+    width = max(64, min(max_dim, int(size[0] or max_dim)))
+    height = max(64, min(max_dim, int(size[1] or max_dim)))
     width -= width % 8
     height -= height % 8
     payload = {
@@ -610,6 +618,7 @@ def _call_comfy_space_image(
     mode_label = "edit" if image_bytes is not None else "create"
     print(
         f"[ComfySpaceImageProvider] {mode_label} POST {endpoint} "
+        f"size={width}x{height} steps={payload['steps']} "
         f"timeout=(connect={request_timeout[0]:.0f}s, read={request_timeout[1]:.0f}s)",
         flush=True,
     )
@@ -624,74 +633,21 @@ def _call_comfy_space_image(
                 timeout=request_timeout,
             )
         except requests.exceptions.ReadTimeout:
-            # The Space is asleep or overloaded — its worker never responded.
-            # Wait for the Space to wake, then retry once with a fresh budget.
+            # A healthy 512px render is ~70s, so a 90s read timeout means the
+            # Space is overloaded or its single render lock is already busy.
+            # Retrying would only queue a second render behind that lock (and,
+            # since the app stage deadline cannot kill this thread, could leak a
+            # render past the 100s budget). Fail fast so the caller falls back
+            # to a fast backup, and log the exact reason.
             elapsed = time.monotonic() - started
             last_detail = f"ReadTimeout after {elapsed:.1f}s"
-            if not woken:
-                print(
-                    f"[IMAGE_CHAIN] stage={mode_label} url={endpoint} "
-                    f"status=TIMEOUT elapsed_ms={int(elapsed * 1000)} "
-                    f"reason=ReadTimeout — waking Space",
-                    flush=True,
-                )
-                woken = True
-                wake_waited = _wake_comfy_space()
-                print(
-                    f"[IMAGE_CHAIN] stage={mode_label} url={endpoint} "
-                    f"status=WOKE elapsed_ms={int(wake_waited * 1000)} "
-                    f"reason=Space wake-up complete — retrying",
-                    flush=True,
-                )
-                # Retry once after wake with a fresh generous budget.
-                try:
-                    started = time.monotonic()
-                    response = requests.post(
-                        endpoint,
-                        headers=headers,
-                        json=payload,
-                        timeout=(10.0, 90.0),
-                    )
-                    elapsed = time.monotonic() - started
-                    if response.status_code == 200:
-                        print(
-                            f"[IMAGE_CHAIN] stage={mode_label} url={endpoint} "
-                            f"status=200 elapsed_ms={int(elapsed * 1000)} "
-                            f"reason=post-wake retry success",
-                            flush=True,
-                        )
-                        break  # success — exit the loop
-                    else:
-                        last_detail = f"post-wake status={response.status_code}"
-                        print(
-                            f"[IMAGE_CHAIN] stage={mode_label} url={endpoint} "
-                            f"status={response.status_code} "
-                            f"elapsed_ms={int(elapsed * 1000)} "
-                            f"reason=post-wake retry failed",
-                            flush=True,
-                        )
-                except requests.exceptions.RequestException as retry_exc:
-                    elapsed = time.monotonic() - started
-                    last_detail = (
-                        f"post-wake {type(retry_exc).__name__}: {retry_exc}"
-                    )
-                    print(
-                        f"[IMAGE_CHAIN] stage={mode_label} url={endpoint} "
-                        f"status=ERROR elapsed_ms={int(elapsed * 1000)} "
-                        f"reason={last_detail}",
-                        flush=True,
-                    )
-                # Fall through to fail-fast return after the post-wake retry.
-                break
-            else:
-                # Already woken once — fail fast to the backup host.
-                print(
-                    f"[IMAGE_CHAIN] stage={mode_label} url={endpoint} "
-                    f"status=TIMEOUT elapsed_ms={int(elapsed * 1000)} "
-                    f"reason=ReadTimeout (post-wake) — failing over",
-                    flush=True,
-                )
-                break
+            print(
+                f"[IMAGE_CHAIN] stage={mode_label} url={endpoint} "
+                f"status=TIMEOUT elapsed_ms={int(elapsed * 1000)} "
+                f"reason={last_detail} — failing over to backup host",
+                flush=True,
+            )
+            break
         except requests.exceptions.RequestException as exc:
             elapsed = time.monotonic() - started
             last_detail = f"{type(exc).__name__}: {exc}"
@@ -798,7 +754,7 @@ def generate_comfy_space_image(
     resolved_prompt = _sanitize_prompt(prompt)
     if not resolved_prompt:
         raise RuntimeError("Prompt is empty after sanitization.")
-    width, height = _parse_size(size, default=(1024, 1024))
+    width, height = _parse_size(size, default=(512, 512))
 
     data = _call_comfy_space_image(
         resolved_prompt,
