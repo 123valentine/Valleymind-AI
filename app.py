@@ -3099,17 +3099,18 @@ def _vm_filter_fake_image_gen(message: str, capabilities):
 
 
 def _image_primary_budget():
-    """Hard wall-clock budget for the HF Comfy stage (default 75s).
+    """Hard wall-clock budget for the HF Comfy stage (default 100s).
 
-    Kept slightly above the Comfy Space read budget (70s) so a normal CPU
-    diffusion render (including a cold model load) lands inside the window,
-    while the hard cap still bounds any third-party client that exposes no
-    timeout.
+    Kept above the Comfy Space read budget (90s) so a normal CPU diffusion
+    render (~67s inference, ~70s with transfer) lands inside the window even
+    under load, while the hard cap still bounds any third-party client that
+    exposes no timeout. 100s + the fast Pollinations backup and post-processing
+    stays inside the 120s Gunicorn timeout (Procfile / Dockerfile).
     """
     try:
-        return max(5.0, float(os.getenv("HF_IMAGE_PRIMARY_BUDGET", "75")))
+        return max(5.0, float(os.getenv("HF_IMAGE_PRIMARY_BUDGET", "100")))
     except (TypeError, ValueError):
-        return 75.0
+        return 100.0
 
 
 def _run_image_stage(fn, deadline_s, label):
@@ -3150,7 +3151,7 @@ def _execute_image_chain(user_id, message, reference_image=None, size=None, mode
 
     1. our own HF Comfy Space, called directly so a stale "down" health flag
        can never route around the primary provider, hard-capped at
-       ``HF_IMAGE_PRIMARY_BUDGET`` seconds (default 75s). Every HTTP call also
+       ``HF_IMAGE_PRIMARY_BUDGET`` seconds (default 100s). Every HTTP call also
        uses strict (connect, read) timeouts, so a sleeping/stalled Space cannot
        hold the turn open for minutes;
     2. fast backups — Pollinations first (usually a few seconds), then any
