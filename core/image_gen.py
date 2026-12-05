@@ -191,6 +191,44 @@ def with_identity_guardrail(prompt: str) -> str:
     return f"{text} {IDENTITY_PRESERVATION_INSTRUCTIONS}".strip()
 
 
+# --- HF Space quality defaults (Bug 1) -------------------------------------
+# The public CPU Space renders dark, muddy images by default. Every prompt
+# that reaches it must carry bright/clear lighting cues (unless the user
+# explicitly asked for dark/night) so the 8-step render lands on a clean,
+# well-exposed result instead of a low-exposure muddy one.
+_LIGHTING_CUE = (
+    "bright, clear, well-lit, sharp focus, high quality, vibrant colors, "
+    "clean composition, professional photography, soft natural light"
+)
+_DARK_CUES = (
+    "dark", "night", "nocturnal", "moonlight", "moonlit", "low-light",
+    "low light", "underexposed", "shadowy", "silhouette", "black and white",
+    "black-and-white", "dusk", "dawn", "dim", "eerie", "spooky",
+)
+COMFY_SPACE_DEFAULT_NEGATIVE_PROMPT = (
+    "blurry, dark, underexposed, muddy, low quality, distorted, pixelated, "
+    "watermark, out of focus, deformed"
+)
+COMFY_SPACE_GUIDANCE_SCALE = 7.5
+
+
+def _wants_dark_scene(prompt: str) -> bool:
+    lowered = str(prompt or "").lower()
+    return any(cue in lowered for cue in _DARK_CUES)
+
+
+def with_lighting_cue(prompt: str) -> str:
+    """Append bright/clear lighting cues unless a dark scene was requested."""
+    text = _sanitize_prompt(prompt)
+    if not text:
+        return text
+    if _wants_dark_scene(text):
+        return text
+    if _LIGHTING_CUE.split(",")[0] in text.lower():
+        return text
+    return f"{text}, {_LIGHTING_CUE}".strip()
+
+
 def _parse_size(size, default=(1024, 1024)) -> tuple[int, int]:
     width, height = default
     try:
@@ -595,8 +633,13 @@ def _call_comfy_space_image(
     width -= width % 8
     height -= height % 8
     payload = {
-        "prompt": prompt,
-        "steps": max(1, min(50, int(steps or 4))),
+        "prompt": with_lighting_cue(prompt),
+        "steps": max(1, min(50, int(steps or 8))),
+        "guidance_scale": 7.5,
+        "negative_prompt": (
+            "blurry, dark, underexposed, muddy, low quality, distorted, "
+            "pixelated, watermark, out of focus, deformed"
+        ),
         "width": width,
         "height": height,
     }
@@ -1050,10 +1093,12 @@ def generate_image(
     if start_engine == "hf" and lowered_model in ("kontext", "flux"):
         requested_model = HF_KONTEXT_MODEL if lowered_model == "kontext" else HF_SCHNELL_MODEL
 
-    # Default routing: our own Comfy Space first, then the fast free backup.
+    # Default routing: our own Comfy Space first, then Cloudflare Workers AI
+    # (Flux 1 Schnell), then the guaranteed free Pollinations backup.
     # Edits additionally keep the HF Kontext path because it preserves
-    # identity better than a text host ever could.
-    full_chain = ["comfy", "hf", "pollinations"]
+    # identity better than a text host ever could; Cloudflare is text-only and
+    # is never used for edits.
+    full_chain = ["comfy", "cloudflare", "hf", "pollinations"]
     if forced_only:
         engines = [forced_only]
     elif start_engine == "pollinations":
@@ -1064,14 +1109,19 @@ def generate_image(
         engines = list(full_chain)
     if not is_edit and start_engine != "hf":
         # Text requests do not need the Router when the Comfy Space is primary;
+        # Cloudflare (Flux 1 Schnell) is the fast mid-chain stage and
         # Pollinations is the guaranteed low-latency backup.
         engines = [engine for engine in engines if engine != "hf"]
+    elif is_edit:
+        # Cloudflare rejects reference-image edits; drop it for edits.
+        engines = [engine for engine in engines if engine != "cloudflare"]
 
     # A model override belongs to the provider that was explicitly selected;
     # backup providers must receive their own defaults, never that model id.
     engine_models = {
         "comfy": requested_model if start_engine == "comfy" else None,
         "gemini": requested_model if start_engine == "gemini" else None,
+        "cloudflare": requested_model if start_engine == "cloudflare" else None,
         "hf": requested_model if start_engine == "hf" else None,
         "pollinations": requested_model if start_engine == "pollinations" else None,
     }
@@ -1096,6 +1146,9 @@ def generate_image(
                     (width, height),
                     model_id=engine_models["gemini"],
                 )
+            elif engine == "cloudflare":
+                data = _call_cloudflare_flux(effective_prompt)
+                content_type = "image/png"
             elif engine == "hf":
                 data, content_type = _call_hf_image(
                     effective_prompt,

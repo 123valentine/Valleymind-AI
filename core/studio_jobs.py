@@ -1426,6 +1426,9 @@ def maybe_resume(job_id: str) -> None:
     job = get_job(job_id)
     if not job or job["status"] in JOB_TERMINAL:
         return
+    # Autoedit jobs are never auto-resumed — see resume_stale_jobs.
+    if job.get("source") == "autoedit":
+        return
     hb = job.get("heartbeat")
     stale = True
     try:
@@ -1450,9 +1453,13 @@ def resume_stale_jobs(max_jobs: int = 25) -> int:
     if coll is None:
         return 0
     cutoff = (datetime.now(timezone.utc) - timedelta(seconds=driver_stale_secs())).isoformat()
+    # Autoedit jobs are user-initiated renders and are NEVER resumed by the
+    # watchdog: a stale/failed autoedit must not silently relaunch on startup
+    # (or on any scan). Studio/agent runs keep the usual recovery.
     try:
         stale = list(coll.find(
             {"status": {"$nin": list(JOB_TERMINAL)},
+             "source": {"$ne": "autoedit"},
              "$or": [{"heartbeat": {"$exists": False}},
                      {"heartbeat": None},
                      {"heartbeat": {"$lt": cutoff}}]},

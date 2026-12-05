@@ -6672,6 +6672,47 @@ def api_crew_run():
             })
 
         if primary and intent["intent"] in ("modify", "full_replace"):
+            # ── Bug 3: distinguish questions (→ vision) from explicit edit requests (→ autoedit)
+            from core.brain import _MODIFY_SEMANTIC_RE, _FULL_REPLACE_SEMANTIC_RE
+            _is_question = bool(
+                message.strip().endswith("?")
+                or re.match(r"^\s*(what|why|how|who|when|where|which|describe|tell me|explain|can you tell|what's|what is|who's|who is|when does|where is|where are)\b",
+                            message, re.IGNORECASE)
+            )
+            _has_edit_verb = bool(
+                _MODIFY_SEMANTIC_RE.search(message)
+                or _FULL_REPLACE_SEMANTIC_RE.search(message)
+            )
+
+            if _is_question and not _has_edit_verb:
+                # Question about the video → route to vision analysis
+                vs = get_vision_service()
+                try:
+                    data_uri, prep_error = vs.prepare_video_data_uri(
+                        primary["local_path"],
+                        os.path.basename(primary["local_path"]),
+                        "video/mp4",
+                    )
+                    if data_uri:
+                        vid = vs.analyze_video(
+                            data_uri, question=message,
+                            context="You are a video analysis assistant. Answer the user's question about the video they uploaded. Be specific and concrete.",
+                        )
+                        if vid.success and (vid.description or "").strip():
+                            return jsonify({
+                                "status": "success",
+                                "description": vid.description.strip(),
+                                "route": "vision_analyze",
+                                "intent": intent["intent"],
+                                "crew": _crew_stage_view(plan),
+                                "reply": vid.description.strip(),
+                            })
+                    # Vision failed or unavailable – fall through to autoedit
+                    print(f"[CREW] Vision analysis failed, falling back to autoedit: {prep_error or 'empty result'}")
+                except Exception as _ve:
+                    print(f"[CREW] Vision analysis error, falling back to autoedit: {_ve}")
+
+            # Explicit edit/render request (or vision fell through) → autoedit
             instruction = message or "Polish this clip naturally."
             job = sj.new_autoedit_job(
                 user_id, primary["local_path"], instruction=instruction,
