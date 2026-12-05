@@ -3295,7 +3295,7 @@ def _dispatch_image_json(user_id, message, chat_id, image_data, reference_image=
         image_data=image_data, attachments=attachments, dedup_id=dedup_id,
     )
 
-    result = _execute_image_chain(user_id, message, reference_image=reference_image, steps=4)
+    result = _execute_image_chain(user_id, message, reference_image=reference_image, steps=8)
 
     if not result.success:
         print(f"[Router]   IMAGE failed: {result.error}")
@@ -3400,7 +3400,7 @@ def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_sessi
         def _image_worker():
             try:
                 _img_state["result"] = _execute_image_chain(
-                    user_id, message, reference_image=reference_image, steps=4,
+                    user_id, message, reference_image=reference_image, steps=8,
                 )
             except Exception as exc:
                 _img_state["error"] = str(exc)
@@ -3705,7 +3705,7 @@ def _dispatch_multi_json(user_id, message, chat_id, image_data, display_message=
     meta = getattr(marcus, "last_response_meta", {}) or {} if marcus else {}
 
     # ── 2. Generate image via ProviderManager (HF_TOKEN default route) ────
-    image_result = _execute_image_chain(user_id, message, steps=4)
+    image_result = _execute_image_chain(user_id, message, steps=8)
 
     image_url = ""
     revised = ""
@@ -3832,7 +3832,7 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
 
         def _image_worker():
             try:
-                _img_state["result"] = _execute_image_chain(user_id, message, steps=4)
+                _img_state["result"] = _execute_image_chain(user_id, message, steps=8)
             except Exception as exc:
                 _img_state["error"] = str(exc)
 

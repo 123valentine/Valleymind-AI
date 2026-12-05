@@ -2675,11 +2675,11 @@
   }
   /* —— Unified composer (input box) ——————————————————————————————— */
   #composer{
-    background:#1a1f2e;border:1px solid rgba(255,255,255,0.1);
+    background:#1a1f2e;border:none;
     border-radius:24px;padding:4px 8px;
-    transition:border-color 0.18s ease, box-shadow 0.18s ease;
+    transition:box-shadow 0.18s ease, background 0.18s ease;
   }
-  #composer.focused{ border-color:rgba(0,212,255,0.45); box-shadow:0 0 0 1px rgba(0,212,255,0.15); }
+  #composer.focused{ border:none; box-shadow:none; }
   #composerRow{ display:flex; flex-direction:column; gap:6px; width:100%; }
   /* Bottom action row: + and agent pill on the left, mic and send on the right,
      all vertically centred on one baseline flush with the input box bottom. */
@@ -3945,7 +3945,7 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
                 <i data-lucide="mic" style="width:18px;height:18px;"></i>
               </button>
               <!-- Send -->
-              <button id="sendBtn" onclick="handleSendClick()" style="width:36px;height:36px;border-radius:50%;background:#00d4ff;border:none;cursor:pointer;display:flex;align-items:center;justify-content:center;box-shadow:0 0 12px rgba(0,212,255,0.35);transition:all 0.2s;" onmouseover="this.style.transform='scale(1.08)'" onmouseout="this.style.transform='scale(1)'" onmousedown="this.style.transform='scale(0.95)'" onmouseup="this.style.transform='scale(1)'">
+              <button id="sendBtn" type="button" style="width:36px;height:36px;border-radius:50%;background:#00d4ff;border:none;cursor:pointer;display:flex;align-items:center;justify-content:center;box-shadow:0 0 12px rgba(0,212,255,0.35);transition:transform 0.15s ease, box-shadow 0.15s ease;touch-action:manipulation;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none;">
                 <i id="sendIcon" data-lucide="send" style="width:18px;height:18px;color:#003642;"></i>
               </button>
             </div>
@@ -8624,25 +8624,40 @@ function renderChatHistory(messages) {
     clearVisibleMessages();
     messageStore.length = 0;
     if (!Array.isArray(messages) || messages.length === 0) return;
-    // Bug 1 fix: older threads may contain the same user prompt twice
-    // (stream→JSON re-send). Collapse consecutive identical user bubbles.
+    // Dedup consecutive identical messages (user or assistant). Streaming +
+    // session-sync/reload can persist or replay the same turn twice; render
+    // each logical message once.
     var _vmPrevUserContent = null;
+    var _vmPrevAssistantKey = null;
+    var _vmSeenImageUrls = {};
     messages.forEach(function (message) {
         const role = message.role === "assistant" ? "ai" : "user";
         var content = message.content || "";
-        if (role === "user") {
-            var _vmUserContent = String(content || "").trim();
-            if (_vmUserContent && _vmUserContent === _vmPrevUserContent) {
-                return; // duplicate consecutive user message — skip rendering
-            }
-            _vmPrevUserContent = _vmUserContent;
-        } else {
-            _vmPrevUserContent = null;
-        }
         var imageData = message.image_data || null;
-
         var mediaUrl = message.image_url || "";
         var videoUrl = message.video_url || "";
+
+        if (role === "user") {
+            var _vmUserContent = String(content || "").trim();
+            var _vmUserKey = _vmUserContent + "|img=" + (Array.isArray(imageData) ? imageData.length : (imageData ? 1 : 0)) + "|media=" + String(mediaUrl || "") + "|vid=" + String(videoUrl || "");
+            if (_vmUserContent && _vmUserKey === _vmPrevUserContent) {
+                return; // duplicate consecutive user message — skip rendering
+            }
+            _vmPrevUserContent = _vmUserKey;
+            _vmPrevAssistantKey = null;
+        } else {
+            var _vmAssistantKey = String(content || "").trim() + "|media=" + String(mediaUrl || "") + "|vid=" + String(videoUrl || "");
+            if (_vmAssistantKey && _vmAssistantKey === _vmPrevAssistantKey) {
+                return; // duplicate consecutive assistant message — skip rendering
+            }
+            // If the same generated image URL was already rendered, skip the duplicate card/message.
+            if (mediaUrl && _vmSeenImageUrls[String(mediaUrl)]) {
+                return;
+            }
+            _vmPrevAssistantKey = _vmAssistantKey;
+            _vmPrevUserContent = null;
+            if (mediaUrl) _vmSeenImageUrls[String(mediaUrl)] = true;
+        }
 
         var sourceMetadata = message.source_metadata || null;
 
@@ -13914,6 +13929,17 @@ function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant) {
     // no artificial wait, so a restored image appears exactly once.
     if (!instant) removeImageGenSkeleton();
 
+    // Dedup: streaming + session sync/reload can try to render the same image twice.
+    var _vmImgKey = String(imageUrl || "").trim();
+    if (_vmImgKey) {
+        var _existing = document.querySelectorAll('#messages img.card-image');
+        for (var _ei = 0; _ei < _existing.length; _ei++) {
+            if ((_existing[_ei].getAttribute('src') || '') === _vmImgKey) {
+                return;
+            }
+        }
+    }
+
     var elapsed = Date.now() - _imgGenStartTime;
     var minWait = 8000;
     var remaining = instant ? 0 : Math.max(0, minWait - elapsed);
@@ -15008,6 +15034,33 @@ window.handleSendClick = function () {
     _sendOriginalText = input ? input.value.trim() : "";
     send();
 };
+
+// Mobile-safe send binding: fire once on tap (even when virtual keyboard is open)
+// without waiting for a second tap or a delayed synthetic click.
+(function _vmBindSendBtn(){
+    var btn = document.getElementById("sendBtn");
+    if (!btn || btn.dataset.vmSendBound === "1") return;
+    btn.dataset.vmSendBound = "1";
+    var lastFire = 0;
+    function fireSend(e) {
+        var now = Date.now();
+        if (now - lastFire < 450) {
+            if (e) { e.preventDefault(); e.stopPropagation(); }
+            return;
+        }
+        lastFire = now;
+        if (e) { e.preventDefault(); e.stopPropagation(); }
+        try { window.handleSendClick(); } catch (err) { console.error("[sendBtn]", err); }
+    }
+    // Prefer pointerup for unified mouse/touch/pen; touchend fallback for older WebViews.
+    btn.addEventListener("pointerup", fireSend, { passive: false });
+    btn.addEventListener("touchend", function(e){ fireSend(e); }, { passive: false });
+    btn.addEventListener("click", function(e){
+        // If pointer/touch already handled it, suppress the ghost click.
+        if (Date.now() - lastFire < 450) { e.preventDefault(); e.stopPropagation(); return; }
+        fireSend(e);
+    });
+})();
 
 window.send = async function () {
     if (!authCheckComplete || isThinking) return;
