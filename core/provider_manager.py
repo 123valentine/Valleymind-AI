@@ -135,6 +135,45 @@ class ComfySpaceImageProvider(BaseProvider):
             )
 
 
+
+class CloudflareImageProvider(BaseProvider):
+    """Fast watermark-free image fallback via Cloudflare Workers AI (Flux 1 Schnell)."""
+
+    name = "cloudflare_flux"
+    capability = Capability.IMAGE
+    priority = 2
+    required_keys: List[str] = ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"]
+
+    def execute(self, **kwargs: Any) -> ProviderResult:
+        from core.image_gen import generate_cloudflare_image
+
+        print("[CloudflareImageProvider] Stage 2 fallback - Cloudflare Workers AI Flux 1 Schnell")
+        start = time.perf_counter()
+        try:
+            payload = generate_cloudflare_image(
+                prompt=kwargs["prompt"],
+                reference_image=kwargs.get("reference_image"),
+                size=kwargs.get("size"),
+                mode=kwargs.get("mode"),
+                steps=kwargs.get("steps", 8),
+            )
+            latency_ms = (time.perf_counter() - start) * 1000
+            return ProviderResult(
+                success=True,
+                provider_name=self.name,
+                data=payload if isinstance(payload, dict) else {"result": payload},
+                latency_ms=latency_ms,
+            )
+        except Exception as exc:
+            latency_ms = (time.perf_counter() - start) * 1000
+            print(f"[CloudflareImageProvider] FAILED in {latency_ms:.0f}ms - {exc}")
+            return ProviderResult(
+                success=False,
+                provider_name=self.name,
+                error=str(exc)[:300],
+                latency_ms=latency_ms,
+            )
+
 class HuggingFaceImageProvider(BaseProvider):
     """Primary free-cloud image path (Kontext edit / schnell text-to-image)."""
 
@@ -284,6 +323,7 @@ class ProviderManager:
             Capability.TEXT: [],
             Capability.IMAGE: [
                 ComfySpaceImageProvider(),
+                CloudflareImageProvider(),
                 GeminiImageProvider(),
                 HuggingFaceImageProvider(),
                 PollinationsImageProvider(),

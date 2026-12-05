@@ -196,7 +196,12 @@ class VisionService:
         # Groq last (vision models may be deprecated)
         if self.config.groq_api_key:
             return ("groq", {"api_key": self.config.groq_api_key, "base_url": self.config.groq_base_url})
-        
+
+        # Cloudflare Workers AI (multimodal vision)
+        cf = self._get_cloudflare_config()
+        if cf:
+            return ("cloudflare", cf)
+
         return (None, None)
 
     def _get_nvidia_config(self) -> Optional[Dict]:
@@ -220,6 +225,14 @@ class VisionService:
             return None
         if provider_name == "nvidia" and provider_config:
             return provider_config
+        return None
+
+    def _get_cloudflare_config(self) -> Optional[Dict]:
+        """Resolve Cloudflare Workers AI credentials."""
+        account_id = str(getattr(self.config, "cloudflare_account_id", "") or os.getenv("CLOUDFLARE_ACCOUNT_ID", "") or "").strip()
+        api_token = str(getattr(self.config, "cloudflare_api_token", "") or os.getenv("CLOUDFLARE_API_TOKEN", "") or "").strip()
+        if account_id and api_token:
+            return {"account_id": account_id, "api_token": api_token}
         return None
     
     # ── Server-side video preparation (multipart uploads) ──────────────
@@ -380,17 +393,33 @@ class VisionService:
         
         try:
             if provider_name == "groq":
-                return self._analyze_groq(prepared, prompt, provider_config)
+                result = self._analyze_groq(prepared, prompt, provider_config)
             elif provider_name == "openrouter":
-                return self._analyze_openrouter(prepared, prompt, provider_config)
+                result = self._analyze_openrouter(prepared, prompt, provider_config)
             elif provider_name == "gemini":
-                return self._analyze_gemini(prepared, prompt, provider_config)
+                result = self._analyze_gemini(prepared, prompt, provider_config)
             elif provider_name == "nvidia":
-                return self._analyze_nvidia(prepared, prompt, provider_config)
+                result = self._analyze_nvidia(prepared, prompt, provider_config)
+            elif provider_name == "cloudflare":
+                result = self._analyze_cloudflare(prepared, prompt, provider_config)
             else:
                 return VisionResult(success=False, error=f"Provider {provider_name} not implemented")
+            # Fallback: if primary failed, try Cloudflare Workers AI when configured.
+            if (not result.success) and provider_name != "cloudflare":
+                cf = self._get_cloudflare_config()
+                if cf:
+                    cf_result = self._analyze_cloudflare(prepared, prompt, cf)
+                    if cf_result.success:
+                        return cf_result
+            return result
         except Exception as e:
             print(f"[VISION] Analysis failed: {e}")
+            cf = self._get_cloudflare_config()
+            if cf:
+                try:
+                    return self._analyze_cloudflare(prepared, prompt, cf)
+                except Exception:
+                    pass
             return VisionResult(success=False, error=f"Vision analysis failed: {str(e)[:200]}")
 
     # ── Multi-image validation ─────────────────────────────────────────
@@ -438,16 +467,41 @@ class VisionService:
         ordering. The model can describe, compare, and cross-reference them.
         """
         provider_name, provider_config = self._get_vision_provider()
-        if not provider_name or not provider_config:
+        nvidia_config = self._get_nvidia_config()
+        cf_config = self._get_cloudflare_config()
+        if not ((nvidia_config) or (provider_name and provider_config) or cf_config):
             return VisionResult(
                 success=False,
-                error="No vision-capable provider configured. Please configure a vision-capable API key (Groq, OpenRouter, Gemini, or NVIDIA).",
+                error="No vision-capable provider configured. Please configure a vision-capable API key (Groq, OpenRouter, Gemini, NVIDIA, or Cloudflare).",
             )
 
-        if provider_name != "nvidia":
-            # OpenRouter/Groq cannot analyse several images in one request, and
-            # a photo edit must use the uploaded bytes directly instead. Keep
-            # this failure quiet; the caller simply continues without notes.
+        # Prefer NVIDIA for native multi-image. Fall back to Cloudflare multimodal.
+        if not nvidia_config and cf_config:
+            valid, err, validated = self.validate_images(image_data_list)
+            if not valid:
+                return VisionResult(success=False, error=err)
+            prompt = question or (
+                "Analyze these images in the order provided. Describe what you see in each image, "
+                "including objects, people, scenes, text, and actions. Compare them when relevant."
+            )
+            if context:
+                prompt = context + "\n\n" + prompt
+            result = self._analyze_cloudflare_multi(validated, prompt, cf_config)
+            result.images_analyzed = len(validated)
+            return result
+
+        if provider_name != "nvidia" and not nvidia_config:
+            # OpenRouter/Groq cannot analyse several images in one request.
+            if cf_config:
+                valid, err, validated = self.validate_images(image_data_list)
+                if not valid:
+                    return VisionResult(success=False, error=err)
+                prompt = question or "Analyze these images in order and describe what you see."
+                if context:
+                    prompt = context + "\n\n" + prompt
+                result = self._analyze_cloudflare_multi(validated, prompt, cf_config)
+                result.images_analyzed = len(validated)
+                return result
             return VisionResult(
                 success=False,
                 error=VISION_UNAVAILABLE_MESSAGE,
@@ -484,6 +538,15 @@ class VisionService:
             })
 
         result = self._call_nvidia_nemotron(content, question or "", max_tokens=4096)
+        if (not result.success) and cf_config:
+            print("[VISION] NVIDIA multi-image failed; falling back to Cloudflare", flush=True)
+            cf_prompt = question or (
+                "Analyze these images in the order provided. Describe what you see in each image, "
+                "including objects, people, scenes, text, and actions."
+            )
+            if context:
+                cf_prompt = context + "\n\n" + cf_prompt
+            result = self._analyze_cloudflare_multi(validated, cf_prompt, cf_config)
         result.images_analyzed = len(validated)
         if len(validated) > 1:
             self._emit_activity("image_video", "comparing_videos", detail=f"{len(validated)} images compared")
@@ -502,10 +565,13 @@ class VisionService:
         frame extraction is required.
         """
         provider_config = self._get_nvidia_config()
+        cf_config = self._get_cloudflare_config()
         if not provider_config:
+            if cf_config:
+                return self._analyze_video_cloudflare(video_data_uri, question, context, cf_config)
             return VisionResult(
                 success=False,
-                error="No NVIDIA vision provider configured. Please configure NVIDIA_API_KEY.",
+                error="No vision-capable provider configured. Please configure NVIDIA_API_KEY or Cloudflare Workers AI.",
             )
 
         if not video_data_uri or not isinstance(video_data_uri, str):
@@ -564,6 +630,12 @@ class VisionService:
             })
 
         result = self._call_nvidia_nemotron(content, question or "", max_tokens=8192)
+        if (not result.success):
+            cf = self._get_cloudflare_config()
+            if cf:
+                cf_result = self._analyze_video_cloudflare(video_data_uri, question, context, cf)
+                if cf_result.success:
+                    return cf_result
         result.video_analyzed = True
         self._emit_activity("image_video", "analyzing_video", detail="Native video decoding")
         return result
@@ -587,11 +659,28 @@ class VisionService:
         invalidate successful analyses of the others.
         """
         provider_config = self._get_nvidia_config()
+        cf_config = self._get_cloudflare_config()
         if not provider_config:
-            return VisionResult(
-                success=False,
-                error="No NVIDIA vision provider configured. Please configure NVIDIA_API_KEY.",
-            )
+            if not cf_config:
+                return VisionResult(
+                    success=False,
+                    error="No vision-capable provider configured. Please configure NVIDIA_API_KEY or Cloudflare Workers AI.",
+                )
+            # Cloudflare fallback: analyze videos sequentially via frame/image analysis.
+            per_video_results = []
+            errors = []
+            for idx, video_data_uri in enumerate(video_data_uri_list, start=1):
+                vr = self._analyze_video_cloudflare(video_data_uri, question, context, cf_config)
+                if vr.success:
+                    per_video_results.append({"index": idx, "success": True, "description": vr.description})
+                else:
+                    errors.append(f"Video {idx}: {vr.error}")
+                    per_video_results.append({"index": idx, "success": False, "error": vr.error})
+            successful = [r for r in per_video_results if r.get("success")]
+            if not successful:
+                return VisionResult(success=False, error="; ".join(errors)[:500] or "Video analysis failed.", raw={"per_video": per_video_results})
+            combined = "\n\n".join([f"[Video {r['index']}]\n{r.get('description','')}" for r in successful]).strip()
+            return VisionResult(success=True, description=combined, provider="cloudflare/video-frames", videos_analyzed=len(successful), video_analyzed=True, raw={"per_video": per_video_results, "errors": errors})
 
         if not video_data_uri_list or not isinstance(video_data_uri_list, list):
             return VisionResult(success=False, error="No videos provided.")
@@ -1140,6 +1229,232 @@ class VisionService:
         
         return VisionResult(success=False, error="No compatible Gemini vision model available")
     
+    def _analyze_cloudflare(self, image_data: str, prompt: str, config: Dict) -> VisionResult:
+        """Analyze a single image with Cloudflare Workers AI multimodal models."""
+        account_id = config["account_id"]
+        api_token = config["api_token"]
+        # Prefer multimodal chat models; fall back to clef image models.
+        models = [
+            "@cf/meta/llama-4-scout-17b-16e-instruct",
+            "@cf/moonshotai/kimi-k2.6",
+            "@cf/cloudflare/clef-flash",
+            "@cf/cloudflare/clef",
+        ]
+        last_err = ""
+        for model in models:
+            try:
+                result = self._call_cloudflare_vision(
+                    account_id, api_token, model, [image_data], prompt, max_tokens=1024
+                )
+                if result.success:
+                    return result
+                last_err = result.error or last_err
+            except Exception as e:
+                last_err = str(e)[:200]
+                continue
+        return VisionResult(success=False, error=last_err or "Cloudflare vision analysis unavailable.")
+
+    def _analyze_video_cloudflare(self, video_data_uri, question, context, config):
+        """Best-effort video analysis via Cloudflare by sampling frames."""
+        prompt = question or "Watch these video frames in order and describe what happens. Be specific about actions, objects, people, scenes, and notable events over time."
+        if context:
+            prompt = context + "\n\n" + prompt
+        frames = self._extract_video_frames_for_cloudflare(video_data_uri, max_frames=4)
+        if not frames:
+            result = self._analyze_cloudflare_multi([video_data_uri], prompt, config)
+            if result.success:
+                result.video_analyzed = True
+                return result
+            return VisionResult(success=False, error="Could not extract video frames for Cloudflare analysis (ffmpeg unavailable) and direct video analysis was not accepted.")
+        result = self._analyze_cloudflare_multi(frames, prompt, config)
+        if result.success:
+            result.video_analyzed = True
+            result.videos_analyzed = 1
+        return result
+
+    def _extract_video_frames_for_cloudflare(self, video_data_uri: str, max_frames: int = 4):
+        """Extract a few JPEG frames from a video data URI using ffmpeg."""
+        if not video_data_uri or not isinstance(video_data_uri, str) or ";base64," not in video_data_uri:
+            return []
+        try:
+            header, b64_data = video_data_uri.split(",", 1)
+            mime = header.split(";")[0].replace("data:", "").lower()
+            ext = ".mp4"
+            for k, v in self.VIDEO_EXT_MIME.items():
+                if v == mime:
+                    ext = k
+                    break
+            raw = base64.b64decode(b64_data, validate=False)
+        except Exception:
+            return []
+        if not raw:
+            return []
+        import subprocess, tempfile, shutil, glob
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            return []
+        tmpdir = tempfile.mkdtemp(prefix="vm_cf_vid_")
+        try:
+            src = os.path.join(tmpdir, f"input{ext}")
+            with open(src, "wb") as f:
+                f.write(raw)
+            out_pat = os.path.join(tmpdir, "frame_%02d.jpg")
+            cmd = [ffmpeg, "-y", "-i", src, "-vf", "fps=1,scale='min(1024,iw)':-2", "-frames:v", str(max_frames), out_pat]
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            if proc.returncode != 0:
+                cmd2 = [ffmpeg, "-y", "-i", src, "-frames:v", str(max_frames), out_pat]
+                subprocess.run(cmd2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            frames = []
+            for p in sorted(glob.glob(os.path.join(tmpdir, "frame_*.jpg")))[:max_frames]:
+                try:
+                    b = open(p, "rb").read()
+                    if b:
+                        frames.append("data:image/jpeg;base64," + base64.b64encode(b).decode("utf-8"))
+                except Exception:
+                    continue
+            return frames
+        except Exception:
+            return []
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def _analyze_cloudflare_multi(self, image_data_list, prompt, config):
+        """Analyze multiple images with Cloudflare Workers AI."""
+        account_id = config["account_id"]
+        api_token = config["api_token"]
+        models = [
+            "@cf/meta/llama-4-scout-17b-16e-instruct",
+            "@cf/moonshotai/kimi-k2.6",
+            "@cf/cloudflare/clef-flash",
+            "@cf/cloudflare/clef",
+        ]
+        last_err = ""
+        for model in models:
+            try:
+                result = self._call_cloudflare_vision(account_id, api_token, model, image_data_list, prompt, max_tokens=2048)
+                if result.success:
+                    return result
+                last_err = result.error or last_err
+            except Exception as e:
+                last_err = str(e)[:200]
+                continue
+        return VisionResult(success=False, error=last_err or "Cloudflare multi-image analysis unavailable.")
+
+    def _call_cloudflare_vision(
+        self,
+        account_id: str,
+        api_token: str,
+        model: str,
+        image_data_list: List[str],
+        prompt: str,
+        max_tokens: int = 1024,
+    ) -> VisionResult:
+        """Call Cloudflare Workers AI vision/multimodal model via REST."""
+        url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
+        headers = {
+            "Authorization": f"Bearer {api_token}",
+            "Content-Type": "application/json",
+        }
+
+        # Build payload. Multimodal chat models accept OpenAI-style messages.
+        # Clef models accept {image: [...ints], prompt: "..."} or image array forms;
+        # we try messages first, then a simpler image+prompt shape.
+        content = []
+        for img in image_data_list:
+            content.append({"type": "image_url", "image_url": {"url": img}})
+        content.append({"type": "text", "text": prompt or "Describe this image in detail."})
+
+        payloads = [
+            {
+                "messages": [{"role": "user", "content": content}],
+                "max_tokens": max_tokens,
+                "temperature": 0.2,
+            },
+            {
+                "prompt": prompt or "Describe this image in detail.",
+                "image": image_data_list[0] if len(image_data_list) == 1 else image_data_list,
+                "max_tokens": max_tokens,
+            },
+        ]
+        # CLEF models use a dedicated schema: {model, state, questions}.
+        if "clef" in model.lower():
+            clef_name = "clef-flash" if "clef-flash" in model.lower() else "clef"
+            payloads.insert(0, {
+                "model": clef_name,
+                "state": {"image": image_data_list[0] if len(image_data_list) == 1 else image_data_list},
+                "questions": [prompt or "Describe this image in detail."],
+            })
+
+        last_status = None
+        last_body = ""
+        for payload in payloads:
+            try:
+                resp = requests.post(url, headers=headers, json=payload, timeout=120)
+            except requests.exceptions.Timeout:
+                return VisionResult(success=False, error="Cloudflare vision request timed out.")
+            except Exception as exc:
+                return VisionResult(success=False, error=f"Cloudflare vision request failed: {exc}")
+
+            last_status = resp.status_code
+            if resp.status_code != 200:
+                try:
+                    last_body = resp.text[:300]
+                except Exception:
+                    last_body = ""
+                # Try next payload shape on 400/422 schema mismatch; otherwise stop.
+                if resp.status_code in (400, 415, 422):
+                    continue
+                print(f"[VISION] Cloudflare {model} failed: HTTP {resp.status_code}")
+                return VisionResult(success=False, error=f"Cloudflare vision HTTP {resp.status_code}: {last_body[:200]}")
+
+            try:
+                data = resp.json()
+            except Exception:
+                return VisionResult(success=False, error="Cloudflare vision returned non-JSON response.")
+
+            # Workers AI wraps result in {"result": ..., "success": true}
+            result = data.get("result") if isinstance(data, dict) else None
+            description = ""
+            if isinstance(result, dict):
+                description = (
+                    result.get("response")
+                    or result.get("description")
+                    or result.get("text")
+                    or result.get("output")
+                    or ""
+                )
+                # OpenAI-like choices inside result
+                if not description:
+                    choices = result.get("choices") or []
+                    if choices:
+                        msg = (choices[0] or {}).get("message") or {}
+                        description = msg.get("content") or ""
+            elif isinstance(result, str):
+                description = result
+
+            # Some models return top-level choices
+            if not description and isinstance(data, dict):
+                choices = data.get("choices") or []
+                if choices:
+                    msg = (choices[0] or {}).get("message") or {}
+                    description = msg.get("content") or ""
+
+            description = str(description or "").strip()
+            if description:
+                return VisionResult(
+                    success=True,
+                    description=description,
+                    provider=f"cloudflare/{model}",
+                    raw=data if isinstance(data, dict) else {"result": data},
+                )
+            # If response was 200 but empty/unexpected shape, try next payload form.
+            last_body = str(data)[:300]
+
+        return VisionResult(
+            success=False,
+            error=f"Cloudflare vision returned no usable response (status={last_status}).",
+        )
+
     def _analyze_nvidia(self, image_data: str, prompt: str, config: Dict) -> VisionResult:
         """Analyze a single image with NVIDIA Nemotron 3.5 Super VL.
 

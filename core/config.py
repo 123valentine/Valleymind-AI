@@ -38,6 +38,8 @@ class APIConfig:
     gemini_api_key: str
     gemini_base_url: str
     gemini_model: str
+    cloudflare_account_id: str
+    cloudflare_api_token: str
     alibaba_api_key: str
 
 
@@ -79,6 +81,8 @@ def get_config() -> APIConfig:
             "https://generativelanguage.googleapis.com/v1beta",
         ).rstrip("/"),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip(),
+        cloudflare_account_id=os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip(),
+        cloudflare_api_token=os.getenv("CLOUDFLARE_API_TOKEN", "").strip(),
         alibaba_api_key=os.getenv("ALIBABA_MODEL_STUDIO_API_KEY", "").strip(),
     )
 

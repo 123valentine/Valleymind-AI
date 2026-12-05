@@ -3227,19 +3227,53 @@ def _execute_image_chain(user_id, message, reference_image=None, size=None, mode
     if reference_image:
         return result
 
-    # Stage 2: fast backups. Pollinations is the guaranteed low-latency host,
-    # so try it before any other (possibly slow) configured provider. Log the
-    # exact primary failure once so a fallback is never silent in the logs.
     primary_reason = str(getattr(result, "error", "") or "unknown")
     print(
-        f"[Router]   IMAGE fallback — primary HF Comfy failed: {primary_reason}",
+        f"[Router]   IMAGE fallback ? primary HF Comfy failed: {primary_reason}",
         flush=True,
     )
+
+    # Stage 2: Cloudflare Workers AI (Flux 1 Schnell) ? fast, watermark-free.
+    cf_provider = next(
+        (
+            provider
+            for provider in manager._providers.get(pm.Capability.IMAGE, [])
+            if isinstance(provider, pm.CloudflareImageProvider)
+        ),
+        None,
+    ) or pm.CloudflareImageProvider()
+    if (os.getenv("CLOUDFLARE_ACCOUNT_ID") or "").strip() and (os.getenv("CLOUDFLARE_API_TOKEN") or "").strip():
+        print("[Router]   IMAGE stage 2: Cloudflare Workers AI Flux 1 Schnell", flush=True)
+        try:
+            cf_kwargs = dict(kwargs)
+            cf_kwargs["reference_image"] = None
+            cf_kwargs["mode"] = "text_to_image"
+            cf_res = cf_provider.execute(**cf_kwargs)
+            try:
+                cf_provider.record(cf_res)
+            except Exception:
+                pass
+        except Exception as cf_exc:
+            cf_res = pm.ProviderResult(success=False, error=str(cf_exc)[:300])
+        if cf_res.success:
+            print(
+                f"[Router]   IMAGE stage 2 OK ? provider=cloudflare_flux "
+                f"latency={cf_res.latency_ms:.0f}ms "
+                f"(served after primary HF Comfy failed: {primary_reason})",
+                flush=True,
+            )
+            return cf_res
+        print(f"[Router]   IMAGE stage 2 failed ? {cf_res.error}", flush=True)
+    else:
+        print("[Router]   IMAGE stage 2 skipped ? Cloudflare Workers AI not configured", flush=True)
+
+    # Stage 3: fast backups. Pollinations first, then any other configured
+    # non-Comfy/non-Cloudflare provider.
     candidates = [
         provider
         for provider in manager._providers.get(pm.Capability.IMAGE, [])
         if str(getattr(provider, "name", "")).lower()
-        not in ("huggingface", "hugging face", "hf")
+        not in ("huggingface", "hugging face", "hf", "cloudflare_flux")
     ]
     candidates.sort(
         key=lambda p: (

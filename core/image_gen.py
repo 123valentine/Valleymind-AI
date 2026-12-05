@@ -727,6 +727,123 @@ def _call_comfy_space_image(
     return data
 
 
+CLOUDFLARE_ACCOUNT_ID = (os.getenv("CLOUDFLARE_ACCOUNT_ID") or "").strip()
+CLOUDFLARE_API_TOKEN = (os.getenv("CLOUDFLARE_API_TOKEN") or "").strip()
+CLOUDFLARE_FLUX_MODEL = os.getenv("CLOUDFLARE_IMAGE_MODEL", "@cf/black-forest-labs/flux-1-schnell").strip() or "@cf/black-forest-labs/flux-1-schnell"
+try:
+    CLOUDFLARE_IMAGE_TIMEOUT = max(5.0, min(float(os.getenv("CLOUDFLARE_IMAGE_TIMEOUT", "60")), 180.0))
+except (TypeError, ValueError):
+    CLOUDFLARE_IMAGE_TIMEOUT = 60.0
+
+
+def _cloudflare_configured() -> bool:
+    return bool((os.getenv("CLOUDFLARE_ACCOUNT_ID") or "").strip() and (os.getenv("CLOUDFLARE_API_TOKEN") or "").strip())
+
+
+def _call_cloudflare_flux(prompt: str, steps: int = 8) -> bytes:
+    """Generate an image with Cloudflare Workers AI Flux 1 Schnell."""
+    account_id = (os.getenv("CLOUDFLARE_ACCOUNT_ID") or "").strip()
+    api_token = (os.getenv("CLOUDFLARE_API_TOKEN") or "").strip()
+    if not account_id or not api_token:
+        raise RuntimeError("Cloudflare Workers AI is not configured (missing CLOUDFLARE_ACCOUNT_ID/CLOUDFLARE_API_TOKEN).")
+
+    model = (os.getenv("CLOUDFLARE_IMAGE_MODEL") or CLOUDFLARE_FLUX_MODEL).strip() or CLOUDFLARE_FLUX_MODEL
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
+    headers = {
+        "Authorization": f"Bearer {api_token}",
+        "Content-Type": "application/json",
+    }
+    # Flux 1 Schnell on Workers AI accepts {prompt}; extra params can 400.
+    payload = {"prompt": prompt}
+    print(f"[CloudflareImage] request model={model}", flush=True)
+    try:
+        resp = requests.post(url, headers=headers, json=payload, timeout=CLOUDFLARE_IMAGE_TIMEOUT)
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Cloudflare image request failed: {exc}") from exc
+
+    if resp.status_code != 200:
+        detail = ""
+        try:
+            detail = resp.text[:300]
+        except Exception:
+            detail = ""
+        raise RuntimeError(f"Cloudflare image HTTP {resp.status_code}: {detail[:200]}")
+
+    # Flux Schnell returns JSON {result:{image:"<base64>"}, success:true}
+    content_type = (resp.headers.get("content-type") or "").lower()
+    if "application/json" in content_type or (resp.content[:1] in (b"{", b"[")):
+        try:
+            body = resp.json()
+        except Exception as exc:
+            raise RuntimeError(f"Cloudflare image returned invalid JSON: {exc}") from exc
+        result = body.get("result") if isinstance(body, dict) else None
+        b64 = ""
+        if isinstance(result, dict):
+            b64 = str(result.get("image") or result.get("b64_json") or "").strip()
+        elif isinstance(result, str):
+            b64 = result.strip()
+        if not b64:
+            # Some responses nest differently
+            if isinstance(body, dict):
+                b64 = str(body.get("image") or "").strip()
+        if not b64:
+            raise RuntimeError("Cloudflare image response contained no image data.")
+        try:
+            data = base64.b64decode(b64, validate=False)
+        except Exception as exc:
+            raise RuntimeError(f"Cloudflare image base64 decode failed: {exc}") from exc
+        return data
+
+    # Fallback: binary image response
+    data = resp.content or b""
+    if not data:
+        raise RuntimeError("Cloudflare image returned empty response.")
+    return data
+
+
+def generate_cloudflare_image(
+    prompt: str,
+    reference_image: dict | bytes | str | None = None,
+    size=None,
+    mode: str | None = None,
+    steps: int = 8,
+    **_kwargs,
+) -> dict:
+    """Generate an image via Cloudflare Workers AI (Flux 1 Schnell).
+
+    Text-to-image only. Reference-image edits are not supported here; callers
+    should keep the primary HF Comfy Space for identity-preserving edits.
+    """
+    reference_bytes, reference_url, _mime = _reference_parts(reference_image)
+    is_edit = bool(reference_bytes or reference_url) or str(mode or "").strip().lower() in (
+        "i2i", "image_to_image", "image-to-image", "edit", "edit_image"
+    )
+    if is_edit:
+        raise RuntimeError("Cloudflare image fallback supports text-to-image only.")
+
+    resolved_prompt = _sanitize_prompt(prompt)
+    if not resolved_prompt:
+        raise RuntimeError("Prompt is empty after sanitization.")
+
+    data = _call_cloudflare_flux(resolved_prompt, steps=steps)
+    # Cloudflare returns PNG/JPEG bytes depending on model; save as png by default.
+    ext = "png"
+    if data[:3] == b"\xff\xd8\xff":
+        ext = "jpg"
+    elif data[:8] == b"\x89PNG\r\n\x1a\n":
+        ext = "png"
+    image_url = _save_image(data, ext)
+    print(f"[IMAGE] Request Success ? mode=text ? path=cloudflare-flux", flush=True)
+    return {
+        "image_url": image_url,
+        "revised_prompt": _scrub_provider_names(resolved_prompt),
+        "effective_prompt": resolved_prompt,
+        "text": "",
+        "mode": "text_to_image",
+        "provider": "Cloudflare Workers AI",
+    }
+
+
 def generate_comfy_space_image(
     prompt: str,
     reference_image: dict | bytes | str | None = None,
