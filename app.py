@@ -7702,6 +7702,90 @@ def api_studio_run():
     )
 
 
+@app.route("/api/media/presign", methods=["POST"])
+def api_media_presign():
+    """Issue a presigned PUT URL so large media (long videos) can upload
+    directly to Cloudflare R2 without hitting Flask/proxy body size caps.
+
+    Body: {"filename": "...", "content_type": "video/mp4", "media_type": "video"}
+    Returns: {"key": ..., "upload_url": ..., "local_path": ...}
+    The browser uploads raw bytes with PUT, then calls /api/media/ingest.
+    """
+    try:
+        user_id, error = _require_login()
+        if error:
+            return error
+        data = request.get_json(silent=True) or {}
+        filename = str(data.get("filename") or "upload.bin").strip()
+        filename = os.path.basename(filename).replace('"', "").replace("\n", "")[:180] or "upload.bin"
+        media_type = str(data.get("media_type") or "video").strip().lower()
+        if media_type not in ("image", "video", "audio"):
+            media_type = "video"
+        content_type = str(data.get("content_type") or "application/octet-stream").strip()[:120]
+        from core import r2_storage
+        if not r2_storage.available():
+            return jsonify({"status": "error", "message": "Direct upload storage is not configured."}), 503
+        subdir = {"image": "images", "video": "videos", "audio": "audio"}[media_type]
+        key = r2_storage.key_for(user_id, subdir, f"{uuid.uuid4().hex}_{filename}")
+        upload_url = r2_storage.presigned_put_url(key, content_type, expires=3600)
+        local_path = f"/static/media/users/{user_id}/{subdir}/{os.path.basename(key)}"
+        return jsonify({
+            "status": "success",
+            "key": key,
+            "upload_url": upload_url,
+            "local_path": local_path,
+            "content_type": content_type,
+        })
+    except Exception as exc:
+        print(f"[MEDIA] presign failed: {exc}")
+        return jsonify({"status": "error", "message": "Could not prepare direct upload."}), 500
+
+
+@app.route("/api/media/ingest", methods=["POST"])
+def api_media_ingest():
+    """Register an object uploaded through /api/media/presign as normal media."""
+    try:
+        user_id, error = _require_login()
+        if error:
+            return error
+        data = request.get_json(silent=True) or {}
+        key = str(data.get("key") or "").strip()
+        expected_prefix = f"users/{user_id}/"
+        if not key or not key.startswith(expected_prefix):
+            return jsonify({"status": "error", "message": "Invalid upload key."}), 400
+        from core import r2_storage
+        if not r2_storage.available() or not r2_storage.object_exists(key):
+            return jsonify({"status": "error", "message": "Uploaded object was not found."}), 400
+        media = get_media_manager(user_id)
+        filename = os.path.basename(key)
+        subdir = key.split("/")[-2] if "/" in key else "videos"
+        local_path = f"/static/media/users/{user_id}/{subdir}/{filename}"
+        media_type = "image" if subdir == "images" else ("audio" if subdir == "audio" else "video")
+        record = {
+            "media_id": uuid.uuid4().hex,
+            "type": media_type,
+            "prompt": str(data.get("prompt") or ""),
+            "provider": "direct-upload",
+            "local_path": local_path,
+            "r2_key": key,
+            "storage": "r2",
+            "chat_id": str(data.get("chat_id") or ""),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "file_size": int(r2_storage.object_size(key) or 0),
+        }
+        media._save_metadata(record)
+        return jsonify({
+            "status": "success",
+            "media_id": record["media_id"],
+            "r2_key": key,
+            "local_path": local_path,
+            "url": _public_media_url(local_path),
+        })
+    except Exception as exc:
+        print(f"[MEDIA] ingest failed: {exc}")
+        return jsonify({"status": "error", "message": "Could not register uploaded media."}), 500
+
+
 @app.route("/api/media/images", methods=["GET"])
 def api_media_images():
     """List user's images with optional search and pagination."""

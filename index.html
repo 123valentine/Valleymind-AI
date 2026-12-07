@@ -3861,11 +3861,9 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
           <h1 style="color:#00d4ff;font-size:28px;font-weight:900;letter-spacing:0.15em;text-transform:uppercase;font-family:'Space Grotesk',sans-serif;margin-bottom:8px;">Valley Mind-AI</h1>
           <p style="color:#64748b;font-size:11px;text-transform:uppercase;letter-spacing:0.2em;">Quantum v2.4 · Neural Interface Active</p>
         </div>
-        <div style="display:flex;flex-wrap:wrap;gap:10px;justify-content:center;max-width:500px;">
-          <button onclick="quickSend(this)" style="padding:10px 16px;border-radius:12px;border:1px solid rgba(255,255,255,0.1);background:rgba(255,255,255,0.05);color:#cbd5e1;font-size:13px;cursor:pointer;transition:all 0.2s;" onmouseover="this.style.borderColor='rgba(0,212,255,0.4)';this.style.color='#00d4ff';" onmouseout="this.style.borderColor='rgba(255,255,255,0.1)';this.style.color='#cbd5e1';">Who are you?</button>
-          <button onclick="quickSend(this)" style="padding:10px 16px;border-radius:12px;border:1px solid rgba(255,255,255,0.1);background:rgba(255,255,255,0.05);color:#cbd5e1;font-size:13px;cursor:pointer;" onmouseover="this.style.borderColor='rgba(0,212,255,0.4)';this.style.color='#00d4ff';" onmouseout="this.style.borderColor='rgba(255,255,255,0.1)';this.style.color='#cbd5e1';">What can you do?</button>
-          <button onclick="quickSend(this)" style="padding:10px 16px;border-radius:12px;border:1px solid rgba(255,255,255,0.1);background:rgba(255,255,255,0.05);color:#cbd5e1;font-size:13px;cursor:pointer;" onmouseover="this.style.borderColor='rgba(0,212,255,0.4)';this.style.color='#00d4ff';" onmouseout="this.style.borderColor='rgba(255,255,255,0.1)';this.style.color='#cbd5e1';">Tell me something interesting</button>
-          <button onclick="quickSend(this)" style="padding:10px 16px;border-radius:12px;border:1px solid rgba(255,255,255,0.1);background:rgba(255,255,255,0.05);color:#cbd5e1;font-size:13px;cursor:pointer;" onmouseover="this.style.borderColor='rgba(0,212,255,0.4)';this.style.color='#00d4ff';" onmouseout="this.style.borderColor='rgba(255,255,255,0.1)';this.style.color='#cbd5e1';">What do you remember about me?</button>
+        <div id="vmRotatingGreeting" style="display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center;max-width:500px;padding:0 10px;">
+          <div id="vmGreetingLine" style="color:#00d4ff;font-size:18px;font-weight:800;letter-spacing:0.04em;"></div>
+          <div id="vmGreetingPrompt" style="color:#94a3b8;font-size:13px;line-height:1.6;"></div>
         </div>
       </div>
     </div>
@@ -5115,6 +5113,30 @@ function restoreChatDraft(chatId) {
     updateSendButtonDim();
 }
 
+/* Time-of-day greeting for Valentine, with a varied prompt that rotates daily.
+   Replaces the four canned starter buttons on the empty New Chat screen. */
+function vmRenderRotatingGreeting() {
+    try {
+        var hour = new Date().getHours();
+        var greeting = hour < 12 ? "Good morning, Valentine" : (hour < 18 ? "Good afternoon, Valentine" : "Good evening, Valentine");
+        var prompts = [
+            "What would you like to explore together today?",
+            "Ask me anything — I can research, write, generate images and watch videos.",
+            "Tell me what's on your mind and I'll help you move it forward.",
+            "Need a fresh idea, a plan, or a second pair of eyes? Just ask.",
+            "Drop a photo or video and I'll analyze it with you.",
+            "Let's turn a rough thought into something clear and useful.",
+            "What's the one thing you'd like to get done today?"
+        ];
+        var dayIndex = Math.floor(Date.now() / 86400000) % prompts.length;
+        var line = document.getElementById("vmGreetingLine");
+        var prompt = document.getElementById("vmGreetingPrompt");
+        if (line) line.textContent = greeting;
+        if (prompt) prompt.textContent = prompts[dayIndex];
+    } catch (e) {}
+}
+window.vmRenderRotatingGreeting = vmRenderRotatingGreeting;
+
 function upsertLocalSession(session) {
     var normalized = normalizeSession(session);
     if (!normalized.chat_id) return;
@@ -5520,10 +5542,14 @@ function _vmVideoThumbnailDataUrl(att) {
     video.muted = true;
     video.playsInline = true;
     video.preload = "metadata";
-    video.onloadeddata = function() {
+    video.onloadedmetadata = video.onloadeddata = function() {
       try {
-        var target = Math.min(0.1, Math.max(0, (Number(video.duration) || 1) / 4));
-        if (target > 0.01) { video.currentTime = target; } else { draw(); }
+        // Seek past dark intro frames (up to 1s / 15% of duration).
+        var dur = Number(video.duration) || 2;
+        var target = Math.min(1.0, Math.max(0.05, dur * 0.15));
+        if (target > 0.01 && target < (Number.isFinite(dur) ? dur : Infinity)) {
+          video.currentTime = target;
+        } else { draw(); }
       } catch (e) { draw(); }
     };
     video.onseeked = draw;
@@ -5915,6 +5941,7 @@ async function sendVideoForAnalysis(question, opts) {
     var thinking = addThinkingIndicator ? addThinkingIndicator() : null;
     // A hung upload must not leave the card stuck on "Uploading" forever.
     var vctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    window.__vmActiveAbortController = vctl;
     var vtimer = setTimeout(function(){ try { if (vctl) vctl.abort(); } catch(e){} }, 180000);
     var _failVideo = function(msg){
         if (vatt && vmChatAttachments.indexOf(vatt) >= 0) {
@@ -5997,14 +6024,45 @@ function renderComposerChips() {
         im.style.cssText = 'width:100%;height:100%;object-fit:cover;display:block;';
         tile.appendChild(im);
       } else if (a.kind === 'video' && a.previewUrl) {
-        // First-frame preview, muted, no autoplay.
+        // Crisp poster frame: seek past dark intro frames, then draw to canvas.
+        var poster = document.createElement('canvas');
+        poster.width = 160; poster.height = 90;
+        poster.style.cssText = 'width:100%;height:100%;object-fit:cover;display:block;background:#0b1220;';
+        var pctx = poster.getContext && poster.getContext('2d');
+        if (pctx) { pctx.fillStyle = '#0b1220'; pctx.fillRect(0, 0, poster.width, poster.height); }
+        tile.appendChild(poster);
         var vd = document.createElement('video');
-        vd.src = a.previewUrl + '#t=0.1';
+        vd.src = a.previewUrl;
         vd.muted = true; vd.defaultMuted = true; vd.playsInline = true; vd.preload = 'metadata';
         vd.setAttribute('muted', ''); vd.setAttribute('playsinline', '');
-        vd.style.cssText = 'width:100%;height:100%;object-fit:cover;display:block;background:#010810;';
-        vd.onerror = function(){ try { tile.removeChild(vd); } catch(e) {} tile.textContent = '🎬'; };
+        vd.style.cssText = 'display:none;';
+        function drawPoster() {
+          try {
+            if (pctx) pctx.drawImage(vd, 0, 0, poster.width, poster.height);
+          } catch (e) {}
+        }
+        vd.onloadedmetadata = function() {
+          try {
+            var d = Number(vd.duration) || 2;
+            var t = Math.min(1.0, Math.max(0.05, d * 0.15));
+            if (t > 0.01 && t < d) vd.currentTime = t;
+            else drawPoster();
+          } catch (e) { drawPoster(); }
+        };
+        vd.onseeked = drawPoster;
+        vd.onerror = function(){}; // poster background stays visible
         tile.appendChild(vd);
+        // Duration badge MM:SS
+        var dur = document.createElement('div');
+        dur.className = 'vm-composer-video-duration';
+        dur.style.cssText = 'position:absolute;bottom:3px;right:3px;background:rgba(0,0,0,0.72);color:#fff;font-size:9px;padding:1px 4px;border-radius:4px;line-height:1.2;';
+        dur.textContent = '--:--';
+        vd.addEventListener('loadedmetadata', function(){
+          var total = Math.max(0, Math.floor(Number(vd.duration) || 0));
+          var mm = Math.floor(total / 60), ss = total % 60;
+          dur.textContent = String(mm).padStart(2, '0') + ':' + String(ss).padStart(2, '0');
+        });
+        tile.appendChild(dur);
         var play = document.createElement('div');
         play.className = 'vm-composer-play';
         play.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>';
@@ -6196,22 +6254,14 @@ function updateSendButtonDim() {
     if (!input || !sendBtn) return;
     var hasText = !!String(input.value || "").trim();
 
-    // Scan attachments: any non-ready attachment blocks sending visually.
-    // Images/videos that are ready surface via pendingImageData/pendingVideoFile;
-    // documents are ready only when status === 'ready'.
-    var hasReadyAttachment = false;
-    var hasBlockedAttachment = false;
+    // Any queued attachment (image/video/audio/doc) activates Send, including
+    // media-only messages with no typed text.
+    var hasAttachment = false;
     try {
         if (typeof vmChatAttachments !== 'undefined') {
             for (var i = 0; i < vmChatAttachments.length; i++) {
                 var a = vmChatAttachments[i];
-                if (a.status === 'removed') continue;
-                if (a.status === 'ready') {
-                    hasReadyAttachment = true;
-                } else {
-                    // preparing, uploading, processing, retrying, failed
-                    hasBlockedAttachment = true;
-                }
+                if (a && a.status !== 'removed' && a.status !== 'failed') { hasAttachment = true; break; }
             }
         }
     } catch(e) {}
@@ -6220,9 +6270,10 @@ function updateSendButtonDim() {
     var hasVideo = false;
     try { hasVideo = !!(typeof pendingVideoFile !== 'undefined' && pendingVideoFile); } catch(e) {}
 
-    var hasContent = hasText || hasReadyAttachment || hasImage || hasVideo;
+    var hasContent = hasText || hasAttachment || hasImage || hasVideo;
+    sendBtn.disabled = false;
 
-    if (!hasContent || hasBlockedAttachment) {
+    if (!hasContent) {
         sendBtn.style.opacity = "0.4";
         sendBtn.style.cursor = "default";
     } else {
@@ -6438,25 +6489,57 @@ function vmPositionMessageContextMenu(menu, btn) {
     menu.style.zIndex = "1000";
     menu.style.right = "auto";
     menu.style.bottom = "auto";
+    menu.style.left = "auto";
+    menu.style.top = "auto";
     menu.style.maxWidth = "calc(100vw - 24px)";
-    var rect = (btn && btn.getBoundingClientRect) ? btn.getBoundingClientRect() : null;
-    if (rect && (rect.width || rect.height)) {
-        try { positionMenuAbove("messageContextMenu", btn); return; } catch (e) {}
-    }
-    var mh = menu.offsetHeight || 240;
-    var mw = menu.offsetWidth || 190;
+
     var vv = window.visualViewport || null;
     var viewTop = (vv && typeof vv.offsetTop === "number") ? vv.offsetTop : 0;
-    var vh = (vv && vv.height) ? vv.height : window.innerHeight || 800;
-    var vw = (vv && vv.width) ? vv.width : window.innerWidth || 1024;
-    var r = rect || { left: vw - mw - 20, top: vh - 110, height: 32 };
-    var left = Math.max(8, Math.min(r.left, vw - mw - 8));
-    var top = r.top - mh - 8;
-    if (top < viewTop + 8) top = Math.min(r.top + (r.height || 32) + 8, vh - mh - 8);
-    top = Math.max(viewTop + 8, Math.min(top, vh - mh - 8));
+    var vh = (vv && vv.height) ? vv.height : (window.innerHeight || 800);
+    var vw = (vv && vv.width) ? vv.width : (window.innerWidth || 360);
+    var margin = 12;
+
+    // Resolve trigger rect. If missing/zero, try the active message's button.
+    var rect = (btn && btn.getBoundingClientRect) ? btn.getBoundingClientRect() : null;
+    if (!rect || (!(rect.width || rect.height) && !rect.left && !rect.top)) {
+        try {
+            var activeWrap = menu._sourceWrap || (menu.dataset.activeMsgIndex != null
+                ? document.querySelector('.message-options-btn[data-msg-index="' + menu.dataset.activeMsgIndex + '"]')
+                : null);
+            var altBtn = activeWrap && activeWrap.getBoundingClientRect ? activeWrap
+                : (activeWrap && activeWrap.querySelector ? activeWrap.querySelector('.message-options-btn') : null);
+            if (altBtn && altBtn.getBoundingClientRect) rect = altBtn.getBoundingClientRect();
+        } catch (e) {}
+    }
+
+    // Make measurable before reading dimensions.
+    var mh = menu.offsetHeight || 240;
+    var mw = menu.offsetWidth || 200;
+    mh = Math.min(mh, Math.max(120, vh - margin * 2));
+
+    var left, top;
+    if (rect && (rect.width || rect.height || rect.left || rect.top)) {
+        // Prefer above the button, aligned to its right edge; clamp inside viewport.
+        left = rect.right - mw;
+        if (left + mw > vw - margin) left = vw - mw - margin;
+        if (left < margin) left = margin;
+        top = rect.top - mh - 8;
+        if (top < viewTop + margin) {
+            // Not enough room above: place below the button.
+            top = rect.bottom + 8;
+        }
+        if (top + mh > viewTop + vh - margin) top = viewTop + vh - mh - margin;
+        if (top < viewTop + margin) top = viewTop + margin;
+    } else {
+        // Safe fallback: bottom-right inside viewport (never 0,0).
+        left = Math.max(margin, vw - mw - margin);
+        top = Math.max(viewTop + margin, viewTop + vh - mh - margin);
+    }
+
     menu.style.left = Math.round(left) + "px";
     menu.style.top = Math.round(top) + "px";
-    menu.style.maxHeight = Math.max(120, vh - 16) + "px";
+    menu.style.right = "auto";
+    menu.style.maxHeight = Math.max(120, Math.floor(vh - margin * 2)) + "px";
     menu.style.overflowY = "auto";
 }
 
@@ -6469,6 +6552,12 @@ function toggleMessageContextMenu(e, msgIndex) {
     var rawTrigger = (e && e.currentTarget && e.currentTarget.getBoundingClientRect)
         ? e.currentTarget
         : ((e && e.target && e.target.closest) ? e.target.closest(".message-options-btn") : null);
+    // Guard against a zero-rect trigger: resolve the actual button in the bubble.
+    if (!rawTrigger || !rawTrigger.getBoundingClientRect ||
+        ((!rawTrigger.getBoundingClientRect().width && !rawTrigger.getBoundingClientRect().height) && sourceWrap)) {
+        var fallbackBtn = sourceWrap && sourceWrap.querySelector ? sourceWrap.querySelector(".message-options-btn") : null;
+        if (fallbackBtn) rawTrigger = fallbackBtn;
+    }
     var isSame = menu.dataset.activeMsgIndex == msgIndex && menu.classList.contains("open");
     closeMessageContextMenu();
 
@@ -6534,6 +6623,7 @@ function closeMessageContextMenu() {
     const menu = document.getElementById("messageContextMenu");
     if (!menu) return;
     menu.classList.remove("open");
+    menu.style.display = "none";
     menu.style.top = "";
     menu.style.left = "";
     menu.style.right = "";
@@ -6672,8 +6762,28 @@ function reportResponseIssue(text, kind) {
 function showResponseDetails(wrap) {
     var persona = (typeof currentPersona !== "undefined" && currentPersona) ? currentPersona : "assistant";
     var chars = 0;
-    if (wrap) { var b = wrap.querySelector(".bubble"); chars = b ? b.textContent.trim().length : 0; }
-    _vmToast("Assistant: " + persona + " · " + chars + " chars · Engine: ValleyMind AI");
+    if (wrap) { var b = wrap.querySelector(".bubble"); chars = b ? (b.innerText || b.textContent || "").trim().length : 0; }
+    var provider = "";
+    var model = "";
+    try {
+        if (wrap && wrap.dataset) {
+            provider = wrap.dataset.provider || "";
+            model = wrap.dataset.model || "";
+        }
+        // Fall back to last known stream meta for the most recent response.
+        if ((!provider && !model) && window._vmLastResponseMeta) {
+            provider = provider || window._vmLastResponseMeta.provider || "";
+            model = model || window._vmLastResponseMeta.model || "";
+        }
+    } catch (e) {}
+    var parts = ["Assistant: " + persona, chars + " chars"];
+    if (provider || model) {
+        parts.push("Provider: " + (provider || "unknown"));
+        parts.push("Model: " + (model || "unknown"));
+    } else {
+        parts.push("Engine: ValleyMind AI");
+    }
+    _vmToast(parts.join(" · "));
 }
 
 // Re-run the original prompt and regenerate ONLY that AI reply (no duplicate user message).
@@ -8647,6 +8757,7 @@ function clearVisibleMessages() {
         if (child.id !== "welcome") child.remove();
     });
     if (welcome) welcome.style.display = "flex";
+    if (typeof vmRenderRotatingGreeting === 'function') vmRenderRotatingGreeting();
 }
 
 function renderChatHistory(messages) {
@@ -9075,9 +9186,17 @@ function openActionDropdown(event, chatId, currentTitle) {
 
     const dropdown = document.createElement("div");
     dropdown.id = "active-hist-menu";
-    dropdown.style.cssText = "position:fixed;background:#0f172a;border:1px solid rgba(255,255,255,0.1);border-radius:8px;padding:4px;z-index:99999;box-shadow:0 10px 15px -3px rgba(0,0,0,0.5);width:140px;";
-    dropdown.style.top = event.clientY + "px";
-    dropdown.style.left = event.clientX + "px";
+    dropdown.style.cssText = "position:fixed;background:#0f172a;border:1px solid rgba(255,255,255,0.1);border-radius:10px;padding:4px;z-index:99999;box-shadow:0 10px 15px -3px rgba(0,0,0,0.5);width:170px;max-width:calc(100vw - 24px);";
+    // Anchor inside the visible viewport; never clip off the right edge.
+    var vw = window.innerWidth || 360;
+    var vh = window.innerHeight || 640;
+    var mw = Math.min(170, vw - 24);
+    var estimatedH = 7 * 38 + 8;
+    var x = Math.max(12, Math.min(Number(event.clientX || 0), vw - mw - 12));
+    var y = Math.max(12, Math.min(Number(event.clientY || 0), vh - Math.min(estimatedH, vh - 24) - 12));
+    dropdown.style.top = Math.round(y) + "px";
+    dropdown.style.left = "auto";
+    dropdown.style.right = Math.max(12, vw - x - mw) + "px";
 
     const createOption = (label, color, onClickAction) => {
         const opt = document.createElement("div");
@@ -9113,6 +9232,54 @@ function openActionDropdown(event, chatId, currentTitle) {
         if (typeof renderSessionList === "function") renderSessionList();
     }));
 
+    dropdown.appendChild(createOption("Export Chat", "#cbd5e1", function() {
+        try {
+            var lines = (messageStore || []).map(function(m) {
+                return "## " + (m && m.role === "user" ? "You" : "ValleyMind") + "\n\n" + (m && m.content ? m.content : "");
+            }).join("\n\n---\n\n");
+            var blob = new Blob(["# ValleyMind Chat\n\n" + lines], {type: "text/markdown"});
+            var a = document.createElement("a");
+            a.href = URL.createObjectURL(blob);
+            a.download = "valleymind-chat-" + String(chatId).slice(0, 8) + ".md";
+            document.body.appendChild(a); a.click(); a.remove();
+            setTimeout(function(){ URL.revokeObjectURL(a.href); }, 2000);
+        } catch (e) {}
+    }));
+
+    dropdown.appendChild(createOption("Duplicate Thread", "#cbd5e1", async function() {
+        try {
+            var res = await apiFetch("/chat/sessions", {
+                method: "POST", credentials: "include",
+                headers: authHeaders({ "Content-Type": "application/json" }),
+                body: JSON.stringify({ title: String(currentTitle || "Chat") + " (copy)" })
+            });
+            if (res.ok) {
+                var d = await res.json();
+                var newId = d && d.session && d.session.chat_id;
+                if (newId && (messageStore || []).length) {
+                    await apiFetch("/chat/messages/bulk", {
+                        method: "POST", credentials: "include",
+                        headers: authHeaders({ "Content-Type": "application/json" }),
+                        body: JSON.stringify({ chat_id: newId, messages: messageStore })
+                    }).catch(function(){});
+                }
+                if (typeof loadSessions === "function") await loadSessions();
+            }
+        } catch (e) {}
+    }));
+
+    dropdown.appendChild(createOption("Clear Messages", "#fbbf24", async function() {
+        if (!confirm("Clear all messages in this thread?")) return;
+        try {
+            await apiFetch("/chat/sessions/" + encodeURIComponent(chatId) + "/clear", {
+                method: "POST", credentials: "include", headers: authHeaders()
+            }).catch(function(){});
+            messageStore.length = 0;
+            if (typeof clearVisibleMessages === "function") clearVisibleMessages();
+            if (typeof _vmToast === "function") _vmToast("Messages cleared.");
+        } catch (e) {}
+    }));
+
     dropdown.appendChild(createOption("Delete Session", "#f43f5e", async function() {
         if (confirm("Are you certain you want to destroy this chat log entry?")) {
             var res = await apiFetch("/chat/sessions/" + encodeURIComponent(chatId), {
@@ -9135,12 +9302,22 @@ function openActionDropdown(event, chatId, currentTitle) {
 
     document.body.appendChild(dropdown);
 
+    function _closeActionDropdown(ev) {
+        if (ev && ev.target && dropdown.contains(ev.target)) return;
+        dropdown.style.display = "none";
+        dropdown.remove();
+        document.removeEventListener("pointerdown", _closeActionDropdown, true);
+        document.removeEventListener("click", _closeActionDropdown, true);
+        document.removeEventListener("keydown", _closeActionDropdownKey, true);
+    }
+    function _closeActionDropdownKey(ev) {
+        if (ev && (ev.key === "Escape" || ev.key === "Esc")) _closeActionDropdown(null);
+    }
     setTimeout(function() {
-        document.addEventListener("click", function closeMenu() {
-            dropdown.remove();
-            document.removeEventListener("click", closeMenu);
-        }, { once: true });
-    }, 50);
+        document.addEventListener("pointerdown", _closeActionDropdown, true);
+        document.addEventListener("click", _closeActionDropdown, true);
+        document.addEventListener("keydown", _closeActionDropdownKey, true);
+    }, 30);
 }
 
 function addThinkingIndicator() {
@@ -15163,6 +15340,14 @@ window.send = async function () {
         stopListening();
     }
     var text = String(_vmSendOpts.message || _vmSendOpts.displayMessage || input.value || "").trim();
+    // Media-only messages: never send an empty prompt. Supply a clean analysis
+    // request so the model always has an instruction, even for 1..N videos/images.
+    var _vmQueuedAtts = (typeof vmChatAttachments !== 'undefined')
+        ? vmChatAttachments.filter(function(a){ return a && a.status !== 'removed' && a.status !== 'failed'; })
+        : [];
+    if (!text && _vmQueuedAtts.length) {
+        text = "Analyze the attached media and describe what you see.";
+    }
     // Bug 2 fix: tracks whether the user's bubble is already in the thread.
     // Once it is, an error must never dump the prompt back into the composer.
     var _vmUserMessageAppended = false;
@@ -15174,7 +15359,11 @@ window.send = async function () {
 
     // Abort any previous in-flight request (should not normally happen).
     if (_sendAbortController) { try { _sendAbortController.abort(); } catch (e) {} }
+    if (window.__vmActiveAbortController && window.__vmActiveAbortController !== _sendAbortController) {
+        try { window.__vmActiveAbortController.abort(); } catch (e) {}
+    }
     _sendAbortController = new AbortController();
+    window.__vmActiveAbortController = _sendAbortController;
     _sendAborted = false;
     _sendOriginalText = text;
     // Reset pending assistant response tracking for this new stream
@@ -16595,8 +16784,25 @@ window.cancelSend = function () {
         // Deactivate the attempt token so any frames already in flight are
         // dropped even if the abort arrives too late to stop the fetch.
         if (window._vmActiveTurnGuard) window._vmActiveTurnGuard.active = false;
-        if (_sendAbortController) { try { _sendAbortController.abort(); } catch (e) {} }
+        if (window.__vmActiveAbortController) { try { window.__vmActiveAbortController.abort(); } catch (e) {} }
+        if (_sendAbortController && _sendAbortController !== window.__vmActiveAbortController) {
+            try { _sendAbortController.abort(); } catch (e) {}
+        }
         _sendAbortController = null;
+        window.__vmActiveAbortController = null;
+
+        // Remove any active thinking indicator immediately (chat or media QA).
+        try {
+            document.querySelectorAll('.vm-thinking-indicator, .thinking-indicator').forEach(function(n){
+                try { n.remove(); } catch(e){}
+            });
+        } catch (e) {}
+        if (window.__vmPreThinking && typeof removeThinkingIndicator === 'function') {
+            try { removeThinkingIndicator(window.__vmPreThinking); } catch (e) {}
+            window.__vmPreThinking = null;
+        }
+        if (typeof vmResetComposerAfterTurn === 'function') { try { vmResetComposerAfterTurn(); } catch (e) {} }
+        if (typeof setInputPlaceholder === 'function') { try { setInputPlaceholder('idle'); } catch (e) {} }
 
         // Restore send button icon.
         var sendBtn = document.getElementById("sendBtn");

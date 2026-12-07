@@ -140,6 +140,20 @@ def presigned_url(key: str, expires: int = 3600) -> str:
         "get_object", Params={"Bucket": bucket(), "Key": key}, ExpiresIn=int(expires))
 
 
+def presigned_put_url(key: str, content_type: str = "application/octet-stream", expires: int = 3600) -> str:
+    """A short-lived PUT URL for direct browser uploads.
+
+    Large videos (up to ~1 hour / several hundred MB) must not travel through
+    Flask's small request body caps. The browser PUTs the raw File straight to
+    R2 using this URL, then tells the app where the object landed.
+    """
+    return client().generate_presigned_url(
+        "put_object",
+        Params={"Bucket": bucket(), "Key": key, "ContentType": content_type or "application/octet-stream"},
+        ExpiresIn=int(expires),
+    )
+
+
 def delete_object(key: str) -> None:
     client().delete_object(Bucket=bucket(), Key=key)
 

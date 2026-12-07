@@ -1299,11 +1299,43 @@ class VisionService:
             with open(src, "wb") as f:
                 f.write(raw)
             out_pat = os.path.join(tmpdir, "frame_%02d.jpg")
-            cmd = [ffmpeg, "-y", "-i", src, "-vf", "fps=1,scale='min(1024,iw)':-2", "-frames:v", str(max_frames), out_pat]
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
-            if proc.returncode != 0:
-                cmd2 = [ffmpeg, "-y", "-i", src, "-frames:v", str(max_frames), out_pat]
-                subprocess.run(cmd2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            # Sample EVENLY across the full duration (up to ~1 hour), never just
+            # the first N frames. ffprobe gives duration; ffmpeg seeks each stamp.
+            duration = 0.0
+            try:
+                ffprobe = shutil.which("ffprobe")
+                if ffprobe:
+                    p = subprocess.run(
+                        [ffprobe, "-v", "error", "-show_entries", "format=duration",
+                         "-of", "default=noprint_wrappers=1:nokey=1", src],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+                    )
+                    duration = float((p.stdout or b"").decode("utf-8", "ignore").strip() or 0)
+            except Exception:
+                duration = 0.0
+
+            made = False
+            if duration > 0:
+                stamps = [duration * (i + 1) / (max_frames + 1) for i in range(max_frames)]
+                for idx, ts in enumerate(stamps, 1):
+                    one = os.path.join(tmpdir, f"frame_{idx:02d}.jpg")
+                    try:
+                        subprocess.run(
+                            [ffmpeg, "-y", "-ss", f"{ts:.2f}", "-i", src,
+                             "-frames:v", "1", "-vf", "scale='min(1024,iw)':-2",
+                             "-q:v", "3", one],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45,
+                        )
+                        if os.path.exists(one) and os.path.getsize(one) > 0:
+                            made = True
+                    except Exception:
+                        continue
+            if not made:
+                cmd = [ffmpeg, "-y", "-i", src, "-vf", "fps=1,scale='min(1024,iw)':-2", "-frames:v", str(max_frames), out_pat]
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+                if proc.returncode != 0:
+                    cmd2 = [ffmpeg, "-y", "-i", src, "-frames:v", str(max_frames), out_pat]
+                    subprocess.run(cmd2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
             frames = []
             for p in sorted(glob.glob(os.path.join(tmpdir, "frame_*.jpg")))[:max_frames]:
                 try:
