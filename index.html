@@ -3824,13 +3824,25 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
 </div>
 
 <!-- HEADER -->
-<header class="fixed top-0 right-0 z-40 bg-slate-950/40 backdrop-blur-[30px] border-b border-white/10 flex justify-between items-center px-8 h-16 shadow-[0_4px_20px_rgba(0,0,0,0.3)]" id="topHeader" style="left:280px;display:none;">
-  <div class="flex items-center gap-4 flex-1">
+<header class="fixed top-0 right-0 z-40 bg-slate-950/40 backdrop-blur-[30px] flex justify-between items-center px-8 h-16" id="topHeader" style="left:280px;display:none;">
+  <div class="flex items-center gap-4 flex-1 min-w-0">
     <button class="mobile-toggle hidden text-slate-400 hover:text-cyan-400 mr-2" onclick="toggleSidebar()">
       <span class="material-icons">menu</span>
     </button>
-    <span class="material-icons text-slate-500">search</span>
-    <span class="text-slate-500 font-label-caps text-xs tracking-widest uppercase">Search global consciousness...</span>
+  </div>
+  <div class="flex items-center gap-2 ml-auto">
+    <button type="button" id="headerNewChatBtn" onclick="newChat()" title="New chat" aria-label="New chat"
+      style="width:36px;height:36px;border-radius:10px;border:none;background:transparent;color:#94a3b8;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:all 0.18s;"
+      onmouseover="this.style.color='#00d4ff';this.style.background='rgba(0,212,255,0.08)';"
+      onmouseout="this.style.color='#94a3b8';this.style.background='transparent';">
+      <i data-lucide="square-pen" style="width:20px;height:20px;"></i>
+    </button>
+    <button type="button" id="headerThreadMenuBtn" onclick="vmOpenActiveThreadMenu(event)" title="Thread options" aria-label="Thread options"
+      style="width:36px;height:36px;border-radius:10px;border:none;background:transparent;color:#94a3b8;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:all 0.18s;"
+      onmouseover="this.style.color='#00d4ff';this.style.background='rgba(0,212,255,0.08)';"
+      onmouseout="this.style.color='#94a3b8';this.style.background='transparent';">
+      <i data-lucide="more-vertical" style="width:20px;height:20px;"></i>
+    </button>
   </div>
 </header>
 
@@ -3859,7 +3871,7 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
     </div>
 
     <!-- INPUT BAR -->
-    <div class="chat-composer-bar" style="padding:12px 24px 12px;background:linear-gradient(180deg, rgba(5,14,24,0.35), rgba(5,14,24,0.92));box-shadow:0 -24px 50px rgba(0,0,0,0.35);">
+    <div class="chat-composer-bar" style="padding:12px 24px 12px;background:transparent;border-top:none;box-shadow:none;">
       <div style="max-width:1100px;margin:0 auto;">
 
         <!-- HIDDEN FILE INPUTS -->
@@ -5997,23 +6009,8 @@ function renderComposerChips() {
         play.className = 'vm-composer-play';
         play.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>';
         tile.appendChild(play);
-        // One-tap entry point: full AutoCut with no extra typing or chat turn.
-        if (a.status === 'ready' && a.file) {
-          var autoBtn = document.createElement('button');
-          autoBtn.type = 'button';
-          autoBtn.className = 'vm-composer-auto-edit';
-          autoBtn.title = 'Auto Edit';
-          autoBtn.textContent = 'Auto Edit';
-          autoBtn.onclick = function(ev){
-            ev.stopPropagation();
-            if (typeof vmAutoEditAttachment === 'function') {
-              vmAutoEditAttachment(a.id).catch(function(err){
-                console.warn('[VMChatEdit] one-tap edit failed', err && err.message ? err.message : err);
-              });
-            }
-          };
-          tile.appendChild(autoBtn);
-        }
+        // Video attachments default to Vision QA on send. AutoCut is triggered
+        // only when the user explicitly types an edit request in the composer.
       } else if (a.kind === 'document') {
         var ext = (a.name || '').split('.').pop().toUpperCase() || 'FILE';
         tile.innerHTML = '<div class="vm-composer-attach-doc">' +
@@ -6410,6 +6407,8 @@ document.addEventListener("keydown", function (e) {
 });
 
 var _vmMsgCtxScrollHandler = null;
+var _vmMsgCtxOutsideHandler = null;
+var _vmMsgCtxKeyHandler = null;
 function _vmMsgCtxRemoveListeners() {
     if (_vmMsgCtxScrollHandler) {
         document.removeEventListener("scroll", _vmMsgCtxScrollHandler, true);
@@ -6417,6 +6416,15 @@ function _vmMsgCtxRemoveListeners() {
         var messages = document.getElementById("messages");
         if (messages) messages.removeEventListener("scroll", _vmMsgCtxScrollHandler, true);
         _vmMsgCtxScrollHandler = null;
+    }
+    if (_vmMsgCtxOutsideHandler) {
+        document.removeEventListener("pointerdown", _vmMsgCtxOutsideHandler, true);
+        document.removeEventListener("click", _vmMsgCtxOutsideHandler, true);
+        _vmMsgCtxOutsideHandler = null;
+    }
+    if (_vmMsgCtxKeyHandler) {
+        document.removeEventListener("keydown", _vmMsgCtxKeyHandler, true);
+        _vmMsgCtxKeyHandler = null;
     }
 }
 
@@ -6499,6 +6507,27 @@ function toggleMessageContextMenu(e, msgIndex) {
     if (messagesEl) messagesEl.addEventListener("scroll", _vmMsgCtxScrollHandler, true);
     document.addEventListener("scroll", _vmMsgCtxScrollHandler, true);
     window.addEventListener("scroll", _vmMsgCtxScrollHandler, true);
+
+    // Close when tapping/clicking anywhere outside the menu or its trigger.
+    _vmMsgCtxOutsideHandler = function(ev) {
+        try {
+            var m = document.getElementById("messageContextMenu");
+            if (!m || !m.classList.contains("open")) return;
+            var t = ev && ev.target;
+            if (t && m.contains(t)) return;
+            if (t && t.closest && t.closest(".message-options-btn")) return;
+            closeMessageContextMenu();
+        } catch (err) {}
+    };
+    document.addEventListener("pointerdown", _vmMsgCtxOutsideHandler, true);
+    document.addEventListener("click", _vmMsgCtxOutsideHandler, true);
+
+    _vmMsgCtxKeyHandler = function(ev) {
+        if (ev && (ev.key === "Escape" || ev.key === "Esc")) {
+            closeMessageContextMenu();
+        }
+    };
+    document.addEventListener("keydown", _vmMsgCtxKeyHandler, true);
 }
 
 function closeMessageContextMenu() {
@@ -9019,6 +9048,25 @@ async function deleteSession(chatId) {
     } catch (err) {
         console.warn("Failed to delete session.", err);
     }
+}
+
+function vmOpenActiveThreadMenu(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    var chatId = currentChatId || (typeof getLastChatId === 'function' ? getLastChatId() : '') || '';
+    if (!chatId) {
+        // No active thread: offer to start a new one.
+        try { newChat(); } catch (e) {}
+        return;
+    }
+    var title = 'Current chat';
+    try {
+        if (Array.isArray(chatSessions)) {
+            var s = chatSessions.find(function(x){ return x && x.chat_id === chatId; });
+            if (s && s.title) title = s.title;
+        }
+    } catch (e) {}
+    openActionDropdown(event, chatId, title);
 }
 
 function openActionDropdown(event, chatId, currentTitle) {
@@ -13924,9 +13972,9 @@ function vmMountMediaSlotVortex(mediaType, onMounted) {
     return { wrapper: wrapper, slot: slot };
 }
 
-function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant) {
-    // History replay calls this with instant=true: no skeleton to remove and
-    // no artificial wait, so a restored image appears exactly once.
+function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant, onRendered) {
+    // Render immediately so the finished image appears without an artificial gap.
+    // (The vortex/skeleton handles the "in progress" state while generating.)
     if (!instant) removeImageGenSkeleton();
 
     // Dedup: streaming + session sync/reload can try to render the same image twice.
@@ -13940,120 +13988,118 @@ function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant) {
         }
     }
 
-    var elapsed = Date.now() - _imgGenStartTime;
-    var minWait = 8000;
-    var remaining = instant ? 0 : Math.max(0, minWait - elapsed);
+    var wrapper = document.createElement("div");
+    wrapper.className = "assistant-message";
 
-    setTimeout(function () {
-        var wrapper = document.createElement("div");
-        wrapper.className = "assistant-message";
+    var card = document.createElement("div");
+    card.className = "vm-media-result-frame vm-final-media-card";
 
-        var card = document.createElement("div");
-        card.className = "vm-media-result-frame vm-final-media-card";
+    // Image fills the full-bleed curved square frame (no white strip).
+    var imgWrap = document.createElement("div");
+    imgWrap.className = "card-image-wrap";
+    imgWrap.style.cssText = "width:100%;height:100%;position:relative;";
+    var img = document.createElement("img");
+    img.className = "card-image";
+    img.src = imageUrl;
+    img.alt = "Generated image";
+    img.loading = "lazy";
+    img.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;border-radius:18px;margin:0;";
+    img.onclick = function () { openImageViewer(imageUrl); };
+    img.onerror = function () { this.style.display = "none"; };
+    imgWrap.appendChild(img);
+    card.appendChild(imgWrap);
 
-        // Image fills the full-bleed curved square frame (no white strip).
-        var imgWrap = document.createElement("div");
-        imgWrap.className = "card-image-wrap";
-        imgWrap.style.cssText = "width:100%;height:100%;position:relative;";
-        var img = document.createElement("img");
-        img.className = "card-image";
-        img.src = imageUrl;
-        img.alt = "Generated image";
-        img.loading = "lazy";
-        img.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;border-radius:18px;margin:0;";
-        img.onclick = function () { openImageViewer(imageUrl); };
-        img.onerror = function () { this.style.display = "none"; };
-        imgWrap.appendChild(img);
-        card.appendChild(imgWrap);
+    // Regenerate / Download buttons inside the bottom-right of the card.
+    var btnRow = document.createElement("div");
+    btnRow.className = "vm-media-card-actions vm-media-overlay-actions";
 
-        // Regenerate / Download buttons inside the bottom-right of the card.
-        var btnRow = document.createElement("div");
-        btnRow.className = "vm-media-card-actions vm-media-overlay-actions";
+    var dlBtn = document.createElement("button");
+    dlBtn.type = "button";
+    dlBtn.className = "btn-download vm-icon-download vm-media-action-btn vm-download-btn";
+    dlBtn.setAttribute("data-download-url", imageUrl);
+    dlBtn.setAttribute("data-download-name", "valleymind_image.png");
+    dlBtn.setAttribute("title", "Download");
+    dlBtn.setAttribute("aria-label", "Download");
+    dlBtn.innerHTML = VMDownloadIconSvg();
+    dlBtn.onclick = function (e) { e.stopPropagation(); };
+    btnRow.appendChild(dlBtn);
 
-        var dlBtn = document.createElement("button");
-        dlBtn.type = "button";
-        dlBtn.className = "btn-download vm-icon-download vm-media-action-btn vm-download-btn";
-        dlBtn.setAttribute("data-download-url", imageUrl);
-        dlBtn.setAttribute("data-download-name", "valleymind_image.png");
-        dlBtn.setAttribute("title", "Download");
-        dlBtn.setAttribute("aria-label", "Download");
-        dlBtn.innerHTML = VMDownloadIconSvg();
-        dlBtn.onclick = function (e) { e.stopPropagation(); };
-        btnRow.appendChild(dlBtn);
+    var editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "btn-regenerate vm-media-action-btn vm-regenerate-btn";
+    editBtn.setAttribute("title", "Regenerate");
+    editBtn.setAttribute("aria-label", "Regenerate");
+    editBtn.innerHTML = typeof window.VMRegenerateIconSvg === "function"
+        ? window.VMRegenerateIconSvg()
+        : '<svg class="vm-regenerate-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 11-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';
+    editBtn.onclick = function () {
+        /* Regenerate: mount the curved vortex card inside a media slot and
+           re-run the original prompt. */
+        vmMountMediaSlotVortex("image", function () {
+            try { window.send({message: prompt || "", displayMessage: prompt || ""}); } catch (e) {}
+        });
+    };
+    btnRow.appendChild(editBtn);
+    card.appendChild(btnRow);
 
-        var editBtn = document.createElement("button");
-        editBtn.type = "button";
-        editBtn.className = "btn-regenerate vm-media-action-btn vm-regenerate-btn";
-        editBtn.setAttribute("title", "Regenerate");
-        editBtn.setAttribute("aria-label", "Regenerate");
-        editBtn.innerHTML = typeof window.VMRegenerateIconSvg === "function"
-            ? window.VMRegenerateIconSvg()
-            : '<svg class="vm-regenerate-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 11-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';
-        editBtn.onclick = function () {
-            /* Regenerate: mount the curved vortex card inside a media slot and
-               re-run the original prompt. */
-            vmMountMediaSlotVortex("image", function () {
-                try { window.send({message: prompt || "", displayMessage: prompt || ""}); } catch (e) {}
-            });
-        };
-        btnRow.appendChild(editBtn);
-        card.appendChild(btnRow);
+    // Edit area (toggled by Regenerate) lives just below the card.
+    var editArea = document.createElement("div");
+    editArea.className = "card-edit-area";
+    editArea.style.display = "none";
+    editArea.style.cssText = "margin-top:10px;padding:10px;border-radius:12px;background:rgba(15,23,42,0.6);border:1px solid rgba(255,255,255,0.06);";
 
-        // Edit area (toggled by Regenerate) lives just below the card.
-        var editArea = document.createElement("div");
-        editArea.className = "card-edit-area";
+    var editInput = document.createElement("textarea");
+    editInput.className = "edit-prompt-input";
+    editInput.rows = 2;
+    editInput.value = prompt || "";
+    editArea.appendChild(editInput);
+
+    var editActions = document.createElement("div");
+    editActions.className = "edit-actions";
+    editActions.style.cssText = "margin-top:8px;display:flex;gap:8px;";
+
+    var genBtn = document.createElement("button");
+    genBtn.className = "btn-edit-gen";
+    genBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> Regenerate';
+    genBtn.onclick = function () {
+        var newPrompt = editInput.value.trim();
+        if (!newPrompt) return;
+        genBtn.disabled = true;
+        genBtn.textContent = "Generating...";
+        removeImageGenSkeleton();
+        _imgGenStartTime = Date.now();
+        showImageGenSkeleton();
+        var input = document.getElementById("chatInput");
+        if (input) { input.value = newPrompt; sendMessage(); }
+        wrapper.remove();
+    };
+    editActions.appendChild(genBtn);
+
+    var cancelBtn = document.createElement("button");
+    cancelBtn.className = "btn-edit-cancel";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.onclick = function () {
+        card.classList.remove("editing");
         editArea.style.display = "none";
-        editArea.style.cssText = "margin-top:10px;padding:10px;border-radius:12px;background:rgba(15,23,42,0.6);border:1px solid rgba(255,255,255,0.06);";
+    };
+    editActions.appendChild(cancelBtn);
 
-        var editInput = document.createElement("textarea");
-        editInput.className = "edit-prompt-input";
-        editInput.rows = 2;
-        editInput.value = prompt || "";
-        editArea.appendChild(editInput);
+    editArea.appendChild(editActions);
 
-        var editActions = document.createElement("div");
-        editActions.className = "edit-actions";
-        editActions.style.cssText = "margin-top:8px;display:flex;gap:8px;";
+    wrapper.appendChild(card);
+    wrapper.appendChild(editArea);
 
-        var genBtn = document.createElement("button");
-        genBtn.className = "btn-edit-gen";
-        genBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> Regenerate';
-        genBtn.onclick = function () {
-            var newPrompt = editInput.value.trim();
-            if (!newPrompt) return;
-            genBtn.disabled = true;
-            genBtn.textContent = "Generating...";
-            removeImageGenSkeleton();
-            _imgGenStartTime = Date.now();
-            showImageGenSkeleton();
-            var input = document.getElementById("chatInput");
-            if (input) { input.value = newPrompt; sendMessage(); }
-            wrapper.remove();
-        };
-        editActions.appendChild(genBtn);
+    var container = document.getElementById("messages");
+    container.appendChild(wrapper);
+    container.scrollTop = container.scrollHeight;
+    if (typeof vmScrollToFinishedCard === "function") vmScrollToFinishedCard(wrapper);
 
-        var cancelBtn = document.createElement("button");
-        cancelBtn.className = "btn-edit-cancel";
-        cancelBtn.textContent = "Cancel";
-        cancelBtn.onclick = function () {
-            card.classList.remove("editing");
-            editArea.style.display = "none";
-        };
-        editActions.appendChild(cancelBtn);
-
-        editArea.appendChild(editActions);
-
-        wrapper.appendChild(card);
-        wrapper.appendChild(editArea);
-
-        var container = document.getElementById("messages");
-        container.appendChild(wrapper);
-        container.scrollTop = container.scrollHeight;
-        if (typeof vmScrollToFinishedCard === "function") vmScrollToFinishedCard(wrapper);
-
-        if (typeof lucide !== "undefined") lucide.createIcons();
-        if (typeof window.applyIconFallback === "function") window.applyIconFallback();
-    }, remaining);
+    if (typeof lucide !== "undefined") lucide.createIcons();
+    if (typeof window.applyIconFallback === "function") window.applyIconFallback();
+    if (typeof onRendered === "function") {
+        try { onRendered(wrapper, card); } catch (e) { console.warn("[IMAGE] onRendered failed", e); }
+    }
+    return wrapper;
 }
 
 /* Fetch the current user's stored preferences for frontend personalisation.
@@ -15225,7 +15271,17 @@ window.send = async function () {
     // block the others, and successful analyses are preserved.
     var _vmVisionQuestion = text || "";
 
-    var _vmSkipVisionForEdit = !!(_vmEditPlan && (_vmEditPlan.active || _vmEditPlan.photoEdit));
+    // Default: video attachments go to Vision QA. Only skip vision when the user
+    // explicitly requested an edit (shouldRun) or a photo edit is intended.
+    var _vmSkipVisionForEdit = !!(_vmEditPlan && (_vmEditPlan.shouldRun || _vmEditPlan.photoEdit));
+    // If a video was attached but no explicit edit was requested, do not arm the
+    // AutoCut/edit pipeline (prevents "Quick questions before I edit..." loops).
+    if (_vmEditPlan && _vmEditPlan.active && !_vmEditPlan.shouldRun && !_vmEditPlan.photoEdit) {
+        _vmEditPlan = null;
+        if (window.VMChatEdit && typeof window.VMChatEdit.reset === 'function') {
+            try { window.VMChatEdit.reset(); } catch (e) {}
+        }
+    }
     if (!_vmSkipVisionForEdit &&
         (_hasVideo || _fileAtts.some(function(a){return a.kind === 'image' && a.status === 'ready';}))) {
         // Build image data URL list from ready images.
@@ -15250,7 +15306,17 @@ window.send = async function () {
         // If we have anything to analyze, call the unified vision endpoint.
         // (Video read errors alone are reported without calling the endpoint.)
         if (_vmVisionImages.length > 0 || _vmVisionVideos.length > 0) {
+            // Instant UI feedback: clear composer text now (attachments are already
+            // captured in local vars) so send feels immediate while vision runs.
+            try {
+                input.value = "";
+                resetComposerHeight();
+                updateSendButtonDim();
+            } catch (e) {}
             setThinkingState(true);
+            if (!window.__vmPreThinking && typeof addThinkingIndicator === 'function') {
+                try { window.__vmPreThinking = addThinkingIndicator(); } catch (e) {}
+            }
             try {
                 var _vmVision = await vmNvidiaAnalyzeImages(
                     _vmVisionImages,
@@ -15294,6 +15360,7 @@ window.send = async function () {
     var _pendingAtt = _fileAtts.find(function(a){return a.status==='preparing'||a.status==='uploading'||a.status==='processing'||a.status==='retrying';});
     if (_pendingAtt) {
       try { alert('Please wait for the attached ' + (_pendingAtt.kind === 'document' ? 'document to finish uploading and reading' : 'image to finish preparing') + ' before sending.'); } catch(e) {}
+      if (window.__vmPreThinking && typeof removeThinkingIndicator==='function') { try{removeThinkingIndicator(window.__vmPreThinking);}catch(e){} window.__vmPreThinking=null; }
       if (_regenCtx) window._regenCtx = null;
       _releaseRefusedSend();
       return;
@@ -15304,6 +15371,7 @@ window.send = async function () {
         ? 'One or more documents failed to upload/read. Please retry or remove them before sending.'
         : 'One or more images could not be prepared. Please retry or remove them before sending.';
       try { alert(_failedMsg); } catch(e) {}
+      if (window.__vmPreThinking && typeof removeThinkingIndicator==='function') { try{removeThinkingIndicator(window.__vmPreThinking);}catch(e){} window.__vmPreThinking=null; }
       if (_regenCtx) window._regenCtx = null;
       _releaseRefusedSend();
       return;
@@ -15403,12 +15471,20 @@ window.send = async function () {
             addMessage("Image attached", "user", sentImage, null, null, null, null, null, _vmStructuredAttachments);
         }
         _vmUserMessageAppended = !!(_vmDisplayMessage || sentDocs.length || (sentImage && sentImage.length));
-        input.value = ""; clearImageUpload(); if (typeof clearDocumentUpload === "function") clearDocumentUpload(); resetComposerHeight(); updateSendButtonDim();
+        input.value = "";
+        clearImageUpload();
+        if (typeof clearDocumentUpload === "function") clearDocumentUpload();
+        if (typeof clearVideoUpload === "function") clearVideoUpload();
+        if (typeof clearAudioUpload === "function") clearAudioUpload();
+        try { vmChatAttachments = []; if (typeof renderComposerChips === 'function') renderComposerChips(); } catch (e) {}
+        resetComposerHeight();
+        updateSendButtonDim();
         if (currentChatId) clearChatDraft(currentChatId);
     }
     text = textToSend;
     setInputPlaceholder("sending");
-    const thinking = addThinkingIndicator();
+    const thinking = window.__vmPreThinking || addThinkingIndicator();
+    window.__vmPreThinking = null;
 
     /* ── Client-side media intent → instant vortex + smooth stage timer ────
        Mount the curved vortex on millisecond 0 for any image/video
@@ -16101,6 +16177,41 @@ window.send = async function () {
             }
             _vmFlushPendingStreamMedia(_vmPendingStreamMedia, fullReply, lastSentMessage || "");
             _vmPendingStreamMedia.length = 0;
+
+            /* Fix image-response layout: when the stream bubble has no real text,
+               move the "Understood request" pill + toolbar + disclaimer onto the
+               rendered media card wrapper so the order is:
+               Understood request >  (card)  (toolbar+disclaimer) — no empty gap. */
+            try {
+                var _mediaCard = document.querySelector('#messages .assistant-message .vm-final-media-card:last-of-type');
+                var _mediaWrapper = _mediaCard ? _mediaCard.closest('.assistant-message') : null;
+                var _streamWrapper = bubbleEl;
+                var _streamBubble = _streamWrapper ? _streamWrapper.querySelector('.bubble') : null;
+                var _streamText = _streamBubble ? String(_streamBubble.textContent || '').trim() : '';
+                var _hasRealText = _streamText.length > 0;
+                if (_mediaWrapper && _streamWrapper && _mediaWrapper !== _streamWrapper && !_hasRealText) {
+                    // Move "Understood request" activity root above the media card.
+                    if (_vmActivityRoot && _vmActivityRoot.parentNode) {
+                        _mediaWrapper.insertBefore(_vmActivityRoot, _mediaWrapper.firstChild);
+                    }
+                    // Move toolbar + disclaimer below the media card/edit area.
+                    var _tb = _streamWrapper.querySelector('.msg-toolbar');
+                    var _disc = _streamWrapper.querySelector('.vm-ai-disclaimer');
+                    if (_tb) _mediaWrapper.appendChild(_tb);
+                    if (_disc) _mediaWrapper.appendChild(_disc);
+                    // Remove the now-empty stream wrapper to eliminate the giant gap.
+                    var _slotLeft = _streamWrapper.querySelector('.vm-chat-media-slot');
+                    if (_slotLeft) { try { _slotLeft.remove(); } catch(e){} }
+                    var _leftoverText = _streamBubble ? String(_streamBubble.textContent || '').trim() : '';
+                    if (!_leftoverText) {
+                        try { _streamWrapper.remove(); } catch(e){}
+                        bubbleEl = _mediaWrapper;
+                    }
+                } else if (_mediaWrapper && _streamWrapper && _mediaWrapper !== _streamWrapper && _hasRealText) {
+                    // Text + image: keep text bubble, but ensure toolbar is below it
+                    // (already is) and the media card follows naturally. No-op.
+                }
+            } catch (_imgLayoutErr) { console.warn('[stream] image layout fix failed', _imgLayoutErr); }
         }
 
         /* Client mounted a vortex but the turn produced no media (e.g. a

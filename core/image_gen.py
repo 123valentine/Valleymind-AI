@@ -93,12 +93,10 @@ COMFY_SPACE_IMAGE_TIMEOUT = float(os.getenv("COMFY_SPACE_IMAGE_TIMEOUT", "150"))
 # boot its worker. Poll ``/health`` for up to this long before the single retry
 # so the wake wait is spent once, not repeated on every doomed POST.
 COMFY_SPACE_WAKE_TIMEOUT = float(os.getenv("COMFY_SPACE_WAKE_TIMEOUT", "35"))
-# The public CPU Space is tuned for 512px (its own _DEFAULT_IMAGE_SIZE). Its
-# diffusion cost scales with pixel count, so a 1024px request is ~4x slower and
-# blows straight past the 90s read budget, silently forcing the Pollinations
-# backup. Clamp every request to the Space's tuned size; raise this env var only
-# if you also raise the read budget and accept much slower renders.
-COMFY_SPACE_MAX_DIMENSION = int(os.getenv("COMFY_SPACE_MAX_DIMENSION", "512"))
+# Default to 1024px for coherent, detailed product/portrait renders. The Space
+# and server both support 1024px; lower via COMFY_SPACE_MAX_DIMENSION=512 only
+# if you need faster CPU-only renders and can accept lower detail.
+COMFY_SPACE_MAX_DIMENSION = int(os.getenv("COMFY_SPACE_MAX_DIMENSION", "1024"))
 IMAGE_BACKUP_CONNECT_TIMEOUT = float(os.getenv("IMAGE_BACKUP_CONNECT_TIMEOUT", "10"))
 IMAGE_BACKUP_READ_TIMEOUT = float(os.getenv("IMAGE_BACKUP_READ_TIMEOUT", "45"))
 
@@ -637,8 +635,10 @@ def _call_comfy_space_image(
         "steps": max(1, min(50, int(steps or 8))),
         "guidance_scale": 7.5,
         "negative_prompt": (
-            "blurry, dark, underexposed, muddy, low quality, distorted, "
-            "pixelated, watermark, out of focus, deformed"
+            "blurry, dark, underexposed, muddy, low quality, distorted, pixelated, "
+            "watermark, out of focus, deformed, malformed, bad anatomy, extra limbs, "
+            "disfigured, ugly, lowres, artifact, oversaturated, noisy, cropped, "
+            "nonsensical, abstract blob, cluttered, text, logo"
         ),
         "width": width,
         "height": height,
