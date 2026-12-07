@@ -5937,7 +5937,11 @@ async function sendVideoForAnalysis(question, opts) {
     if (!isRetry || !vatt || !vatt.sent) {
         var msgVideoUrl = '';
         try { msgVideoUrl = URL.createObjectURL(file); } catch (e) { msgVideoUrl = ''; }
-        addMessage(question ? question + "\n\n🎬 " + file.name : "🎬 " + file.name, "user",
+        // Default prompt when the user taps Send with a video but no text.
+        var _vidPrompt = question
+            ? question
+            : "Analyze this video and describe what you see.";
+        addMessage(_vidPrompt + "\n\n🎬 " + file.name, "user",
                    null, null, msgVideoUrl || null);
         if (vatt) {
             vatt.sent = true;
@@ -9980,6 +9984,19 @@ async function newChat() {
         if (newInput) newInput.value = "";
         resetComposerHeight();
         if (typeof updateSendButtonDim === "function") updateSendButtonDim();
+
+        // A new chat must never inherit an in-flight turn: abort any active
+        // request, drop thinking indicators, restore the idle placeholder and
+        // the send icon (Fix 3).
+        if (typeof cancelSend === "function") {
+            try { cancelSend(); } catch (e) {}
+        }
+        try { if (window.__vmActiveAbortController) window.__vmActiveAbortController = null; } catch (e) {}
+        try { document.querySelectorAll('.vm-thinking-indicator, .thinking-indicator').forEach(function (n) { n.remove(); }); } catch (e) {}
+        try { setThinkingState(false); } catch (e) {}
+        try { setSendBtnMode("send"); } catch (e) {}
+        try { setInputPlaceholder("idle"); } catch (e) {}
+        try { if (typeof vmResetComposerAfterTurn === "function") vmResetComposerAfterTurn(); } catch (e) {}
 
         currentChatId = newId;
         saveLastChatId(newId);
