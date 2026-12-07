@@ -3854,16 +3854,8 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
 
     <div id="messages" style="flex:1;min-height:0;overflow-y:auto;padding:32px 24px;display:flex;flex-direction:column;gap:24px;">
       <div id="welcome" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;padding:60px 20px;flex:1;">
-        <div onclick="toggleSidebar()" style="width:80px;height:80px;border-radius:50%;border:1px solid rgba(0,212,255,0.4);display:flex;align-items:center;justify-content:center;box-shadow:0 0 40px rgba(0,212,255,0.15);cursor:pointer;transition:all 0.2s;" onmouseover="this.style.borderColor='#00d4ff';this.style.boxShadow='0 0 60px rgba(0,212,255,0.3)';" onmouseout="this.style.borderColor='rgba(0,212,255,0.4)';this.style.boxShadow='0 0 40px rgba(0,212,255,0.15)';">
-          <span class="material-icons" style="color:#00d4ff;font-size:40px;">smart_toy</span>
-        </div>
-        <div style="text-align:center;">
-          <h1 style="color:#00d4ff;font-size:28px;font-weight:900;letter-spacing:0.15em;text-transform:uppercase;font-family:'Space Grotesk',sans-serif;margin-bottom:8px;">Valley Mind-AI</h1>
-          <p style="color:#64748b;font-size:11px;text-transform:uppercase;letter-spacing:0.2em;">Quantum v2.4 · Neural Interface Active</p>
-        </div>
-        <div id="vmRotatingGreeting" style="display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center;max-width:500px;padding:0 10px;">
-          <div id="vmGreetingLine" style="color:#00d4ff;font-size:18px;font-weight:800;letter-spacing:0.04em;"></div>
-          <div id="vmGreetingPrompt" style="color:#94a3b8;font-size:13px;line-height:1.6;"></div>
+        <div id="vmRotatingGreeting" style="display:flex;flex-direction:column;align-items:center;text-align:center;max-width:560px;padding:0 16px;">
+          <div id="vmGreetingLine" style="color:#e2e8f0;font-size:clamp(20px,5vw,28px);font-weight:700;line-height:1.35;letter-spacing:-0.01em;"></div>
         </div>
       </div>
     </div>
@@ -4096,7 +4088,7 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
 <div id="videoViewerOverlay" onclick="if(event.target===this)closeVideoViewer()"
      style="display:none;position:fixed;inset:0;z-index:100000;background:rgba(2,6,23,0.95);
             backdrop-filter:blur(10px);align-items:center;justify-content:center;flex-direction:column;padding:24px;">
-  <video id="viewerVideo" controls playsinline
+  <video id="viewerVideoMain" controls autoplay playsinline
          style="max-width:min(960px,94vw);max-height:78vh;border-radius:14px;background:#000;"></video>
   <div style="margin-top:14px;display:flex;gap:10px;align-items:center;">
     <a id="viewerVideoDownload" href="" download
@@ -5113,26 +5105,42 @@ function restoreChatDraft(chatId) {
     updateSendButtonDim();
 }
 
-/* Time-of-day greeting for Valentine, with a varied prompt that rotates daily.
-   Replaces the four canned starter buttons on the empty New Chat screen. */
+/* Bold, time-of-day greeting for Valentine. Reads the real local hour and
+   rotates across varied lines so it never repeats the exact same phrasing.
+   Replaces the old logo/title/banner/canned-starter empty screen. */
 function vmRenderRotatingGreeting() {
     try {
         var hour = new Date().getHours();
-        var greeting = hour < 12 ? "Good morning, Valentine" : (hour < 18 ? "Good afternoon, Valentine" : "Good evening, Valentine");
-        var prompts = [
-            "What would you like to explore together today?",
-            "Ask me anything — I can research, write, generate images and watch videos.",
-            "Tell me what's on your mind and I'll help you move it forward.",
-            "Need a fresh idea, a plan, or a second pair of eyes? Just ask.",
-            "Drop a photo or video and I'll analyze it with you.",
-            "Let's turn a rough thought into something clear and useful.",
-            "What's the one thing you'd like to get done today?"
+        var morning = [
+            "Good morning, Valentine — what are we building today?",
+            "Morning, Val — what's on your agenda today?",
+            "Good morning, Valentine — ready to dive in?"
         ];
-        var dayIndex = Math.floor(Date.now() / 86400000) % prompts.length;
+        var afternoon = [
+            "Good afternoon, Valentine — what are you working on?",
+            "Afternoon, Val — how can I help right now?",
+            "Good afternoon, Valentine — what's next on your list?"
+        ];
+        var evening = [
+            "Good evening, Valentine — what are you up to tonight?",
+            "Evening, Val — what should we tackle next?",
+            "Good evening, Valentine — what's on your mind?"
+        ];
+        var night = [
+            "Working late, Valentine? What are we building?",
+            "Late-night session, Val — how can I help?",
+            "Hey Valentine — what are you working on tonight?"
+        ];
+        var group;
+        if (hour >= 5 && hour < 12) group = morning;
+        else if (hour >= 12 && hour < 17) group = afternoon;
+        else if (hour >= 17 && hour < 21) group = evening;
+        else group = night;
+        var pick = group[Math.floor(Math.random() * group.length)] || group[0];
         var line = document.getElementById("vmGreetingLine");
-        var prompt = document.getElementById("vmGreetingPrompt");
-        if (line) line.textContent = greeting;
-        if (prompt) prompt.textContent = prompts[dayIndex];
+        if (line) line.textContent = pick;
+        var oldPrompt = document.getElementById("vmGreetingPrompt");
+        if (oldPrompt) oldPrompt.textContent = "";
     } catch (e) {}
 }
 window.vmRenderRotatingGreeting = vmRenderRotatingGreeting;
@@ -6067,6 +6075,17 @@ function renderComposerChips() {
         play.className = 'vm-composer-play';
         play.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>';
         tile.appendChild(play);
+        // Tap the thumbnail (not the × remove button) to preview the video
+        // full-screen before sending.
+        tile.style.cursor = 'pointer';
+        tile.title = 'Tap to preview this video';
+        tile.onclick = function(ev){
+          if (ev && ev.target && ev.target.closest && ev.target.closest('.vm-composer-x')) return;
+          if (ev && ev.stopPropagation) ev.stopPropagation();
+          if (!a.previewUrl) return;
+          if (typeof openVideoViewer === 'function') openVideoViewer(a.previewUrl);
+          else if (typeof vmOpenMediaLightbox === 'function') vmOpenMediaLightbox(a.previewUrl, 'video');
+        };
         // Video attachments default to Vision QA on send. AutoCut is triggered
         // only when the user explicitly types an edit request in the composer.
       } else if (a.kind === 'document') {
@@ -7234,20 +7253,20 @@ function vmOpenTarget(target) {
 
 function openVideoViewer(src) {
     var ov = document.getElementById("videoViewerOverlay");
-    var v = document.getElementById("viewerVideo");
+    var v = document.getElementById("viewerVideoMain") || (ov ? ov.querySelector("video") : null);
     var dl = document.getElementById("viewerVideoDownload");
     if (!ov || !v) return;
     v.src = src;
     if (dl) { dl.href = src; dl.download = "valleymind_video.mp4"; }
     ov.style.display = "flex";
     document.body.style.overflow = "hidden";
-    try { v.play(); } catch (e) { /* autoplay may be blocked; controls remain */ }
+    try { var p = v.play(); if (p && p.catch) p.catch(function(){}); } catch (e) { /* autoplay may be blocked; controls remain */ }
 }
 
 function closeVideoViewer() {
     var ov = document.getElementById("videoViewerOverlay");
-    var v = document.getElementById("viewerVideo");
-    if (v) { try { v.pause(); } catch (e) {} v.src = ""; }
+    var v = document.getElementById("viewerVideoMain") || (ov ? ov.querySelector("video") : null);
+    if (v) { try { v.pause(); } catch (e) {} v.removeAttribute("src"); try { v.load(); } catch (e) {} }
     if (ov) ov.style.display = "none";
     document.body.style.overflow = "";
 }
@@ -18432,6 +18451,15 @@ async function submitImageGen() {
   } catch(e) {}
 
   setTimeout(window.applyIconFallback, 1500);
+
+  // Paint the time-of-day greeting on first load (the empty New Chat screen).
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function () {
+      try { window.vmRenderRotatingGreeting && window.vmRenderRotatingGreeting(); } catch (e) {}
+    });
+  } else {
+    try { window.vmRenderRotatingGreeting && window.vmRenderRotatingGreeting(); } catch (e) {}
+  }
 })();
 </script>
 
