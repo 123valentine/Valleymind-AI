@@ -2588,8 +2588,14 @@ def chat():
             # ── Route ─────────────────────────────────────────────────────
             router = get_router()
             attached_video = has_video_edit_attachment(message)
+            # Attachments travel in ``attachments`` (type/url), not the legacy
+            # ``image`` field, so feed the real attachment kinds into the router
+            # (mirrors /chat/stream). A question about an attached image/video
+            # must reach vision/chat analysis, never media generation.
+            _has_attached_image = bool(image_data) or ("image" in attached_kinds)
+            _has_attached_video = bool(attached_video) or ("video" in attached_kinds)
             decision = router.classify(
-                message, has_image=bool(image_data), has_video=attached_video, source=source
+                message, has_image=_has_attached_image, has_video=_has_attached_video, source=source
             )
             # vm-fix19: never generate fake images for real-world logos/products/people/places
             _filtered_caps = _vm_filter_fake_image_gen(message, decision.capabilities)
@@ -4288,8 +4294,14 @@ def chat_stream():
         # ── Route ─────────────────────────────────────────────────────
         router = get_router()
         attached_video = has_video_edit_attachment(message)
+        # Attachments travel in ``attachments`` (type/url), not the legacy
+        # ``image`` field, so feed the real attachment kinds into the router.
+        # Otherwise a question about an attached image/video is routed without
+        # the attachment context and can fall through to media generation.
+        _has_attached_image = bool(image_data) or ("image" in attached_kinds)
+        _has_attached_video = bool(attached_video) or ("video" in attached_kinds)
         decision = router.classify(
-            message, has_image=bool(image_data), has_video=attached_video, source=source
+            message, has_image=_has_attached_image, has_video=_has_attached_video, source=source
         )
         # vm-fix19: never generate fake images for real-world logos/products/people/places
         _filtered_caps = _vm_filter_fake_image_gen(message, decision.capabilities)
