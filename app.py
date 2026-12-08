@@ -2545,7 +2545,7 @@ def chat():
             return jsonify({"status": "error", "message": "No JSON body received"}), 400
 
         message = (data.get("message") or "").strip()
-        if not message and not data.get("image"):
+        if not message and not data.get("image") and not data.get("attachments"):
             return jsonify({"status": "error", "message": "message or image is required"}), 400
 
         chat_id = str(data.get("chat_id") or "").strip()
@@ -2647,7 +2647,7 @@ def chat():
             if has_video:
                 return _dispatch_video_json(user_id, message, chat_id, image_data, **_request_meta)
             if has_text and has_image:
-                return _dispatch_multi_json(user_id, message, chat_id, image_data, dedup_id=dedup_id, **_request_meta)
+                return _dispatch_multi_json(user_id, message, chat_id, image_data, dedup_id=dedup_id, route=decision, **_request_meta)
             if has_image:
                 return _dispatch_image_json(
                     user_id, message, chat_id, image_data, reference_image=reference_image,
@@ -2655,7 +2655,7 @@ def chat():
                 )
             return _dispatch_chat_json(
                 user_id, message, chat_id, image_data, persona=persona,
-                activity_session=activity_session, dedup_id=dedup_id, **_request_meta,
+                activity_session=activity_session, dedup_id=dedup_id, route=decision, **_request_meta,
             )
 
         finally:
@@ -3510,7 +3510,7 @@ def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_sessi
     )
 
 
-def _dispatch_chat_json(user_id, message, chat_id, image_data, persona="marcus", activity_session=None, display_message=None, attachments=None, dedup_id=""):
+def _dispatch_chat_json(user_id, message, chat_id, image_data, persona="marcus", activity_session=None, display_message=None, attachments=None, dedup_id="", route=None):
     """TEXT → non-streaming JSON, in the selected persona's voice."""
     marcus = load_persona_brain(user_id, persona)
     if not marcus:
@@ -3522,7 +3522,7 @@ def _dispatch_chat_json(user_id, message, chat_id, image_data, persona="marcus",
     reply = marcus.respond(
         message, chat_id=chat_id, image_data=image_data,
         display_message=display_message, attachments=attachments,
-        dedup_id=dedup_id,
+        dedup_id=dedup_id, route=route,
     )
     meta = getattr(marcus, "last_response_meta", {}) or {}
     voice = (
@@ -3648,7 +3648,7 @@ def _tag_sse_frames(payload, request_id="", turn_id="", attempt_id=""):
     return "".join(frame + "\n\n" for frame in frames)
 
 
-def _dispatch_chat_stream(user_id, message, chat_id, image_data, persona="marcus", activity_session=None, request_id="", turn_id="", attempt_id="", display_message=None, attachments=None, dedup_id=""):
+def _dispatch_chat_stream(user_id, message, chat_id, image_data, persona="marcus", activity_session=None, request_id="", turn_id="", attempt_id="", display_message=None, attachments=None, dedup_id="", route=None):
     """TEXT → SSE stream, in the selected persona's voice."""
     marcus = load_persona_brain(user_id, persona)
     if not marcus:
@@ -3692,7 +3692,7 @@ def _dispatch_chat_stream(user_id, message, chat_id, image_data, persona="marcus
             for token in marcus.stream_respond(
                 message, chat_id=resolved_chat_id, image_data=image_data,
                 display_message=display_message, attachments=attachments,
-                dedup_id=dedup_id,
+                dedup_id=dedup_id, route=route,
             ):
                 if token is None:
                     continue
@@ -3727,7 +3727,7 @@ def _dispatch_chat_stream(user_id, message, chat_id, image_data, persona="marcus
 # dispatch logic internally — zero duplication of ProviderManager calls.
 
 
-def _dispatch_multi_json(user_id, message, chat_id, image_data, display_message=None, attachments=None, dedup_id=""):
+def _dispatch_multi_json(user_id, message, chat_id, image_data, display_message=None, attachments=None, dedup_id="", route=None):
     """TEXT + IMAGE → non-streaming JSON.  Returns both text reply and image URL."""
     print(f"[Router]   Dispatch: TEXT+IMAGE (json) — prompt={message[:120]!r}")
 
@@ -3740,7 +3740,7 @@ def _dispatch_multi_json(user_id, message, chat_id, image_data, display_message=
         text_reply = marcus.respond(
             message, chat_id=chat_id, image_data=image_data,
             display_message=display_message, attachments=attachments,
-            dedup_id=dedup_id,
+            dedup_id=dedup_id, route=route,
         )
     meta = getattr(marcus, "last_response_meta", {}) or {} if marcus else {}
 
@@ -3796,7 +3796,7 @@ def _dispatch_multi_json(user_id, message, chat_id, image_data, display_message=
     })
 
 
-def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_session=None, request_id="", turn_id="", attempt_id="", display_message=None, attachments=None, dedup_id=""):
+def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_session=None, request_id="", turn_id="", attempt_id="", display_message=None, attachments=None, dedup_id="", route=None):
     """TEXT + IMAGE → SSE stream.  Streams text tokens first, then sends image URL.
 
     The frontend already handles both token events and image_url events in the
@@ -3843,7 +3843,7 @@ def _dispatch_multi_stream(user_id, message, chat_id, image_data, activity_sessi
                 for token in marcus.stream_respond(
                     message, chat_id=resolved_chat_id, image_data=image_data,
                     display_message=display_message, attachments=attachments,
-                    dedup_id=dedup_id,
+                    dedup_id=dedup_id, route=route,
                 ):
                     if token is None:
                         continue
@@ -4247,7 +4247,7 @@ def chat_stream():
             return jsonify({"status": "error", "message": "No JSON body received"}), 400
 
         message = (data.get("message") or "").strip()
-        if not message and not data.get("image"):
+        if not message and not data.get("image") and not data.get("attachments"):
             return jsonify({"status": "error", "message": "message or image is required"}), 400
 
         chat_id = str(data.get("chat_id") or "").strip()
@@ -4361,7 +4361,7 @@ def chat_stream():
         if has_text and has_image:
             return _dispatch_multi_stream(
                 user_id, message, chat_id, image_data,
-                activity_session=activity_session, **_turn_ids, dedup_id=dedup_id, **_request_meta,
+                activity_session=activity_session, **_turn_ids, dedup_id=dedup_id, route=decision, **_request_meta,
             )
         if has_image:
             return _dispatch_image_stream(
@@ -4371,7 +4371,7 @@ def chat_stream():
             )
         return _dispatch_chat_stream(
             user_id, message, chat_id, image_data, persona=persona,
-            activity_session=activity_session, **_turn_ids, dedup_id=dedup_id, **_request_meta,
+            activity_session=activity_session, **_turn_ids, dedup_id=dedup_id, route=decision, **_request_meta,
         )
 
     except Exception as e:
@@ -5699,6 +5699,42 @@ def dev_routing_log():
     })
 
 
+def _vision_auto_question(chat_id: str) -> str:
+    """Build the instruction for a caption-less (media-only) turn.
+
+    With prior conversation, interpret the media in that topic's context and
+    continue naturally. In a brand-new chat, identify the core subject/scene
+    concisely and invite a follow-up — never pad the answer with phone UI
+    chrome (status bar, battery %, notifications) unless asked.
+    """
+    prior_lines = []
+    if chat_id:
+        try:
+            from core.memory import MemorySystem
+            mem = MemorySystem(memory_file="")
+            recent = mem.get_chat(chat_id) or []
+            for m in recent[-6:]:
+                content = str(m.get("content") or "").strip()
+                if content:
+                    prior_lines.append(f"{m.get('role', 'user')}: {content[:220]}")
+        except Exception:
+            prior_lines = []
+    context = "\n".join(prior_lines).strip()
+    if context:
+        return (
+            "The user attached this media without a caption in an ongoing conversation. "
+            "Recent conversation context:\n" + context + "\n\n"
+            "Interpret the media in relation to that ongoing topic, identify who or what it shows, "
+            "and continue the conversation naturally. Be brief; ignore phone UI chrome unless asked."
+        )
+    return (
+        "The user attached this media without a caption. In one or two concise sentences, "
+        "identify the core subject or scene. Ignore phone interface chrome (status bar icons, "
+        "battery percentage, clock, notifications, navigation bars) unless the user specifically "
+        "asks about it. Then invite the user to ask a follow-up question."
+    )
+
+
 @app.route("/api/vision/analyze", methods=["POST"])
 def api_vision_analyze():
     """Analyze one or more images (and optionally a video) via the unified vision service.
@@ -5749,6 +5785,11 @@ def api_vision_analyze():
 
         if not images and not videos:
             return jsonify({"status": "error", "message": "image or video is required"}), 400
+
+        # Media-only turn: no caption was supplied. Choose a prompt based on
+        # whether this chat already has an ongoing topic.
+        if not question:
+            question = _vision_auto_question(chat_id)
 
         vs = get_vision_service()
 
@@ -6102,9 +6143,10 @@ def api_video_analyze():
             system = ("You are a film crew's assistant describing source footage the director "
                       "will work from. Be concrete and visual. Under 150 words.")
         else:
-            prompt = question or "Watch this video and tell me what you see."
+            prompt = question or _vision_auto_question(request.form.get("chat_id") or "")
             system = ("You describe videos clearly and specifically for the person who uploaded "
-                      "them. Say what actually happens. Under 180 words.")
+                      "them. Say what actually happens. Ignore phone UI chrome (status bar icons, "
+                      "battery %, notifications) unless asked. Under 180 words.")
 
         # 1) Unified NVIDIA Nemotron native video (source of truth).
         provider_used = ""

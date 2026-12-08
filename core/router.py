@@ -219,6 +219,112 @@ def _is_text_only_prompt(text: str) -> bool:
     return bool(_TEXT_ONLY_PROMPT_RE.search(text or ""))
 
 
+# ── Automatic research triggers (no explicit "search" needed) ───────────────
+# Fact-checkable claims/rumours, sports outcomes, and movie/TV/character
+# lookups should be grounded against the live web so the assistant can verify
+# rather than guess. These are structural checks (zero latency) and only ever
+# add the TEXT capability plus a search directive — they never force media
+# generation.
+_AUTO_SEARCH_CLAIM_RE = re.compile(
+    r"(?:\bi\s+(?:saw|read|heard|found|noticed)\s+"
+    r"(?:online|on\s+the\s+internet|somewhere|that)\b)|"
+    r"(?:\bis\s+it\s+(?:true|correct|accurate|real)\s+that\b)|"
+    r"(?:\b(?:fact[-\s]?check|debunk|verify|confirm)\b)|"
+    r"(?:\b(?:they|people|folks|everyone)(?:'re|\u2019re|\s+are)\s+saying\b)|"
+    r"(?:\b(?:there(?:'s|\u2019s|\s+is|\s+are)\s+(?:a\s+)?"
+    r"(?:rumou?rs?|reports?|claims?|news)\b))|"
+    r"(?:\b(?:rumou?r|allegedly|supposedly|apparently)\b)",
+    re.IGNORECASE,
+)
+_SPORTS_RE = re.compile(
+    r"\b(?:matches?|fixtures?|scoreline|scores?|standings|league\s+table|"
+    r"transfers?|transfer\s+(?:news|rumou?rs?)|signed|signing|goals?|kick[-\s]?off|"
+    r"won|beat|defeated|lost\s+to|drew\s+with|"
+    r"premier\s+league|champions\s+league|la\s+liga|serie\s+a|bundesliga|ligue\s+1|"
+    r"world\s+cup|euros?|copa\s+america|nba|nfl|mlb|nhl|ipl|cricket|tennis|"
+    r"wimbledon|formula\s*1|f1|grand\s+prix|ufc|boxing)\b",
+    re.IGNORECASE,
+)
+_SPORTS_OUTCOME_RE = re.compile(
+    r"\b(?:won|lost|beat|defeated|drew|draw|scored|scores?|results?|fixtures?|"
+    r"standings|table|transfers?|signed|signing|matches?|game\s+\d*)\b",
+    re.IGNORECASE,
+)
+_MEDIA_LOOKUP_RE = re.compile(
+    r"\b(?:movies?|films?|tv\s+shows?|tv\s+series|series|shows?|episodes?|"
+    r"actors?|actresses?|cast|characters?|scenes?|plot|ending|trailer|"
+    r"directors?|season\s*\d*|cinema|netflix|hbo|disney\+)\b",
+    re.IGNORECASE,
+)
+_MEDIA_INQUIRY_RE = re.compile(
+    r"\b(?:who|whom|what|when|where|why|how|which|describe|explain|tell|"
+    r"name|names|identify|summari[sz]e|recap|plot|incidents?|happens?|happened|"
+    r"about|based\s+on|starring|played\s+by|appeared\s+in)\b",
+    re.IGNORECASE,
+)
+_AUTO_SEARCH_EXCLUDE_RE = re.compile(
+    r"^\s*(?:how\s+are\s+you|how'?s\s+it\s+going|what'?s\s+up|who\s+are\s+you|"
+    r"what\s+are\s+you|thanks?|thank\s+you|good\s+(?:morning|afternoon|evening))\b",
+    re.IGNORECASE,
+)
+_AUTO_SEARCH_PERSONAL_RE = re.compile(
+    r"^\s*(?:i|we|my|our|me)\b[\s\S]{0,40}\b(?:won|lost|beat|played|scored)\b",
+    re.IGNORECASE,
+)
+_AUTO_SEARCH_OPINION_RE = re.compile(
+    r"\b(?:your|you)\b[\s\S]{0,30}\b(?:favou?rite|prefer|think\s+of|opinion)\b|"
+    r"\b(?:what|which)\b[\s\S]{0,25}\b(?:should\s+i|do\s+you\s+recommend)\b",
+    re.IGNORECASE,
+)
+
+
+def _auto_web_search(message: str, history=None) -> dict:
+    """Detect messages that should be grounded with a live web search.
+
+    Covers explicit fact-checkable claims/rumours, sports outcomes/fixtures/
+    transfers/standings, and movie/TV/actor/character/scene inquiries — none of
+    which require the user to type the word "search". Returns
+    ``{"needs_search", "search_query", "reason"}``. Deterministic and
+    latency-free so it can run before the semantic classifier.
+    """
+    text = str(message or "").strip()
+    if not text:
+        return {"needs_search": False, "search_query": "", "reason": "empty"}
+    if _AUTO_SEARCH_EXCLUDE_RE.match(text):
+        return {"needs_search": False, "search_query": "", "reason": "greeting"}
+    # Never hijack a generation request or a personal opinion question.
+    if _is_image_generation(text) and not _is_text_only_prompt(text):
+        return {"needs_search": False, "search_query": "", "reason": "media generation"}
+    if _AUTO_SEARCH_OPINION_RE.search(text):
+        return {"needs_search": False, "search_query": "", "reason": "personal opinion"}
+
+    claim = bool(_AUTO_SEARCH_CLAIM_RE.search(text))
+    sports = bool(_SPORTS_RE.search(text)) and bool(_SPORTS_OUTCOME_RE.search(text))
+    if sports and _AUTO_SEARCH_PERSONAL_RE.match(text) and not re.search(r"[?？]", text):
+        # "I won my match" is personal news, not a lookup.
+        sports = False
+    media = bool(_MEDIA_LOOKUP_RE.search(text)) and bool(_MEDIA_INQUIRY_RE.search(text))
+
+    if not (claim or sports or media):
+        return {"needs_search": False, "search_query": "", "reason": ""}
+
+    query = text
+    topic = _active_topic_from_history(history, limit=6) if history else ""
+    if topic and topic.lower() not in text.lower() and re.search(
+        r"\b(?:it|this|that|they|them|the\s+movie|the\s+film|the\s+show|the\s+scene)\b",
+        text, re.IGNORECASE,
+    ):
+        query = f"{topic} {text}"
+
+    if claim:
+        reason = "Fact-checkable claim needs live verification"
+    elif sports:
+        reason = "Sports result/fixture lookup needs live data"
+    else:
+        reason = "Movie/TV/character lookup needs live details"
+    return {"needs_search": True, "search_query": query, "reason": reason}
+
+
 def _history_text(history, limit: int = 6) -> str:
     """Flatten the last ``limit`` turns into a compact classifier string."""
     if not history:
@@ -334,10 +440,16 @@ class CapabilityRouter:
             re.search(r"\[VIDEO_ATTACHED:", str(message or ""), re.IGNORECASE)
         )
         if attached_video:
+            # Keep the attached clip on the edit/vision path (TEXT), but still
+            # allow a movie/character/claim question about it to be grounded by
+            # a live web search.
+            _video_auto = _auto_web_search(message, history)
             decision = RouteDecision(
                 capabilities=(Capability.TEXT,),
                 confidence=1.0,
                 reasoning="Attached video is edited in place by /api/editing/run",
+                needs_search=bool(_video_auto.get("needs_search")),
+                search_query=_video_auto.get("search_query", ""),
             )
             self._log(decision, start)
             return decision
@@ -346,6 +458,21 @@ class CapabilityRouter:
             # ── Priority 1: explicit UI hints (zero latency) ──────────────
             decision = self._p1_ui_hints(source)
             if decision:
+                self._log(decision, start)
+                return decision
+
+            # ── Automatic research triggers (zero latency) ────────────────
+            # Claims/rumours, sports outcomes and movie/character lookups are
+            # grounded against the live web without the user typing "search".
+            auto = _auto_web_search(message, history)
+            if auto.get("needs_search"):
+                decision = RouteDecision(
+                    capabilities=(Capability.TEXT,),
+                    confidence=0.87,
+                    reasoning=auto.get("reason", "Automatic web verification"),
+                    needs_search=True,
+                    search_query=auto.get("search_query", ""),
+                )
                 self._log(decision, start)
                 return decision
 

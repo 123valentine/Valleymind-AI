@@ -2545,9 +2545,10 @@
     opacity:0;
     transition:opacity 0.2s ease;
   }
-  /* Determinate ring stays; while a tile is actively uploading/preparing the
-     arc also sweeps so progress is obvious even at 0% (indeterminate). */
-  .vm-composer-attach-tile.uploading .vm-composer-progress circle{
+  /* Determinate ring stays; only an *indeterminate* stage (server-side
+     processing with no byte total) sweeps. Real FileReader/XHR byte progress
+     drives the arc proportionally instead. */
+  .vm-composer-attach-tile.uploading.indeterminate .vm-composer-progress circle{
     animation:vm-composer-sweep 1.1s ease-in-out infinite;
   }
   @keyframes vm-composer-sweep{
@@ -5443,6 +5444,61 @@ function _vmSetAttachStatus(a, status, opts){
   renderComposerChips();
 }
 
+/* Real byte-proportional progress updates. FileReader.onprogress and
+   XHR.upload.onprogress both report loaded/total bytes, so the ring fills at
+   the true rate: small images snap to 100% almost instantly, larger images and
+   videos climb steadily. Re-rendering the whole chip row on every byte event
+   would thrash the UI (and rebuild video posters), so an existing ring is
+   patched in place; a full render only happens when the tile is missing. */
+var _vmProgressRenderAt = 0;
+var _vmProgressRenderTimer = null;
+function _vmPatchProgressRing(a){
+  var tile = null;
+  try {
+    tile = document.querySelector('.vm-composer-attach-tile[data-att-id="' + a.id + '"]');
+  } catch (e) { tile = null; }
+  if (!tile) return false;
+  var prog = tile.querySelector('.vm-composer-progress');
+  if (!prog) return false;
+  var circ = prog.querySelector('circle');
+  if (!circ) return false;
+  var pct = Math.max(0, Math.min(100, Number(a.progress) || 0));
+  var ring = 100.53; // 2 * PI * 16
+  try {
+    circ.style.strokeDasharray = ring;
+    circ.style.strokeDashoffset = ring * (1 - pct / 100);
+  } catch (e) { return false; }
+  if (pct >= 100) prog.classList.add('done'); else prog.classList.remove('done');
+  try { if (a.indeterminate) tile.classList.add('indeterminate'); else tile.classList.remove('indeterminate'); } catch (e) {}
+  return true;
+}
+function _vmSetAttachProgress(a, status, pct, indeterminate){
+  if (!a) return;
+  var p = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+  var ind = !!indeterminate;
+  if (a.status === status && a.progress === p && !!a.indeterminate === ind) return;
+  a.status = status || a.status;
+  a.progress = p;
+  a.indeterminate = ind;
+  if (status !== 'failed') a.error = '';
+  // Only patch a live ring; a terminal/ready state must do a full render so the
+  // ring is removed and the thumbnail appears.
+  var _inflight = (status === 'preparing' || status === 'uploading' ||
+                   status === 'processing' || status === 'retrying');
+  if (_inflight && _vmPatchProgressRing(a)) return;
+  var now = Date.now();
+  if (now - _vmProgressRenderAt > 120) {
+    _vmProgressRenderAt = now;
+    renderComposerChips();
+  } else if (!_vmProgressRenderTimer) {
+    _vmProgressRenderTimer = setTimeout(function(){
+      _vmProgressRenderTimer = null;
+      _vmProgressRenderAt = Date.now();
+      renderComposerChips();
+    }, 120);
+  }
+}
+
 function _vmAddAttachment(obj){
   obj.id = 'att_' + (++_vmAttachSeq) + '_' + Date.now();
   obj.status = obj.status || 'preparing';
@@ -5479,6 +5535,13 @@ function _vmReadImageAttachment(att) {
   if (!att || !att.file) return;
   _vmSetAttachStatus(att, 'preparing', {progress:0, indeterminate:true, error:''});
   var reader = new FileReader();
+  reader.onprogress = function(e){
+    if (e && e.lengthComputable && e.total) {
+      // Keep the ring determinate and cap at 99 until onload confirms success.
+      var pct = Math.min(99, Math.round((e.loaded / e.total) * 100));
+      _vmSetAttachProgress(att, 'preparing', pct, false);
+    }
+  };
   reader.onload = function(e){
     att.dataUrl = e.target.result;
     _vmSetAttachStatus(att, 'ready', {progress:100, indeterminate:false, error:''});
@@ -5513,13 +5576,18 @@ function _vmIsRealFile(value) {
 /* Read a video File as a data:video/...;base64 URI on demand.
    Called lazily at send time (not at selection time) so that large videos
    do not block the composer UI while the user is still picking files. */
-function _vmReadVideoAsDataUrl(att) {
+function _vmReadVideoAsDataUrl(att, onProgress) {
   if (!att || !_vmIsRealFile(att.file)) {
     return Promise.reject(new Error("This video is no longer available. Please attach it again."));
   }
   if (att.dataUrl) return Promise.resolve(att.dataUrl);
   return new Promise(function(resolve, reject) {
     var reader = new FileReader();
+    reader.onprogress = function(e){
+      if (onProgress && e && e.lengthComputable && e.total) {
+        onProgress(e.loaded, e.total);
+      }
+    };
     reader.onload = function(e){
       att.dataUrl = e.target.result;
       resolve(att.dataUrl);
@@ -5590,7 +5658,30 @@ function _vmVideoThumbnailDataUrl(att) {
 function _vmAddVideoAttachment(file) {
   var previewUrl = '';
   try { previewUrl = URL.createObjectURL(file); } catch(e) { previewUrl = ''; }
-  return _vmAddAttachment({kind:'video', name:file.name||'video', size:file.size||0, type:file.type||'', file:file, previewUrl:previewUrl, dataUrl:null, status:'ready', progress:100, indeterminate:false});
+  var att = _vmAddAttachment({kind:'video', name:file.name||'video', size:file.size||0, type:file.type||'', file:file, previewUrl:previewUrl, dataUrl:null, status:'preparing', progress:0, indeterminate:true});
+  _vmPrimeVideoAttachment(att);
+  return att;
+}
+
+/* Read the video into a base64 data URI at selection time so the composer ring
+   fills in proportion to the real file size and the send path never blocks on
+   a multi-second FileReader. Progress is byte-for-byte, not a fake timer. */
+function _vmPrimeVideoAttachment(att) {
+  if (!att || att._priming) return;
+  att._priming = true;
+  _vmReadVideoAsDataUrl(att, function(loaded, total){
+    var pct = total ? Math.round((loaded / total) * 100) : 0;
+    _vmSetAttachProgress(att, 'preparing', Math.min(99, pct), false);
+  }).then(function(){
+    att._priming = false;
+    _vmSetAttachProgress(att, 'ready', 100, false);
+    _vmSyncLegacyAttachments();
+  }).catch(function(err){
+    att._priming = false;
+    att.error = (err && err.message) || 'This video could not be read.';
+    _vmSetAttachProgress(att, 'failed', att.progress || 0, false);
+    _vmSyncLegacyAttachments();
+  });
 }
 
 function _vmReleasePreviewUrl(att) {
@@ -5659,9 +5750,9 @@ function _vmStartDocumentExtraction(att, isRetry){
   xhr.upload.onprogress = function(evt){
     if (evt && evt.lengthComputable) {
       var pct = Math.max(0, Math.min(100, Math.round((evt.loaded / evt.total) * 100)));
-      _vmSetAttachStatus(att, 'uploading', {progress:pct, indeterminate:false});
+      _vmSetAttachProgress(att, 'uploading', pct, false);
     } else {
-      _vmSetAttachStatus(att, 'uploading', {indeterminate:true});
+      _vmSetAttachProgress(att, 'uploading', att.progress || 0, true);
     }
   };
   xhr.upload.onload = function(){
@@ -5831,6 +5922,9 @@ function vmRetryAttachment(id){
   } else if (a.kind === 'image' && a.file) {
     _vmReadImageAttachment(a);
   } else if (a.kind === 'video' && a.file) {
+    // A failed local read is retried by priming the bytes again; an upload
+    // failure on an already-readable clip re-runs the existing analysis path.
+    if (!a.dataUrl) { _vmPrimeVideoAttachment(a); return; }
     // Retrying a failed video re-runs the one existing video pipeline, reusing
     // the SAME attachment and the SAME already-sent user message: no duplicate
     // message, no re-picking, no second object URL.
@@ -5957,12 +6051,10 @@ async function sendVideoForAnalysis(question, opts) {
     if (!isRetry || !vatt || !vatt.sent) {
         var msgVideoUrl = '';
         try { msgVideoUrl = URL.createObjectURL(file); } catch (e) { msgVideoUrl = ''; }
-        // Default prompt when the user taps Send with a video but no text.
-        var _vidPrompt = question
-            ? question
-            : "Analyze this video and describe what you see.";
-        addMessage(_vidPrompt + "\n\n🎬 " + file.name, "user",
-                   null, null, msgVideoUrl || null);
+        // Media-only sends render ONLY the media in the user bubble — no forced
+        // "Analyze this video..." caption. The backend receives the media with
+        // the conversation history and decides how to interpret it.
+        addMessage(question || "", "user", null, null, msgVideoUrl || null);
         if (vatt) {
             vatt.sent = true;
             // Separate from the composer preview: removing the card must not
@@ -5995,11 +6087,47 @@ async function sendVideoForAnalysis(question, opts) {
         fd.append("video", file);
         fd.append("question", question || "");
         fd.append("context", "chat");
-        var res = await fetch(apiUrl("/api/video/analyze"), {
-            method: "POST", credentials: "include", headers: authHeaders(), body: fd,
-            signal: vctl ? vctl.signal : undefined
+        // Let the backend tailor the no-caption prompt to this conversation.
+        try { fd.append("chat_id", currentChatId || ""); } catch (e) {}
+        // XHR (not fetch) so the attachment ring can show the true upload
+        // percentage from upload.onprogress instead of an indeterminate spinner.
+        var d = await new Promise(function(resolve){
+            var xhr = new XMLHttpRequest();
+            if (vatt) vatt.xhr = xhr;
+            xhr.open("POST", apiUrl("/api/video/analyze"), true);
+            xhr.withCredentials = true;
+            try {
+                var h = (typeof authHeaders === "function") ? authHeaders() : {};
+                Object.keys(h || {}).forEach(function(k){ try { xhr.setRequestHeader(k, h[k]); } catch(e){} });
+            } catch(e) {}
+            xhr.upload.onprogress = function(evt){
+                if (vatt && evt && evt.lengthComputable && evt.total) {
+                    var pct = Math.max(0, Math.min(100, Math.round((evt.loaded / evt.total) * 100)));
+                    _vmSetAttachProgress(vatt, 'uploading', pct, false);
+                }
+            };
+            xhr.upload.onload = function(){
+                if (vatt) _vmSetAttachProgress(vatt, 'processing', 100, true);
+            };
+            xhr.onload = function(){
+                if (vatt) vatt.xhr = null;
+                var parsed = {};
+                try { parsed = JSON.parse(xhr.responseText || "{}"); } catch(e) { parsed = {}; }
+                resolve(parsed);
+            };
+            xhr.onerror = function(){
+                if (vatt) vatt.xhr = null;
+                resolve({ status: "error", message: "Video upload failed. Tap Retry to try again." });
+            };
+            xhr.onabort = function(){
+                if (vatt) vatt.xhr = null;
+                resolve({ status: "error", message: "Video upload timed out. Tap Retry to try again." });
+            };
+            if (vctl && vctl.signal) {
+                try { vctl.signal.addEventListener("abort", function(){ try { xhr.abort(); } catch(e){} }); } catch(e) {}
+            }
+            xhr.send(fd);
         });
-        var d = await res.json();
         if (thinking && removeThinkingIndicator) removeThinkingIndicator(thinking);
         if (!d || d.status !== "success") {
             _failVideo((d && d.message) || 'Video analysis failed. Tap Retry to try again.');
@@ -6045,9 +6173,11 @@ function renderComposerChips() {
     vmChatAttachments.forEach(function(a){
       var tile = document.createElement('div');
       tile.className = 'vm-composer-attach-tile';
+      tile.dataset.attId = a.id;
       if (a.status === 'preparing' || a.status === 'uploading' ||
           a.status === 'processing' || a.status === 'retrying') {
         tile.classList.add('uploading');
+        if (a.indeterminate) tile.classList.add('indeterminate');
       }
 
       // Thumbnail content
@@ -6293,7 +6423,9 @@ function setInputPlaceholder(stateKey) {
         sending: "Sending...",
         thinking: name + " is thinking...",
     };
-    input.setAttribute("placeholder", map[stateKey] || map.idle);
+    // An unknown key may be a literal live-stage label ("Analyzing image...",
+    // "Searching the web...", "Synthesizing answer..."), so show it verbatim.
+    input.setAttribute("placeholder", map[stateKey] || stateKey || map.idle);
 }
 
 function updateSendButtonDim() {
@@ -15419,14 +15551,10 @@ window.send = async function () {
         stopListening();
     }
     var text = String(_vmSendOpts.message || _vmSendOpts.displayMessage || input.value || "").trim();
-    // Media-only messages: never send an empty prompt. Supply a clean analysis
-    // request so the model always has an instruction, even for 1..N videos/images.
-    var _vmQueuedAtts = (typeof vmChatAttachments !== 'undefined')
-        ? vmChatAttachments.filter(function(a){ return a && a.status !== 'removed' && a.status !== 'failed'; })
-        : [];
-    if (!text && _vmQueuedAtts.length) {
-        text = "Analyze the attached media and describe what you see.";
-    }
+    // Media-only messages are sent with NO injected prompt. The attached media
+    // travels natively alongside the conversation history and the backend's
+    // vision prompt decides how to interpret it (ongoing topic vs. new chat).
+    // The user's bubble must show ONLY their media, never a canned caption.
     // Bug 2 fix: tracks whether the user's bubble is already in the thread.
     // Once it is, an error must never dump the prompt back into the composer.
     var _vmUserMessageAppended = false;
@@ -15622,10 +15750,12 @@ window.send = async function () {
             addMessage(_vmDisplayMessage, "user", sentImage, null, null, null, null, null, _vmStructuredAttachments);
         } else if (sentDocs.length) {
             addMessage("", "user", sentImage, null, null, null, null, sentDocs, _vmStructuredAttachments);
-        } else if (sentImage && sentImage.length > 0) {
-            addMessage("Image attached", "user", sentImage, null, null, null, null, null, _vmStructuredAttachments);
+        } else if ((sentImage && sentImage.length > 0) || _vmStructuredAttachments.length) {
+            // Pure media-only turn: the bubble is the media, with no injected
+            // caption such as "Image attached" or "Analyze the attached media".
+            addMessage("", "user", sentImage, null, null, null, null, null, _vmStructuredAttachments);
         }
-        _vmUserMessageAppended = !!(_vmDisplayMessage || sentDocs.length || (sentImage && sentImage.length));
+        _vmUserMessageAppended = !!(_vmDisplayMessage || sentDocs.length || (sentImage && sentImage.length) || _vmStructuredAttachments.length);
         // Clear the composer immediately so a second tap cannot re-send and the
         // attachment chip never lingers while the reply is being prepared.
         input.value = "";
@@ -15674,6 +15804,20 @@ window.send = async function () {
             if (!window.__vmPreThinking && typeof addThinkingIndicator === 'function') {
                 try { window.__vmPreThinking = addThinkingIndicator(); } catch (e) {}
             }
+            // Live status: the vision round-trip gets a real stage label instead
+            // of an indefinite "Thinking...".
+            var _vmVisionLabel = _vmVisionVideos.length ? "Analyzing video..." : "Analyzing image...";
+            try { setInputPlaceholder(_vmVisionLabel); } catch (e) {}
+            try {
+                if (window.__vmPreThinking && window.__vmPreThinking._vmActivity) {
+                    window.__vmPreThinking._vmActivity.ingest({
+                        event_id: "vision_analyze",
+                        operation: _vmVisionVideos.length ? "video_analysis" : "image_analysis",
+                        status: "started",
+                        label: _vmVisionLabel
+                    });
+                }
+            } catch (e) {}
             try {
                 var _vmVision = await vmNvidiaAnalyzeImages(
                     _vmVisionImages,
@@ -15691,6 +15835,16 @@ window.send = async function () {
             } catch (e) {
                 _vmVisionResults.errors.push("Vision analysis error: " + String(e).slice(0,160));
             } finally {
+                try {
+                    if (window.__vmPreThinking && window.__vmPreThinking._vmActivity) {
+                        window.__vmPreThinking._vmActivity.ingest({
+                            event_id: "vision_analyze",
+                            operation: _vmVisionVideos.length ? "video_analysis" : "image_analysis",
+                            status: "completed",
+                            label: _vmVisionLabel
+                        });
+                    }
+                } catch (e) {}
                 setThinkingState(false);
                 _sendAbortController = null;
                 _sendAborted = false;
@@ -15774,10 +15928,10 @@ window.send = async function () {
        create/edit/reframe prompt (or any image attachment) and drive the
        existing thinking pill through Analyzing → Crafting → almost ready,
        so the UI never freezes on "Thinking..." while SSE is buffered. */
-    // Base detection on the user's own wording, never on the appended
+    // Base detection on the user's own wording only — never the appended
     // "[Visual Analysis Findings]" block (which could mention "image"/"video").
     var _vmClientMediaType = _vmDetectMediaIntent(
-        _vmDisplayMessage || text,
+        _vmDisplayMessage,
         !!(sentImage && sentImage.length) || !!_hasImage,
         !!_hasVideo
     );
@@ -15946,6 +16100,7 @@ window.send = async function () {
         var decoder = new TextDecoder("utf-8");
         var buffer = "";
         var fullReply = "";
+        var _vmSynthLabelSent = false;
         // Media frames can arrive before the final [[IMAGE_CARD: ...]] text.
         // Queue them and render only after the complete reply is known.
         var _vmPendingStreamMedia = [];
@@ -16052,6 +16207,15 @@ window.send = async function () {
                 if (evt.intent) {
                     if (evt.intent === "generating_image" || evt.intent === "generating_video") {
                         _vmSawMediaIntent = true;
+                    }
+                    if (evt.intent === "searching_web" && thinking && thinking._vmActivity) {
+                        thinking._vmActivity.ingest({
+                            event_id: "search_web",
+                            operation: "web_search",
+                            status: "started",
+                            label: "Searching the web..."
+                        });
+                        try { setInputPlaceholder("Searching the web..."); } catch (e) {}
                     }
                     if (!statusIndicator) {
                         // Keep the thinking/activity indicator mounted through
@@ -16178,11 +16342,24 @@ window.send = async function () {
                 if (evt.thinking_process) {
                     var tp = evt.thinking_process;
                     if (thinking && thinking._vmActivity) {
+                        var _tpStep = String(tp.step || "reasoning");
+                        var _tpLabel = String(tp.label || "").trim();
+                        // Normalise backend stages into human status labels so the
+                        // pill reads Analyzing image/video, Searching the web, or
+                        // Synthesizing answer instead of a static "Thinking...".
+                        var _tpMapped = "";
+                        if (/search|research|web|lookup|look_up/i.test(_tpStep)) _tpMapped = "Searching the web...";
+                        else if (/synthes|generat|answer|writ|reply|compos/i.test(_tpStep)) _tpMapped = "Synthesizing answer...";
+                        else if (/video/i.test(_tpStep)) _tpMapped = "Analyzing video...";
+                        else if (/image|vision|photo/i.test(_tpStep)) _tpMapped = "Analyzing image...";
+                        if (!_tpLabel || /^thinking\s*\.{0,3}$/i.test(_tpLabel)) {
+                            _tpLabel = _tpMapped || "Thinking...";
+                        }
                         thinking._vmActivity.ingest({
-                            event_id: "tp_" + (tp.step || "step"),
-                            operation: tp.step || "reasoning",
+                            event_id: "tp_" + (_tpStep || "step"),
+                            operation: _tpStep || "reasoning",
                             status: "started",
-                            label: tp.label || "Thinking..."
+                            label: _tpLabel
                         });
                     }
                     continue;
@@ -16323,6 +16500,18 @@ window.send = async function () {
                     if (statusIndicator) {
                         statusIndicator.remove();
                         statusIndicator = null;
+                    }
+                    if (!_vmSynthLabelSent && thinking && thinking._vmActivity) {
+                        _vmSynthLabelSent = true;
+                        try {
+                            thinking._vmActivity.ingest({
+                                event_id: "synthesizing_answer",
+                                operation: "response_preparation",
+                                status: "started",
+                                label: "Synthesizing answer..."
+                            });
+                            setInputPlaceholder("Synthesizing answer...");
+                        } catch (e) {}
                     }
                     if (!bubbleEl) {
                         var live = VMEnsureLiveAssistantBubble(thinking, _regenCtx, _vmTurnGuard ? _vmTurnGuard.turnId : "");
