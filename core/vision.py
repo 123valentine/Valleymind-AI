@@ -310,23 +310,27 @@ class VisionService:
                         prefix=f"nvidia_video_{os.getpid()}_", suffix=".mp4"
                     )
                     os.close(_fd)
-                    cmd = [
-                        exe, "-y", "-i", video_path,
-                        "-t", str(self.NVIDIA_MAX_VIDEO_SECONDS),
-                        "-vf", "fps=8,scale=-2:720", "-an",
-                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
-                        "-pix_fmt", "yuv420p", scratch,
-                    ]
-                    proc = subprocess.run(cmd, capture_output=True, timeout=300)
-                    if (proc.returncode != 0 or not os.path.exists(scratch)
-                            or os.path.getsize(scratch) <= 0):
-                        if needs_conversion:
-                            return None, "This video could not be prepared for analysis."
-                    else:
-                        source = scratch
+                    # Fast keyframe storyboard: 6-8 frames evenly spaced across
+                    # the WHOLE clip, scaled to <=480px and grabbed with
+                    # input-level seeks. A full-video re-encode can take minutes
+                    # (>90s) and trips Render/browser "Failed to fetch"
+                    # timeouts; this finishes in a few seconds even for 2-5
+                    # minute clips.
+                    from core.video_vision import build_keyframe_proxy
+                    proxy = build_keyframe_proxy(
+                        video_path, scratch, frames=8, max_width=480
+                    )
+                    if proxy:
+                        source = proxy
                         mime = "video/mp4"
                         if os.path.getsize(source) > self.NVIDIA_MAX_VIDEO_SIZE_BYTES:
                             return None, "Video is still too large after preparation for analysis."
+                    elif needs_conversion or size > self.NVIDIA_MAX_INLINE_VIDEO_BYTES:
+                        return None, "This video could not be prepared for analysis."
+                    else:
+                        # Valid container we could not shrink further: send the
+                        # original bytes and let the provider decide.
+                        source = video_path
 
             with open(source, "rb") as fh:
                 data = fh.read()

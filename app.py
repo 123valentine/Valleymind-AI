@@ -2552,6 +2552,10 @@ def chat():
         image_data = str(data.get("image") or "").strip()
         display_message = _request_display_message(data, message)
         attachments = _request_attachments(data, image_data)
+        # Attachment-only turns are valid: an empty composer with files still
+        # needs a routing prompt, while the visible bubble stays media-only.
+        if not message and attachments:
+            message = "Please analyze the attached media."
         context = str(data.get("context") or "").strip()
         confirm_generation = bool(data.get("confirm_generation"))
         attached_video_for_intent = has_video_edit_attachment(message)
@@ -2618,6 +2622,15 @@ def chat():
             # browser's /api/editing/run bridge. It must never become a prompt for
             # text-to-video generation, even when a stale pending asset says so.
             if attached_video:
+                has_image, has_text, has_video = False, True, False
+
+            # Mixed-attachment analysis (image + document + video) is one
+            # conversational turn: documents ride in the message text and the
+            # media is already analysed, so never route it to fresh generation.
+            if attachments and (
+                "video" in attached_kinds
+                or any(a.get("type") in ("document", "file") for a in attachments)
+            ):
                 has_image, has_text, has_video = False, True, False
 
             # An attached photo plus edit language is an image-edit request even
@@ -2712,6 +2725,12 @@ def _request_attachments(data: dict, image_data: str = "") -> list:
             "url": str(item.get("url") or "").strip(),
             "name": str(item.get("name") or "").strip(),
         }
+        try:
+            _size = int(item.get("size") or 0)
+        except Exception:
+            _size = 0
+        if _size > 0:
+            entry["size"] = _size
         if not any(entry.values()):
             continue
         fingerprint = (entry["type"], entry["url"], entry["name"])
@@ -4254,6 +4273,10 @@ def chat_stream():
         image_data = str(data.get("image") or "").strip()
         display_message = _request_display_message(data, message)
         attachments = _request_attachments(data, image_data)
+        # Attachment-only turns are valid: an empty composer with files still
+        # needs a routing prompt, while the visible bubble stays media-only.
+        if not message and attachments:
+            message = "Please analyze the attached media."
         context = str(data.get("context") or "").strip()
         confirm_generation = bool(data.get("confirm_generation"))
         attached_video_for_intent = has_video_edit_attachment(message)
@@ -4323,6 +4346,15 @@ def chat_stream():
         # An uploaded clip is edited in place by the browser's /api/editing/run
         # bridge. It must never be routed to text-to-video generation.
         if attached_video:
+            has_image, has_text, has_video = False, True, False
+
+        # Mixed-attachment analysis (image + document + video) is one
+        # conversational turn: documents ride in the message text and the
+        # media is already analysed, so never route it to fresh generation.
+        if attachments and (
+            "video" in attached_kinds
+            or any(a.get("type") in ("document", "file") for a in attachments)
+        ):
             has_image, has_text, has_video = False, True, False
 
         # Chat photo + edit language must reach the identity-preserving pipeline.

@@ -429,6 +429,19 @@
     position:relative !important;
     box-sizing:border-box !important;
   }
+  /* Collapsed/retired loader slot: must beat the display:block !important above,
+     otherwise an emptied 280x280 slot leaves a giant blank gap between the
+     user bubble and the finished media card during live generation. */
+  .vm-chat-media-slot.vm-slot-empty {
+    display:none !important;
+    width:0 !important;
+    height:0 !important;
+    min-height:0 !important;
+    margin:0 !important;
+    padding:0 !important;
+    border:0 !important;
+    overflow:hidden !important;
+  }
   .vm-media-loader-card {
     display:flex !important;
     width:100% !important;
@@ -1860,7 +1873,10 @@
   body.sidebar-collapsed #topHeader { left:0 !important; }
   body.sidebar-collapsed #mainArea { margin-left:0 !important; }
   body.sidebar-collapsed .mobile-toggle { display:flex !important; }
-  #authScreen { min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px 16px; overflow-y:auto; box-sizing:border-box; }
+  /* Auth card is hidden until the stored session check resolves. This prevents
+     a 1-2 second Sign-Up flash for returning users (JS reveals it on
+     login-required / logout / 401 via setAppVisible(false)). */
+  #authScreen { min-height:100vh; display:none; align-items:center; justify-content:center; padding:24px 16px; overflow-y:auto; box-sizing:border-box; }
   .vm-auth-card {
     width:min(430px,100%); box-sizing:border-box;
     background:linear-gradient(180deg, rgba(15,23,42,0.94), rgba(8,13,24,0.96));
@@ -2682,6 +2698,65 @@
     font-size:14px;
   }
 
+  /* ── Document cover thumbnails + full-screen preview modal ──────────── */
+  .vm-doc-badge{
+    position:absolute; right:4px; bottom:4px; z-index:2;
+    background:#1d4ed8; color:#fff; font-size:9px; font-weight:700;
+    letter-spacing:.4px; padding:2px 5px; border-radius:5px; line-height:1.3;
+    font-family:'Inter',sans-serif; pointer-events:none;
+  }
+  .vm-composer-attach-doc{
+    width:100%; height:100%; display:flex; flex-direction:column;
+    align-items:center; justify-content:center; gap:4px;
+    background:linear-gradient(180deg,#f8fafc,#e2e8f0); color:#334155;
+  }
+  .vm-composer-attach-doc .doc-icon{ font-size:20px; line-height:1; }
+  .vm-composer-attach-doc .doc-ext{ font-size:10px; font-weight:700; letter-spacing:.5px; }
+  .vm-doc-modal-overlay{
+    position:fixed; inset:0; z-index:12000; display:none;
+    align-items:center; justify-content:center; padding:16px;
+    background:rgba(3,8,20,0.86); -webkit-backdrop-filter:blur(3px); backdrop-filter:blur(3px);
+  }
+  .vm-doc-modal-overlay.open{ display:flex; }
+  .vm-doc-modal{
+    width:min(920px,100%); max-height:92vh; display:flex; flex-direction:column;
+    background:#0b1220; border:1px solid rgba(148,163,184,0.25);
+    border-radius:16px; overflow:hidden; box-shadow:0 24px 60px rgba(0,0,0,0.55);
+  }
+  .vm-doc-modal-head{
+    display:flex; align-items:center; gap:10px; padding:12px 14px;
+    border-bottom:1px solid rgba(148,163,184,0.16); background:#0b1220;
+  }
+  .vm-doc-modal-meta{ min-width:0; flex:1; display:flex; flex-direction:column; gap:2px; }
+  .vm-doc-modal-title{
+    font-size:14px; font-weight:600; color:#e2e8f0; font-family:'Inter',sans-serif;
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  }
+  .vm-doc-modal-sub{ font-size:11px; color:#94a3b8; font-family:'Inter',sans-serif; }
+  .vm-doc-modal-close{
+    flex-shrink:0; width:34px; height:34px; border-radius:10px; border:none;
+    background:rgba(148,163,184,0.14); color:#e2e8f0; font-size:20px; line-height:1;
+    cursor:pointer; display:flex; align-items:center; justify-content:center;
+  }
+  .vm-doc-modal-close:hover{ background:rgba(148,163,184,0.26); }
+  .vm-doc-modal-body{
+    overflow:auto; padding:16px; background:#0f172a;
+    display:flex; flex-direction:column; gap:14px; align-items:center;
+  }
+  .vm-doc-page-canvas{
+    width:100%; max-width:820px; height:auto; display:block;
+    border-radius:10px; background:#fff; box-shadow:0 8px 24px rgba(0,0,0,0.35);
+  }
+  .vm-doc-modal-text{
+    width:100%; max-width:820px; margin:0; padding:18px 20px;
+    background:#fff; color:#1e293b; border-radius:10px; white-space:pre-wrap;
+    word-break:break-word; font:13px/1.65 'Inter',ui-monospace,monospace;
+    box-shadow:0 8px 24px rgba(0,0,0,0.35);
+  }
+  .vm-doc-modal-note{
+    color:#94a3b8; font-size:12px; text-align:center; font-family:'Inter',sans-serif;
+  }
+
   /* Pasted conversation action bar. */
   .vm-paste-action-bar{ display:flex;align-items:center;gap:8px;margin:8px 0;padding:10px 12px;border:1px solid rgba(0,212,255,0.25);border-radius:10px;background:rgba(0,212,255,0.08);font-size:13px;color:#e2e8f0;flex-wrap:wrap; }
 
@@ -2856,7 +2931,7 @@
     /* Compact composer: textarea/wave full-width row above; bottom row = +,persona left + mic,send right */
     #composer{ padding:8px; border-radius:16px; max-height: 42dvh; overflow:hidden; display:flex; flex-direction:column; gap:5px; }
     #composerRow{ display:flex; flex-direction:column; gap:6px; width:100%; }
-    #chatInput{ order:1; width:100%; flex:none; min-height:44px; max-height:140px; }
+    #chatInput{ order:1; width:100%; flex:none; min-height:44px; max-height:180px; }
     #vmWaveContainer{ order:1; width:100%; }
     #micWordsCounter{ order:1; }
     #composerBtnRow{ order:2; width:100%; display:flex; align-items:center; gap:6px; }
@@ -3906,7 +3981,7 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
 
           <!-- Textarea (autogrows via JS) -->
           <textarea id="chatInput" rows="1" placeholder="Reply to Marcus..."
-            style="flex:1;background:transparent;border:none;outline:none;box-shadow:none;color:white;font-size:15px;line-height:1.5;resize:none;padding:8px 4px;min-height:44px;max-height:140px;font-family:'Inter',sans-serif;overflow-y:auto;scrollbar-width:none;-ms-overflow-style:none;"></textarea>
+            style="flex:1;background:transparent;border:none;outline:none;box-shadow:none;color:white;font-size:15px;line-height:1.5;resize:none;padding:8px 4px;min-height:44px;max-height:180px;font-family:'Inter',sans-serif;overflow-y:auto;transition:height 0.12s ease;scrollbar-width:none;-ms-overflow-style:none;"></textarea>
 
           <!-- Live waveform (replaces textarea row while listening) -->
           <div id="vmWaveContainer" style="display:none"><div id="vmWaveBars"></div></div>
@@ -4120,6 +4195,9 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
                    color:#e2e8f0;border-radius:9px;padding:7px 16px;font-size:13px;cursor:pointer;">Close</button>
   </div>
 </div>
+
+<!-- Document preview modal host (populated on demand by vmOpenDocPreview). -->
+<div id="vmDocPreviewModal" class="vm-doc-modal-overlay" aria-hidden="true" style="display:none;"></div>
 
 <!-- OUR OWN notification opt-in prompt. Shown before the browser's native
      dialog, because a reflexive native "Block" is permanent. -->
@@ -4998,6 +5076,9 @@ const VALLEY_DEBUG = false;
 
 let authCheckComplete = false;
 let isAuthenticated = false;
+/* True from boot until /auth/status resolves. While true, setAppVisible(false)
+   must NOT reveal the Sign-Up card (that caused the startup flash). */
+let authCheckInFlight = true;
 let authCheckPromise = null;
 let sessionsLoading = false;
 let sessionsLoadError = "";
@@ -5317,7 +5398,12 @@ function setAppVisible(isVisible) {
     const header = document.getElementById("topHeader");
     const main = document.getElementById("mainArea");
 
-    if (auth) auth.style.display = isVisible ? "none" : "flex";
+    if (auth) {
+        // Never reveal Sign-Up/Login while the stored-session check is still in
+        // flight; only show it once we know no valid session exists.
+        auth.style.display = isVisible ? "none" : (authCheckInFlight ? "none" : "flex");
+        auth.style.visibility = "visible";
+    }
     if (!isVisible) {
         // Sign Up is the primary entry point for first-time visitors.
         setAuthTab("signup");
@@ -5769,6 +5855,14 @@ function _vmStartDocumentExtraction(att, isRetry){
           att.warning = resp.warning || '';
           if (!att.extractedText && !att.warning) att.warning = 'No readable text was extracted from this document.';
           _vmSetAttachStatus(att, 'ready', {progress:100, indeterminate:false, error:'', extractedText:att.extractedText, warning:att.warning});
+          // Text/office covers are drawn from the extracted text, so redraw
+          // them now that the real content is available (PDF covers keep the
+          // rendered Page 1). Cache the File + text for the sent-bubble modal.
+          try {
+            if (_vmDocExtLabel(att.name, att.type) !== 'PDF') att.coverDataUrl = '';
+            _vmBuildDocCover(att).then(function(){ _vmDocCachePut(att); try { renderComposerChips(); } catch(e){} });
+          } catch (e) {}
+          _vmDocCachePut(att);
           _vmSyncLegacyAttachments();
           return;
         }
@@ -5837,11 +5931,562 @@ window.addEventListener('offline', function(){
   });
 });
 
+/* ── Document covers: real PDF page 1, or a formatted text page ───────────
+   Every attached document gets a visual "frontage" thumbnail (96x96) instead
+   of a paperclip: PDFs render Page 1 with pdf.js, text/office files draw the
+   title and first ~10 preview lines on a clean page card. Tapping any cover
+   opens a full preview modal (all PDF pages or scrollable text). ───────── */
+var _vmPdfJsPromise = null;
+var _vmPdfCdnBase = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/";
+function _vmLoadPdfJs(){
+  if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+  if (_vmPdfJsPromise) return _vmPdfJsPromise;
+  _vmPdfJsPromise = new Promise(function(resolve, reject){
+    var sources = [
+      _vmPdfCdnBase + "pdf.min.js",
+      "https://unpkg.com/pdfjs-dist@3.11.174/build/pdf.min.js"
+    ];
+    var idx = 0;
+    function attempt(){
+      if (idx >= sources.length) { _vmPdfJsPromise = null; reject(new Error("pdf.js unavailable")); return; }
+      var script = document.createElement("script");
+      script.src = sources[idx++];
+      script.async = true;
+      script.onload = function(){
+        try {
+          if (window.pdfjsLib && window.pdfjsLib.GlobalWorkerOptions) {
+            window.pdfjsLib.GlobalWorkerOptions.workerSrc = _vmPdfCdnBase + "pdf.worker.min.js";
+          }
+        } catch (e) {}
+        if (window.pdfjsLib) resolve(window.pdfjsLib); else attempt();
+      };
+      script.onerror = attempt;
+      document.head.appendChild(script);
+    }
+    attempt();
+  });
+  return _vmPdfJsPromise;
+}
+
+function _vmDocExtLabel(name, type){
+  var n = String(name || "").toLowerCase();
+  if (/\.pdf$/.test(n)) return "PDF";
+  var m = n.match(/\.([a-z0-9]{1,5})$/);
+  if (m) return m[1].toUpperCase();
+  if (/pdf/i.test(String(type || ""))) return "PDF";
+  if (/word|officedocument\.wordprocessing/i.test(String(type || ""))) return "DOCX";
+  if (/text\/plain/i.test(String(type || ""))) return "TXT";
+  return "FILE";
+}
+
+function _vmRenderPdfPageToCanvas(pdf, pageNumber, maxW, maxH){
+  return pdf.getPage(pageNumber).then(function(page){
+    var base = page.getViewport({ scale: 1 });
+    var scale = Math.min(maxW / base.width, maxH / base.height);
+    scale = Math.max(0.2, Math.min(scale, 4));
+    var viewport = page.getViewport({ scale: scale });
+    var canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.ceil(viewport.width));
+    canvas.height = Math.max(1, Math.ceil(viewport.height));
+    var ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("canvas unavailable");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    return page.render({ canvasContext: ctx, viewport: viewport }).promise.then(function(){ return canvas; });
+  });
+}
+
+function _vmWrapCanvasText(ctx, text, x, y, maxWidth, lineHeight, maxLines){
+  var words = String(text || "").replace(/\s+/g, " ").trim().split(" ");
+  var line = "", lines = 0;
+  for (var i = 0; i < words.length; i++) {
+    var test = line ? line + " " + words[i] : words[i];
+    if (ctx.measureText(test).width > maxWidth && line) {
+      if (lines >= maxLines - 1) {
+        // Last allowed line: truncate with an ellipsis.
+        while (line && ctx.measureText(line + "…").width > maxWidth) line = line.slice(0, -1);
+        ctx.fillText(line + "…", x, y + lines * lineHeight);
+        return lines + 1;
+      }
+      ctx.fillText(line, x, y + lines * lineHeight);
+      line = words[i];
+      lines++;
+    } else {
+      line = test;
+    }
+  }
+  if (line && lines < maxLines) { ctx.fillText(line, x, y + lines * lineHeight); lines++; }
+  return lines;
+}
+
+function _vmPaintDocBadge(ctx, W, H, label){
+  var text = String(label || "FILE");
+  ctx.font = "700 22px Inter, sans-serif";
+  var w = Math.max(56, ctx.measureText(text).width + 26);
+  var h = 34, x = W - w - 12, y = H - h - 12;
+  ctx.fillStyle = "#1d4ed8";
+  if (ctx.roundRect) { ctx.beginPath(); ctx.roundRect(x, y, w, h, 8); ctx.fill(); }
+  else { ctx.fillRect(x, y, w, h); }
+  ctx.fillStyle = "#ffffff";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, x + 13, y + h / 2 + 1);
+}
+
+function _vmComposeDocCover(pageCanvas, label){
+  var W = 320, H = 320;
+  var canvas = document.createElement("canvas");
+  canvas.width = W; canvas.height = H;
+  var ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#e8eef6"; ctx.fillRect(0, 0, W, H);
+  var pad = 16, areaW = W - pad * 2, areaH = H - pad * 2 - 30;
+  if (pageCanvas) {
+    var scale = Math.min(areaW / pageCanvas.width, areaH / pageCanvas.height);
+    var dw = pageCanvas.width * scale, dh = pageCanvas.height * scale;
+    var dx = (W - dw) / 2, dy = pad + (areaH - dh) / 2;
+    ctx.save();
+    ctx.shadowColor = "rgba(15,23,42,0.28)"; ctx.shadowBlur = 10; ctx.shadowOffsetY = 4;
+    ctx.fillStyle = "#ffffff"; ctx.fillRect(dx, dy, dw, dh);
+    ctx.restore();
+    try { ctx.drawImage(pageCanvas, dx, dy, dw, dh); } catch (e) {}
+  }
+  _vmPaintDocBadge(ctx, W, H, label);
+  return canvas.toDataURL("image/jpeg", 0.82);
+}
+
+function _vmComposeTextCover(text, label, name){
+  var W = 320, H = 320;
+  var canvas = document.createElement("canvas");
+  canvas.width = W; canvas.height = H;
+  var ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#e8eef6"; ctx.fillRect(0, 0, W, H);
+  var pad = 20, pageW = W - pad * 2, pageH = H - pad * 2;
+  ctx.save();
+  ctx.shadowColor = "rgba(15,23,42,0.28)"; ctx.shadowBlur = 12; ctx.shadowOffsetY = 5;
+  ctx.fillStyle = "#ffffff";
+  if (ctx.roundRect) { ctx.beginPath(); ctx.roundRect(pad, pad, pageW, pageH, 8); ctx.fill(); }
+  else { ctx.fillRect(pad, pad, pageW, pageH); }
+  ctx.restore();
+  // Header band
+  ctx.fillStyle = "#f1f5f9";
+  ctx.fillRect(pad, pad, pageW, 44);
+  // Title (file name, trimmed to one line)
+  ctx.fillStyle = "#0f172a";
+  ctx.font = "700 18px Inter, sans-serif";
+  ctx.textBaseline = "middle";
+  var title = String(name || "Document");
+  if (title.length > 30) title = title.slice(0, 27) + "…";
+  ctx.fillText(title, pad + 14, pad + 23);
+  // Body preview lines
+  var raw = String(text || "").replace(/\r/g, "");
+  var lines = raw.split("\n").map(function(l){ return l.replace(/^[#>*\-\s]+/, "").trim(); })
+                 .filter(function(l){ return !!l; }).slice(0, 10);
+  var body = lines.length ? lines.join(" ") : (name || "Attached document");
+  ctx.fillStyle = "#334155";
+  ctx.font = "13px Inter, sans-serif";
+  ctx.textBaseline = "top";
+  _vmWrapCanvasText(ctx, body, pad + 14, pad + 60, pageW - 28, 19, 9);
+  _vmPaintDocBadge(ctx, W, H, label);
+  return canvas.toDataURL("image/jpeg", 0.82);
+}
+
+function _vmReadDocumentText(att){
+  if (att && att.extractedText) return Promise.resolve(String(att.extractedText));
+  var file = att && att.file;
+  if (!file) return Promise.resolve("");
+  var isTexty = /\.(txt|md|markdown|csv|json|log|tsv|xml|html)$/i.test(att.name || "")
+    || /^text\//i.test(file.type || "");
+  if (!isTexty) return Promise.resolve("");
+  return new Promise(function(resolve){
+    try {
+      var reader = new FileReader();
+      reader.onload = function(){ resolve(String(reader.result || "")); };
+      reader.onerror = function(){ resolve(""); };
+      reader.readAsText(file);
+    } catch (e) { resolve(""); }
+  });
+}
+
+function _vmBuildDocCover(att){
+  if (!att) return Promise.resolve("");
+  if (att.coverDataUrl) return Promise.resolve(att.coverDataUrl);
+  if (att._coverPromise) return att._coverPromise;
+  var label = _vmDocExtLabel(att.name, att.type);
+  var isPdf = label === "PDF";
+  var work;
+  if (isPdf && att.file) {
+    work = _vmLoadPdfJs().then(function(pdfjs){
+      return new Promise(function(resolve, reject){
+        var reader = new FileReader();
+        reader.onload = function(){
+          try {
+            pdfjs.getDocument({ data: new Uint8Array(reader.result) }).promise
+              .then(function(pdf){ return _vmRenderPdfPageToCanvas(pdf, 1, 300, 330); })
+              .then(resolve).catch(reject);
+          } catch (e) { reject(e); }
+        };
+        reader.onerror = function(){ reject(new Error("read failed")); };
+        reader.readAsArrayBuffer(att.file);
+      }).then(function(pageCanvas){ return _vmComposeDocCover(pageCanvas, label); });
+    });
+  } else {
+    work = _vmReadDocumentText(att).then(function(text){
+      return _vmComposeTextCover(text, label, att.name);
+    });
+  }
+  att._coverPromise = work.then(function(url){
+    if (url) att.coverDataUrl = url;
+    att._coverPromise = null;
+    return url;
+  }).catch(function(){
+    att._coverPromise = null;
+    var url = _vmComposeTextCover("", label, att.name);
+    att.coverDataUrl = url;
+    return url;
+  });
+  return att._coverPromise;
+}
+
+function _vmFormatBytes(n){
+  n = Number(n) || 0;
+  if (!n) return "";
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(0) + " KB";
+  return (n / 1024 / 1024).toFixed(1) + " MB";
+}
+
+/* Truncate a single canvas text line so it always fits maxWidth. */
+function _vmFitCanvasLine(ctx, line, maxWidth){
+  var s = String(line || "");
+  if (ctx.measureText(s).width <= maxWidth) return s;
+  while (s.length > 1 && ctx.measureText(s + "…").width > maxWidth) s = s.slice(0, -1);
+  return s + "…";
+}
+
+/* Crisp mini-page frontage for text-ish documents (DOCX/TXT/MD/CSV/...):
+   white page, file name in the header band, the first ~8 lines of text and a
+   blue file-type badge. Also the offline fallback for PDFs when pdf.js is
+   unavailable. */
+function _vmMiniDocPageCanvas(att, label, text){
+  var W = 256, H = 256, pad = 14;
+  var canvas = document.createElement("canvas");
+  canvas.width = W; canvas.height = H;
+  var ctx = canvas.getContext("2d");
+  if (!ctx) return canvas;
+  ctx.fillStyle = "#e8eef6"; ctx.fillRect(0, 0, W, H);
+  var pageW = W - pad * 2, pageH = H - pad * 2;
+  ctx.save();
+  ctx.shadowColor = "rgba(15,23,42,0.28)"; ctx.shadowBlur = 9; ctx.shadowOffsetY = 4;
+  ctx.fillStyle = "#ffffff";
+  if (ctx.roundRect) { ctx.beginPath(); ctx.roundRect(pad, pad, pageW, pageH, 8); ctx.fill(); }
+  else { ctx.fillRect(pad, pad, pageW, pageH); }
+  ctx.restore();
+  // Header band + document title
+  ctx.fillStyle = "#f1f5f9";
+  ctx.fillRect(pad, pad, pageW, 36);
+  ctx.fillStyle = "#0f172a";
+  ctx.font = "700 13px Inter, sans-serif";
+  ctx.textBaseline = "middle";
+  var title = String((att && att.name) || "Document").replace(/\.[a-z0-9]{1,5}$/i, "");
+  ctx.fillText(_vmFitCanvasLine(ctx, title, pageW - 24), pad + 12, pad + 19);
+  // Body: first ~8 non-empty lines, wrapped/clipped to the page width.
+  var raw = String(text || "").replace(/\r/g, "").split("\n")
+    .map(function(l){ return l.replace(/^[#>*\-\s]+/, "").trim(); })
+    .filter(function(l){ return !!l; });
+  if (!raw.length) raw = [String(label || "FILE") + " document", "Open to preview the full contents."];
+  ctx.fillStyle = "#334155";
+  ctx.font = "10px Inter, sans-serif";
+  ctx.textBaseline = "top";
+  var maxLines = 8, lineH = 15, y = pad + 48;
+  for (var i = 0; i < raw.length && i < maxLines; i++) {
+    ctx.fillText(_vmFitCanvasLine(ctx, raw[i], pageW - 24), pad + 12, y + i * lineH);
+  }
+  // File-type badge (bottom-right of the page)
+  var badge = String(label || "FILE");
+  ctx.font = "700 10px Inter, sans-serif";
+  var bw = Math.max(30, ctx.measureText(badge).width + 14), bh = 18;
+  var bx = W - pad - bw - 8, by = H - pad - bh - 8;
+  ctx.fillStyle = "#1d4ed8";
+  if (ctx.roundRect) { ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 5); ctx.fill(); }
+  else { ctx.fillRect(bx, by, bw, bh); }
+  ctx.fillStyle = "#ffffff";
+  ctx.textBaseline = "middle";
+  ctx.fillText(badge, bx + 7, by + bh / 2 + 1);
+  return canvas;
+}
+
+/* Paint a document front page into a composer tile (64x64). PDFs render page 1
+   through pdf.js; DOCX/TXT/MD/CSV and other text files get a crisp mini-page
+   canvas with the title, first ~8 lines and a file-type badge. If pdf.js is
+   unavailable (offline) the mini-page fallback is used, so the tile never
+   stays a bare paperclip. */
+function _vmPaintDocTile(tile, att, ext){
+  if (!tile || !att) return;
+  var label = ext || _vmDocExtLabel(att.name, att.type);
+  var paint = function(src){
+    // Replace only the previously painted frontage; keep the X remove button
+    // and the upload progress ring that renderComposerChips appends to the tile.
+    var stale = tile.querySelectorAll("img, .vm-composer-attach-doc, .vm-doc-badge");
+    for (var si = stale.length - 1; si >= 0; si--) {
+      try { stale[si].remove(); } catch (e) {}
+    }
+    if (src) {
+      var im = document.createElement("img");
+      im.src = src;
+      im.alt = att.name || "Document";
+      im.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;";
+      tile.insertBefore(im, tile.firstChild || null);
+      att.cover = att.cover || src;
+      att.coverDataUrl = att.coverDataUrl || src;
+    } else {
+      var ph = document.createElement("div");
+      ph.className = "vm-composer-attach-doc";
+      ph.innerHTML = '<div class="doc-icon">📄</div><div class="doc-ext">' + label + '</div>';
+      tile.insertBefore(ph, tile.firstChild || null);
+    }
+    var badge = document.createElement("div");
+    badge.className = "vm-doc-badge";
+    badge.textContent = label;
+    tile.appendChild(badge);
+    try { if (typeof _vmDocCachePut === "function") _vmDocCachePut(att); } catch (e) {}
+  };
+  var fallback = function(text){
+    try { paint(_vmMiniDocPageCanvas(att, label, text).toDataURL("image/jpeg", 0.9)); }
+    catch (e) { paint(""); }
+  };
+
+  var cover = att.cover || att.coverDataUrl || "";
+  if (!cover && typeof _vmDocCacheGet === "function") {
+    var cached = _vmDocCacheGet(att.name);
+    if (cached && cached.cover) cover = cached.cover;
+  }
+  if (cover) { paint(cover); return; }
+
+  if (label === "PDF") {
+    var work = (typeof _vmBuildDocCover === "function")
+      ? _vmBuildDocCover(att)
+      : Promise.resolve("");
+    work.then(function(url){
+      if (url) { att.cover = url; paint(url); }
+      else fallback(att.extractedText || att.text || "");
+    }).catch(function(){ fallback(att.extractedText || att.text || ""); });
+    return;
+  }
+
+  var text = String(att.extractedText || att.text || "");
+  if (text) { fallback(text); return; }
+  if (att.file && typeof _vmReadDocumentText === "function") {
+    _vmReadDocumentText(att).then(function(t){ fallback(t); }).catch(function(){ fallback(""); });
+    return;
+  }
+  fallback("");
+}
+
+/* Session cache so a sent bubble can still open the full document even after
+   the composer is cleared. Keyed by filename (documents are user-unique). */
+var _vmDocCache = {};
+function _vmDocCachePut(att){
+  if (!att || !att.name) return;
+  try {
+    _vmDocCache[String(att.name).toLowerCase()] = {
+      file: att.file || null,
+      text: att.extractedText || "",
+      size: att.size || 0,
+      cover: att.coverDataUrl || ""
+    };
+  } catch (e) {}
+}
+function _vmDocCacheGet(name){
+  if (!name) return null;
+  return _vmDocCache[String(name).toLowerCase()] || null;
+}
+
+/* Build a document thumbnail cell for chat bubbles / history. */
+function _vmDocThumbEl(opts){
+  opts = opts || {};
+  var label = _vmDocExtLabel(opts.name, opts.type);
+  var cell = document.createElement("div");
+  cell.className = "vm-chat-attach-thumb";
+  cell.title = "Tap to preview " + (opts.name || "document");
+  var cover = opts.cover || "";
+  if (cover) {
+    var img = document.createElement("img");
+    img.src = cover;
+    img.alt = opts.name || "Document";
+    img.loading = "lazy";
+    img.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;";
+    cell.appendChild(img);
+  } else {
+    var ph = document.createElement("div");
+    ph.className = "vm-composer-attach-doc";
+    ph.innerHTML = '<div class="doc-icon">📄</div><div class="doc-ext">' + label + '</div>';
+    cell.appendChild(ph);
+  }
+  var badge = document.createElement("div");
+  badge.className = "vm-doc-badge";
+  badge.textContent = label;
+  cell.appendChild(badge);
+  cell.onclick = function(ev){
+    if (ev && ev.stopPropagation) ev.stopPropagation();
+    vmOpenDocPreview(opts);
+  };
+  return cell;
+}
+
+/* Full document preview modal — mirrors the image/video lightboxes. */
+function vmOpenDocPreview(opts){
+  opts = opts || {};
+  var name = String(opts.name || "Document");
+  var label = _vmDocExtLabel(name, opts.type);
+  var sizeTxt = _vmFormatBytes(opts.size);
+  var existing = document.getElementById("vmDocPreviewModal");
+  if (existing) { try { existing.remove(); } catch (e) {} }
+
+  var overlay = document.createElement("div");
+  overlay.id = "vmDocPreviewModal";
+  overlay.className = "vm-doc-modal-overlay open";
+  var panel = document.createElement("div");
+  panel.className = "vm-doc-modal";
+  var head = document.createElement("div");
+  head.className = "vm-doc-modal-head";
+  var meta = document.createElement("div");
+  meta.className = "vm-doc-modal-meta";
+  var title = document.createElement("div");
+  title.className = "vm-doc-modal-title";
+  title.textContent = name;
+  var sub = document.createElement("div");
+  sub.className = "vm-doc-modal-sub";
+  sub.textContent = [label, sizeTxt].filter(Boolean).join(" · ");
+  meta.appendChild(title); meta.appendChild(sub);
+  var close = document.createElement("button");
+  close.type = "button"; close.className = "vm-doc-modal-close";
+  close.setAttribute("aria-label", "Close document preview");
+  close.textContent = "×";
+  head.appendChild(meta); head.appendChild(close);
+  var body = document.createElement("div");
+  body.className = "vm-doc-modal-body";
+  body.innerHTML = '<div class="vm-doc-modal-note">Loading document…</div>';
+  panel.appendChild(head); panel.appendChild(body);
+  overlay.appendChild(panel);
+  document.body.appendChild(overlay);
+  document.body.style.overflow = "hidden";
+
+  var onKey = function(ev){ if (ev.key === "Escape") closeModal(); };
+  function closeModal(){
+    try { overlay.remove(); } catch (e) {}
+    document.body.style.overflow = "";
+    try { document.removeEventListener("keydown", onKey); } catch (e) {}
+  }
+  close.onclick = closeModal;
+  overlay.onclick = function(ev){ if (ev.target === overlay) closeModal(); };
+  try { document.addEventListener("keydown", onKey); } catch (e) {}
+
+  function showText(text, note){
+    body.innerHTML = "";
+    if (note) {
+      var n = document.createElement("div");
+      n.className = "vm-doc-modal-note";
+      n.textContent = note;
+      body.appendChild(n);
+    }
+    var pre = document.createElement("pre");
+    pre.className = "vm-doc-modal-text";
+    pre.textContent = String(text || "").trim() || "No extractable text was found in this document.";
+    body.appendChild(pre);
+  }
+  function showCover(note){
+    body.innerHTML = "";
+    if (opts.cover) {
+      var img = document.createElement("img");
+      img.className = "vm-doc-page-canvas";
+      img.src = opts.cover;
+      img.alt = name;
+      body.appendChild(img);
+    }
+    if (note) {
+      var n = document.createElement("div");
+      n.className = "vm-doc-modal-note";
+      n.textContent = note;
+      body.appendChild(n);
+    }
+  }
+
+  var isPdf = label === "PDF";
+  var text = String(opts.text || "").trim();
+  var cached = _vmDocCacheGet(name);
+  var file = opts.file || (cached && cached.file) || null;
+  if (!text && cached && cached.text) text = cached.text;
+
+  if (isPdf && file) {
+    _vmLoadPdfJs().then(function(pdfjs){
+      return new Promise(function(resolve, reject){
+        var reader = new FileReader();
+        reader.onload = function(){
+          try {
+            pdfjs.getDocument({ data: new Uint8Array(reader.result) }).promise
+              .then(resolve).catch(reject);
+          } catch (e) { reject(e); }
+        };
+        reader.onerror = function(){ reject(new Error("read failed")); };
+        reader.readAsArrayBuffer(file);
+      });
+    }).then(function(pdf){
+      body.innerHTML = "";
+      var maxPages = Math.min(pdf.numPages, 40);
+      var chain = Promise.resolve();
+      for (var p = 1; p <= maxPages; p++) {
+        (function(pageNum){
+          chain = chain.then(function(){
+            return _vmRenderPdfPageToCanvas(pdf, pageNum, 1400, 2000).then(function(canvas){
+              canvas.className = "vm-doc-page-canvas";
+              body.appendChild(canvas);
+            }).catch(function(){});
+          });
+        })(p);
+      }
+      chain.then(function(){
+        if (pdf.numPages > maxPages) {
+          var note = document.createElement("div");
+          note.className = "vm-doc-modal-note";
+          note.textContent = "Showing the first " + maxPages + " of " + pdf.numPages + " pages.";
+          body.appendChild(note);
+        }
+      });
+    }).catch(function(){
+      if (opts.cover || (cached && cached.cover)) {
+        showCover("Full page rendering is unavailable right now. Showing the document's first page.");
+      } else {
+        showText("", "This PDF could not be rendered on this device.");
+      }
+    });
+    return;
+  }
+  if (isPdf) {
+    showCover("Re-attach this PDF to view every page. Showing the saved first-page preview.");
+    return;
+  }
+  if (text) { showText(text); return; }
+  if (file) {
+    _vmReadDocumentText({ file: file, name: name, type: opts.type, extractedText: "" }).then(function(t){
+      if (t) showText(t);
+      else if (opts.cover) showCover("No extractable text was found. Showing the document preview.");
+      else showText("", "No extractable text was found in this document.");
+    });
+    return;
+  }
+  if (opts.cover) { showCover("The full document text isn't stored in this chat anymore."); return; }
+  showText("", "The full document text isn't stored in this chat anymore.");
+}
+window.vmOpenDocPreview = vmOpenDocPreview;
+
 function _vmAddDocumentFiles(files){
   if (!files || !files.length) return;
   for (var i = 0; i < files.length; i++) {
     (function(file){
       var att = _vmAddAttachment({kind:'document', name:file.name||'document', size:file.size||0, type:file.type||'', file:file, status:'preparing', progress:0, indeterminate:true, extractedText:'', warning:''});
+      _vmDocCachePut(att);
+      // Build the front-page cover immediately (PDF page 1 / text preview) so
+      // the composer never shows a bare paperclip while extraction runs.
+      _vmBuildDocCover(att).then(function(){ _vmDocCachePut(att); try { renderComposerChips(); } catch(e){} });
       // Small delay to show preparing state, then start real upload/extraction with byte progress
       setTimeout(function(){ _vmStartDocumentExtraction(att, false); }, 30);
     })(files[i]);
@@ -6096,6 +6741,10 @@ async function sendVideoForAnalysis(question, opts) {
             if (vatt) vatt.xhr = xhr;
             xhr.open("POST", apiUrl("/api/video/analyze"), true);
             xhr.withCredentials = true;
+            // Explicit 3-minute budget: server-side keyframe preparation must
+            // never hang the card forever, and a dropped connection should read
+            // as a friendly retry message rather than "Failed to fetch".
+            xhr.timeout = 180000;
             try {
                 var h = (typeof authHeaders === "function") ? authHeaders() : {};
                 Object.keys(h || {}).forEach(function(k){ try { xhr.setRequestHeader(k, h[k]); } catch(e){} });
@@ -6117,7 +6766,11 @@ async function sendVideoForAnalysis(question, opts) {
             };
             xhr.onerror = function(){
                 if (vatt) vatt.xhr = null;
-                resolve({ status: "error", message: "Video upload failed. Tap Retry to try again." });
+                resolve({ status: "error", message: "Couldn't reach the video analysis server. Check your connection and tap Retry." });
+            };
+            xhr.ontimeout = function(){
+                if (vatt) vatt.xhr = null;
+                resolve({ status: "error", message: "Video analysis took longer than 3 minutes and the server dropped the connection. Tap Retry to try again." });
             };
             xhr.onabort = function(){
                 if (vatt) vatt.xhr = null;
@@ -6244,11 +6897,43 @@ function renderComposerChips() {
         // Video attachments default to Vision QA on send. AutoCut is triggered
         // only when the user explicitly types an edit request in the composer.
       } else if (a.kind === 'document') {
+        // Visual document "frontage": render a cover (PDF page 1 or a text
+        // page) and show it like the image/video tiles. Tap to open the full
+        // preview modal. Falls back to the plain 📄 tile while the cover is
+        // building or when the file type is unrenderable.
         var ext = (a.name || '').split('.').pop().toUpperCase() || 'FILE';
         tile.innerHTML = '<div class="vm-composer-attach-doc">' +
           '<div class="doc-icon">📄</div>' +
           '<div class="doc-ext">' + ext + '</div>' +
           '</div>';
+        (function(){
+          var cached = (typeof _vmDocCacheGet === 'function') ? _vmDocCacheGet(a.name) : null;
+          if (cached && cached.cover) { a.cover = cached.cover; }
+          if (a.cover) {
+            _vmPaintDocTile(tile, a, ext);
+          } else {
+            if (typeof _vmBuildDocCover === 'function') {
+              _vmBuildDocCover(a).then(function(url){
+                if (url) { a.cover = url; if (typeof _vmDocCachePut === 'function') _vmDocCachePut(a); }
+                _vmPaintDocTile(tile, a, ext);
+              }).catch(function(){ _vmPaintDocTile(tile, a, ext); });
+            } else {
+              _vmPaintDocTile(tile, a, ext);
+            }
+          }
+        })();
+        tile.style.cursor = 'pointer';
+        tile.title = 'Tap to preview ' + (a.name || 'document');
+        tile.onclick = function(ev){
+          if (ev && ev.target && ev.target.closest && ev.target.closest('.vm-composer-x')) return;
+          if (ev && ev.stopPropagation) ev.stopPropagation();
+          if (typeof vmOpenDocPreview !== 'function') return;
+          vmOpenDocPreview({
+            name: a.name, type: a.type, size: a.size,
+            file: a.file, text: a.extractedText || a.text,
+            cover: a.cover || ''
+          });
+        };
       } else if (a.kind === 'audio') {
         tile.textContent = '🎵';
         tile.title = a.name || 'Audio clip';
@@ -6372,18 +7057,19 @@ function clearDocumentUpload(idx) {
     renderComposerChips();
 }
 
-/* Autogrow the textarea downward up to its max-height, then scroll internally. */
+/* Autogrow the textarea from 1 line up to max-height (180px ~ 7-8 lines),
+   then scroll internally. Works for typing, pasting and voice flush. */
 function autoGrowInput() {
     var input = document.getElementById("chatInput");
     if (!input) return;
     // Preserve scroll position to keep caret visible when content grows
     var scrollTop = input.scrollTop;
     var selectionStart = input.selectionStart;
-    input.style.height = "auto";
     var max = 180;
-    var h = Math.min(input.scrollHeight, max);
+    input.style.height = "auto";
+    var h = Math.max(44, Math.min(input.scrollHeight, max));
     input.style.height = h + "px";
-    // Keep scrolling functional but hide scrollbar visually via CSS
+    // Only scroll internally once the text exceeds the 180px cap.
     input.style.overflowY = input.scrollHeight > max ? "auto" : "hidden";
     // Keep caret visible: if caret is at/near end, scroll to bottom so newest text stays visible.
     // If user is editing earlier text, don't force-scroll to bottom.
@@ -6402,7 +7088,11 @@ function autoGrowInput() {
 
 function resetComposerHeight() {
     var input = document.getElementById("chatInput");
-    if (input) { input.style.height = "auto"; input.style.overflowY = "hidden"; }
+    if (input) {
+        input.style.height = "";
+        input.style.overflowY = "hidden";
+        input.scrollTop = 0;
+    }
 }
 
 /* —— Placeholder / send-button state (status indicator, NOT a lock) —— */
@@ -8653,6 +9343,20 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
           chip.className = "vm-chat-file-chip";
           chip.textContent = a.name || a.type || "attachment";
           cell.appendChild(chip);
+          cell.style.cursor = "pointer";
+          cell.title = "Tap to preview " + (a.name || "document");
+          cell.onclick = function(ev){
+            if (ev && ev.stopPropagation) ev.stopPropagation();
+            if (typeof vmOpenDocPreview !== "function") return;
+            var cached = (typeof _vmDocCacheGet === "function") ? _vmDocCacheGet(a.name) : null;
+            vmOpenDocPreview({
+              name: a.name,
+              type: a.type || "",
+              size: a.size || (cached && cached.size) || 0,
+              text: a.extractedText || a.text || (cached && cached.text) || "",
+              cover: (cached && cached.cover) || ""
+            });
+          };
         }
         attachRow.appendChild(cell);
         attachedUrls.push(a.url);
@@ -8736,7 +9440,8 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
         files.forEach(function(f){
             var chip = document.createElement("div");
             chip.className = "vm-chat-file-chip";
-            chip.title = f.name || "file";
+            chip.title = "Tap to preview " + (f.name || "file");
+            chip.style.cursor = "pointer";
             var icon = document.createElement("span");
             icon.className = "file-icon";
             icon.textContent = "📄";
@@ -8744,6 +9449,18 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
             name.textContent = f.name || "file";
             chip.appendChild(icon);
             chip.appendChild(name);
+            chip.onclick = function(ev){
+                if (ev && ev.stopPropagation) ev.stopPropagation();
+                if (typeof vmOpenDocPreview !== "function") return;
+                var cached = (typeof _vmDocCacheGet === "function") ? _vmDocCacheGet(f.name) : null;
+                vmOpenDocPreview({
+                    name: f.name,
+                    type: f.type || "",
+                    size: f.size || (cached && cached.size) || 0,
+                    text: f.extractedText || f.text || (cached && cached.text) || "",
+                    cover: (cached && cached.cover) || ""
+                });
+            };
             attachRow.appendChild(chip);
             hasAttachments = true;
         });
@@ -13157,12 +13874,15 @@ function initStudioVideoUpload() {
         studioIntake.push({ who: "You", text: "🎬 Uploaded footage: " + file.name });
         studioIntake.push({ who: "Marcus", text: "Let me watch that..." });
         renderStudioIntake();
+        var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+        var tid = setTimeout(function(){ try { if (ctrl) ctrl.abort(); } catch(e){} }, 180000);
         try {
             var fd = new FormData();
             fd.append("video", file);
             fd.append("context", "studio");
             var res = await fetch(apiUrl("/api/video/analyze"), {
-                method: "POST", credentials: "include", headers: authHeaders(), body: fd
+                method: "POST", credentials: "include", headers: authHeaders(), body: fd,
+                signal: ctrl ? ctrl.signal : undefined
             });
             var d = await res.json();
             studioIntake.pop();  // drop the "let me watch" placeholder
@@ -13182,8 +13902,13 @@ function initStudioVideoUpload() {
             renderStudioIntake();
         } catch (e) {
             studioIntake.pop();
-            studioIntake.push({ who: "Marcus", text: "That upload failed — try a smaller file?" });
+            var timedOut = e && (e.name === 'AbortError' || e.name === 'TimeoutError');
+            studioIntake.push({ who: "Marcus", text: timedOut
+                ? "That footage took longer than 3 minutes to analyze and the connection dropped. Try a shorter clip or retry."
+                : "I couldn't reach the analysis server just now. Check your connection and try again." });
             renderStudioIntake();
+        } finally {
+            clearTimeout(tid);
         }
     });
 }
@@ -14365,6 +15090,25 @@ function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant, onRende
     // (The vortex/skeleton handles the "in progress" state while generating.)
     if (!instant) removeImageGenSkeleton();
 
+    // Compact live layout: an already-emptied vortex slot (or an empty media
+    // wrapper) must never reserve 280px of blank space between the user bubble
+    // and the finished card — reloaded history has no slots, so this matches it.
+    try {
+        var _vmMsgsEl = document.getElementById("messages");
+        if (_vmMsgsEl) {
+            _vmMsgsEl.querySelectorAll(".vm-chat-media-slot").forEach(function(slot){
+                if (slot.childElementCount) return;
+                var host = slot.closest ? slot.closest(".assistant-message") : null;
+                slot.classList.add("vm-slot-empty");
+                try { slot.remove(); } catch (e) {}
+                if (host && !String(host.textContent || "").trim() &&
+                    !host.querySelector("img,video,canvas,.vm-final-media-card,.msg-toolbar,.vm-ai-disclaimer,.vm-activity")) {
+                    try { host.remove(); } catch (e2) {}
+                }
+            });
+        }
+    } catch (e) {}
+
     // Dedup: streaming + session sync/reload can try to render the same image twice.
     var _vmImgKey = String(imageUrl || "").trim();
     if (_vmImgKey) {
@@ -14515,6 +15259,7 @@ async function vmLoadUserPreferences() {
 
 async function checkSession() {
     authCheckComplete = false;
+    authCheckInFlight = true;
     isAuthenticated = false;
     setAppVisible(false);
     logSidebarState("checkSession-start");
@@ -14686,7 +15431,17 @@ async function checkSession() {
             return false;
         } finally {
             authCheckComplete = true;
+            authCheckInFlight = false;
             authCheckPromise = null;
+            // Session check has resolved: reveal the auth card only when there
+            // is no valid user session (no flash for returning users).
+            if (!isAuthenticated) {
+                var authFinal = document.getElementById("authScreen");
+                if (authFinal) {
+                    authFinal.style.display = "flex";
+                    authFinal.style.visibility = "visible";
+                }
+            }
         }
     })();
 
@@ -15466,8 +16221,44 @@ window.handleSendClick = function () {
     // Save text BEFORE send() clears the textarea (at click time).
     var input = document.getElementById("chatInput");
     _sendOriginalText = input ? input.value.trim() : "";
-    send();
+    var sendPromise;
+    try {
+        sendPromise = send();
+    } catch (err) {
+        console.error("[send] failed to start:", err);
+        _vmRestoreComposerText();
+        return;
+    }
+    // Never lose a long pasted prompt: if send() rejects before the user bubble
+    // was posted, put the exact text back in the composer and unlock the UI.
+    if (sendPromise && typeof sendPromise.catch === "function") {
+        sendPromise.catch(function (err) {
+            console.error("[send] request failed:", err);
+            if (!window._vmLastSendPosted) _vmRestoreComposerText();
+            try { vmResetComposerAfterTurn(); } catch (e) {}
+        });
+    }
 };
+
+function _vmRestoreComposerText() {
+    try {
+        var input = document.getElementById("chatInput");
+        var saved = String(_sendOriginalText || "");
+        if (input && saved && !String(input.value || "").trim()) {
+            input.value = saved;
+            try { autoGrowInput(); } catch (e) {}
+            try { updateSendButtonDim(); } catch (e) {}
+        }
+        try { setInputPlaceholder("idle"); } catch (e) {}
+        try { setThinkingState(false); } catch (e) {}
+        try { vmResetComposerAfterTurn(); } catch (e) {}
+    } catch (e) {}
+}
+
+/* Legacy aliases: some UI paths (e.g. the image card's Regenerate editor) call
+   sendMessage()/handleSendMessage(). Route them through the same guarded send. */
+window.sendMessage = function () { return window.send.apply(null, arguments); };
+window.handleSendMessage = function () { return window.handleSendClick.apply(null, arguments); };
 
 // Mobile-safe send binding: fire once on tap (even when virtual keyboard is open)
 // without waiting for a second tap or a delayed synthetic click.
@@ -15497,7 +16288,22 @@ window.handleSendClick = function () {
 })();
 
 window.send = async function () {
-    if (!authCheckComplete || isThinking) return;
+    // Never silently drop a typed/pasted prompt. If the startup auth check is
+    // still resolving (returning users can type before it finishes), wait for
+    // it instead of returning and leaving the composer to be cleared later.
+    if (!authCheckComplete) {
+        try {
+            await waitForAuth(20000);
+        } catch (err) {
+            console.warn("[send] blocked until auth resolves:", err && err.message);
+            try { setInputPlaceholder("idle"); } catch (e) {}
+            try { vmResetComposerAfterTurn(); } catch (e) {}
+            // Keep the text in the composer so it can be sent after refresh.
+            return;
+        }
+    }
+    if (isThinking) return;
+    window._vmLastSendPosted = false;
     // Bug 1 fix: one logical user send = one dedup id. It travels with both
     // the /chat/stream request and the /chat fallback so the server can drop
     // a re-send of the same turn (stream retry or fallback duplication).
@@ -15744,29 +16550,53 @@ window.send = async function () {
     }
 
     if (!_regenCtx) {
-        if (_vmDisplayMessage && sentDocs.length) {
-            addMessage(_vmDisplayMessage, "user", sentImage, null, null, null, null, sentDocs, _vmStructuredAttachments);
-        } else if (_vmDisplayMessage) {
-            addMessage(_vmDisplayMessage, "user", sentImage, null, null, null, null, null, _vmStructuredAttachments);
-        } else if (sentDocs.length) {
-            addMessage("", "user", sentImage, null, null, null, null, sentDocs, _vmStructuredAttachments);
-        } else if ((sentImage && sentImage.length > 0) || _vmStructuredAttachments.length) {
-            // Pure media-only turn: the bubble is the media, with no injected
-            // caption such as "Image attached" or "Analyze the attached media".
-            addMessage("", "user", sentImage, null, null, null, null, null, _vmStructuredAttachments);
+        try {
+            if (_vmDisplayMessage && sentDocs.length) {
+                addMessage(_vmDisplayMessage, "user", sentImage, null, null, null, null, sentDocs, _vmStructuredAttachments);
+            } else if (_vmDisplayMessage) {
+                addMessage(_vmDisplayMessage, "user", sentImage, null, null, null, null, null, _vmStructuredAttachments);
+            } else if (sentDocs.length) {
+                addMessage("", "user", sentImage, null, null, null, null, sentDocs, _vmStructuredAttachments);
+            } else if ((sentImage && sentImage.length > 0) || _vmStructuredAttachments.length) {
+                // Pure media-only turn: the bubble is the media, with no injected
+                // caption such as "Image attached" or "Analyze the attached media".
+                addMessage("", "user", sentImage, null, null, null, null, null, _vmStructuredAttachments);
+            }
+            _vmUserMessageAppended = !!(_vmDisplayMessage || sentDocs.length || (sentImage && sentImage.length) || _vmStructuredAttachments.length);
+        } catch (renderErr) {
+            // Long pasted prompts must still post their bubble even if the rich
+            // renderer chokes. Fall back to a plain pre-wrap user bubble.
+            console.warn("[send] user bubble render failed, using plain fallback:", renderErr);
+            try {
+                var _msgsFallback = document.getElementById("messages");
+                if (_msgsFallback) {
+                    var _wFallback = document.createElement("div");
+                    _wFallback.className = "user-message";
+                    var _bFallback = document.createElement("div");
+                    _bFallback.className = "bubble";
+                    _bFallback.style.whiteSpace = "pre-wrap";
+                    _bFallback.textContent = _vmDisplayMessage || (sentDocs.length ? sentDocs[0].name : "");
+                    _wFallback.appendChild(_bFallback);
+                    _msgsFallback.appendChild(_wFallback);
+                    _msgsFallback.scrollTop = _msgsFallback.scrollHeight;
+                    _vmUserMessageAppended = true;
+                }
+            } catch (fallbackErr) {}
         }
-        _vmUserMessageAppended = !!(_vmDisplayMessage || sentDocs.length || (sentImage && sentImage.length) || _vmStructuredAttachments.length);
-        // Clear the composer immediately so a second tap cannot re-send and the
-        // attachment chip never lingers while the reply is being prepared.
-        input.value = "";
-        clearImageUpload();
-        if (typeof clearDocumentUpload === "function") clearDocumentUpload();
-        if (typeof clearVideoUpload === "function") clearVideoUpload();
-        if (typeof clearAudioUpload === "function") clearAudioUpload();
-        try { vmChatAttachments = []; if (typeof renderComposerChips === 'function') renderComposerChips(); } catch (e) {}
-        resetComposerHeight();
-        updateSendButtonDim();
-        if (currentChatId) clearChatDraft(currentChatId);
+        window._vmLastSendPosted = _vmUserMessageAppended;
+        if (_vmUserMessageAppended) {
+            // Clear the composer immediately so a second tap cannot re-send and the
+            // attachment chip never lingers while the reply is being prepared.
+            input.value = "";
+            clearImageUpload();
+            if (typeof clearDocumentUpload === "function") clearDocumentUpload();
+            if (typeof clearVideoUpload === "function") clearVideoUpload();
+            if (typeof clearAudioUpload === "function") clearAudioUpload();
+            try { vmChatAttachments = []; if (typeof renderComposerChips === 'function') renderComposerChips(); } catch (e) {}
+            resetComposerHeight();
+            updateSendButtonDim();
+            if (currentChatId) clearChatDraft(currentChatId);
+        }
     }
 
     if (!_vmSkipVisionForEdit &&
@@ -15806,7 +16636,9 @@ window.send = async function () {
             }
             // Live status: the vision round-trip gets a real stage label instead
             // of an indefinite "Thinking...".
-            var _vmVisionLabel = _vmVisionVideos.length ? "Analyzing video..." : "Analyzing image...";
+            var _vmVisionLabel = _vmVisionImages.length && _vmVisionVideos.length
+                ? "Analyzing image and video..."
+                : (_vmVisionVideos.length ? "Analyzing video..." : "Analyzing image...");
             try { setInputPlaceholder(_vmVisionLabel); } catch (e) {}
             try {
                 if (window.__vmPreThinking && window.__vmPreThinking._vmActivity) {
@@ -15902,10 +16734,24 @@ window.send = async function () {
         textToSend += "\n" + _vmEditPlan.marker;
     }
 
-    // Append consolidated vision analysis results (images + videos) so the
-    // conversational model can answer based on observed media content.
+    // Append per-type labeled vision analysis blocks so the conversational
+    // model can address every attached item cohesively.
     if (_vmVisionResults.combined) {
-        textToSend += "\n\n[Visual Analysis Findings]\n" + _vmVisionResults.combined;
+        var _vmVisionBlocks = [];
+        if (_vmVisionImages.length) {
+            _vmVisionBlocks.push("[Attached Image Analysis]\n" + _vmVisionResults.combined);
+        }
+        if (_vmVisionVideos.length) {
+            _vmVisionBlocks.push("[Attached Video Analysis]\n" + _vmVisionResults.combined);
+        }
+        if (_vmVisionBlocks.length) {
+            var _vmAttachedKinds = [];
+            if (sentDocs.length) _vmAttachedKinds.push("document");
+            if (_vmVisionImages.length) _vmAttachedKinds.push("image");
+            if (_vmVisionVideos.length) _vmAttachedKinds.push("video");
+            textToSend += "\n\n" + _vmVisionBlocks.join("\n\n") +
+                "\n\nAddress every attached item above (" + _vmAttachedKinds.join(", ") + ") cohesively in your response.";
+        }
     }
     // Vision errors are diagnostic only. Never append them to the outbound
     // prompt: raw provider/HTTP text must not reach the model or chat history.
@@ -16633,9 +17479,17 @@ window.send = async function () {
                 try { statusIndicator.remove(); } catch (e) {}
                 statusIndicator = null;
             }
-            /* Clear the in-stream vortex media slot; final media is arriving. */
+            /* Clear the in-stream vortex media slot; final media is arriving.
+               The slot stylesheet forces display:block !important (280x280),
+               so an inline display:none is ignored and would leave a huge
+               blank gap between the user bubble and the finished card. Mark
+               it collapsed (wins with !important) and remove it outright. */
             document.querySelectorAll(".vm-chat-media-slot").forEach(function (slot) {
-                try { slot.innerHTML = ""; slot.style.display = "none"; } catch (e) {}
+                try {
+                    slot.innerHTML = "";
+                    slot.classList.add("vm-slot-empty");
+                    if (slot.parentNode) slot.parentNode.removeChild(slot);
+                } catch (e) {}
             });
             /* Settle the existing thinking pill cleanly (single status source,
                no second pill). The tracker dedupes a repeated completion step,

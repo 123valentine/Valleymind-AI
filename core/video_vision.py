@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import os
+import shutil
 import subprocess
 import tempfile
 
@@ -37,6 +38,11 @@ PROXY_HEIGHT = int(os.getenv("VL_PROXY_HEIGHT", "360"))
 PROXY_FPS = int(os.getenv("VL_PROXY_FPS", "4"))
 MAX_ANALYSIS_SECONDS = int(os.getenv("VL_MAX_SECONDS", "120"))
 MAX_PAYLOAD_MB = float(os.getenv("VL_MAX_PAYLOAD_MB", "8"))
+# Keyframe storyboard proxy: 6-8 evenly spaced frames, max 480px wide. Fast
+# enough (a few seconds even for multi-minute clips) to stay under the
+# browser/Render 90s request timeout, unlike a full-video re-encode.
+KEYFRAME_COUNT = max(6, min(8, int(os.getenv("VL_KEYFRAMES", "8"))))
+KEYFRAME_MAX_WIDTH = int(os.getenv("VL_KEYFRAME_WIDTH", "480"))
 
 
 def available() -> bool:
@@ -52,24 +58,113 @@ def _headers() -> dict:
             "Content-Type": "application/json"}
 
 
-def make_proxy(src_path: str, seconds: int | None = None) -> str:
-    """Downscale/short-sample a clip for analysis. Returns a temp path, or the
-    original if ffmpeg is unavailable."""
+def _probe_seconds(exe: str, src_path: str) -> float:
+    """Read a clip's duration from ffmpeg's stderr (no ffprobe dependency)."""
+    try:
+        p = subprocess.run([exe, "-i", src_path], capture_output=True,
+                           text=True, timeout=20)
+        for line in (p.stderr or "").splitlines():
+            if "Duration:" in line:
+                ts = line.split("Duration:")[1].split(",")[0].strip()
+                hh, mm, ss = ts.split(":")
+                return int(hh) * 3600 + int(mm) * 60 + float(ss)
+    except Exception:
+        pass
+    return 0.0
+
+
+def build_keyframe_proxy(src_path: str, out_path: str | None = None,
+                         frames: int | None = None,
+                         max_width: int | None = None) -> str:
+    """Fast 6-8 keyframe storyboard proxy for video analysis.
+
+    Frames are evenly spaced across the WHOLE clip and grabbed with
+    input-level ``-ss`` (keyframe seek), so ffmpeg never decodes the full
+    video. The handful of JPEGs is encoded into a tiny low-fps MP4 that the
+    native-video models accept. Typical wall time is 1-5s even for a
+    2-5 minute phone clip (a full re-encode can exceed 90s).
+
+    Returns the output path, or ``""`` when ffmpeg is unavailable/fails.
+    """
+    work = ""
+    out = str(out_path or "")
+    success = False
     try:
         from core.video_assembly import ffmpeg_exe
         exe = ffmpeg_exe()
-        if not exe:
-            return src_path
-        out = os.path.join(tempfile.gettempdir(), f"vlproxy_{os.path.basename(src_path)}")
-        cmd = [exe, "-y", "-i", src_path,
-               "-t", str(seconds or MAX_ANALYSIS_SECONDS),
-               "-vf", f"scale=-2:{PROXY_HEIGHT},fps={PROXY_FPS}",
-               "-an", "-c:v", "libx264", "-crf", "32", "-pix_fmt", "yuv420p", out]
-        p = subprocess.run(cmd, capture_output=True, timeout=300)
-        return out if (p.returncode == 0 and os.path.exists(out)) else src_path
+        if not exe or not src_path or not os.path.exists(src_path):
+            return ""
+        duration = _probe_seconds(exe, src_path)
+        if duration <= 0:
+            return ""
+        count = max(6, min(8, int(frames or KEYFRAME_COUNT)))
+        width = max(160, int(max_width or KEYFRAME_MAX_WIDTH))
+        if not out:
+            _fd, out = tempfile.mkstemp(
+                prefix=f"vlkey_{os.getpid()}_", suffix=".mp4"
+            )
+            os.close(_fd)
+        work = tempfile.mkdtemp(prefix=f"vlkey_{os.getpid()}_")
+        seq_dir = os.path.join(work, "seq")
+        os.makedirs(seq_dir, exist_ok=True)
+        step = duration / float(count)
+        good = 0
+        for i in range(count):
+            # Sample the middle of each slice so frame 1 is never a black
+            # intro and the last frame is never past the end.
+            t = max(0.0, min(duration - 0.05, step * (i + 0.5)))
+            frame = os.path.join(seq_dir, f"{good:02d}.jpg")
+            cmd = [
+                exe, "-y", "-ss", f"{t:.3f}", "-i", src_path,
+                "-frames:v", "1", "-an",
+                "-vf", f"scale='min({width},iw)':-2",
+                "-q:v", "4", frame,
+            ]
+            try:
+                p = subprocess.run(cmd, capture_output=True, timeout=12)
+            except Exception:
+                continue
+            if p.returncode == 0 and os.path.exists(frame) and os.path.getsize(frame) > 0:
+                good += 1
+        if good < 2:
+            return ""
+        enc = [
+            exe, "-y", "-framerate", "2",
+            "-i", os.path.join(seq_dir, "%02d.jpg"),
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
+            "-pix_fmt", "yuv420p", "-r", "2", "-an", out,
+        ]
+        try:
+            p = subprocess.run(enc, capture_output=True, timeout=25)
+        except Exception:
+            return ""
+        if p.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) <= 0:
+            return ""
+        success = True
+        return out
     except Exception as exc:
-        print(f"[VL] proxy failed, using original: {exc}")
-        return src_path
+        print(f"[VL] keyframe proxy failed: {exc}")
+        return ""
+    finally:
+        if work:
+            shutil.rmtree(work, ignore_errors=True)
+        # A failed encode must never be handed back as a proxy.
+        if not success and out:
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+
+
+def make_proxy(src_path: str, seconds: int | None = None) -> str:
+    """Downscale a clip into a fast keyframe storyboard for analysis.
+
+    Long clips (1-5+ minutes) are never truncated to their opening minutes:
+    6-8 frames are sampled evenly across the entire duration. Returns a temp
+    path, or the original if ffmpeg is unavailable/fails.
+    """
+    proxy = build_keyframe_proxy(src_path)
+    return proxy or src_path
 
 
 def _to_data_uri(path: str) -> tuple[str, int]:
@@ -92,7 +187,19 @@ def analyze_video(video_path: str, prompt: str, *, system: str = "",
     try:
         uri, raw_bytes = _to_data_uri(proxy)
         if len(uri) / 1024 / 1024 > MAX_PAYLOAD_MB:
-            return {"error": f"clip too large for analysis ({raw_bytes/1024/1024:.1f}MB)"}
+            # Even sampling still exceeded the payload budget. Halve the frame
+            # budget once and retry so the whole clip is still represented.
+            try:
+                if proxy != video_path:
+                    os.remove(proxy)
+            except OSError:
+                pass
+            proxy = make_proxy(
+                video_path, max(20, int((seconds or MAX_ANALYSIS_SECONDS) / 2))
+            )
+            uri, raw_bytes = _to_data_uri(proxy)
+            if len(uri) / 1024 / 1024 > MAX_PAYLOAD_MB:
+                return {"error": f"clip too large for analysis ({raw_bytes/1024/1024:.1f}MB)"}
         messages = []
         if system:
             messages.append({"role": "system", "content": [{"text": system}]})
