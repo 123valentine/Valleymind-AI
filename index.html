@@ -2938,9 +2938,9 @@
     /* Compact composer: textarea/wave full-width row above; bottom row = +,persona left + mic,send right.
        No max-height / clipping here: the textarea must be free to grow upward
        from 1 line to its own 180px cap (then it scrolls internally). */
-    #composer{ padding:8px; border-radius:16px; max-height:none; overflow:visible; display:flex; flex-direction:column; gap:5px; }
-    #composerRow{ display:flex; flex-direction:column; gap:6px; width:100%; }
-    #chatInput{ order:1; width:100%; flex:none; min-height:44px; max-height:180px; }
+    #composer{ padding:8px; border-radius:16px; height:auto; max-height:none; overflow:visible; display:flex; flex-direction:column; gap:5px; }
+    #composerRow{ display:flex; flex-direction:column; gap:6px; width:100%; height:auto; max-height:none; }
+    #chatInput{ order:1; width:100%; flex:none; min-height:44px; max-height:180px !important; height:auto; }
     #vmWaveContainer{ order:1; width:100%; }
     #micWordsCounter{ order:1; }
     #composerBtnRow{ order:2; width:100%; display:flex; align-items:center; gap:6px; }
@@ -6798,6 +6798,7 @@ async function sendVideoForAnalysis(question, opts) {
         var d = await new Promise(function(resolve){
             var xhr = new XMLHttpRequest();
             if (vatt) vatt.xhr = xhr;
+            window._vmActiveVideoXhr = xhr;
             xhr.open("POST", apiUrl("/api/video/analyze"), true);
             xhr.withCredentials = true;
             // Explicit 3-minute budget: server-side keyframe preparation must
@@ -6808,6 +6809,10 @@ async function sendVideoForAnalysis(question, opts) {
                 var h = (typeof authHeaders === "function") ? authHeaders() : {};
                 Object.keys(h || {}).forEach(function(k){ try { xhr.setRequestHeader(k, h[k]); } catch(e){} });
             } catch(e) {}
+            function _vmClearVideoXhr(){
+                if (vatt) vatt.xhr = null;
+                if (window._vmActiveVideoXhr === xhr) window._vmActiveVideoXhr = null;
+            }
             xhr.upload.onprogress = function(evt){
                 if (vatt && evt && evt.lengthComputable && evt.total) {
                     var pct = Math.max(0, Math.min(100, Math.round((evt.loaded / evt.total) * 100)));
@@ -6818,21 +6823,21 @@ async function sendVideoForAnalysis(question, opts) {
                 if (vatt) _vmSetAttachProgress(vatt, 'processing', 100, true);
             };
             xhr.onload = function(){
-                if (vatt) vatt.xhr = null;
+                _vmClearVideoXhr();
                 var parsed = {};
                 try { parsed = JSON.parse(xhr.responseText || "{}"); } catch(e) { parsed = {}; }
                 resolve(parsed);
             };
             xhr.onerror = function(){
-                if (vatt) vatt.xhr = null;
+                _vmClearVideoXhr();
                 resolve({ status: "error", message: "Couldn't reach the video analysis server. Check your connection and tap Retry." });
             };
             xhr.ontimeout = function(){
-                if (vatt) vatt.xhr = null;
+                _vmClearVideoXhr();
                 resolve({ status: "error", message: "Video analysis took longer than 3 minutes and the server dropped the connection. Tap Retry to try again." });
             };
             xhr.onabort = function(){
-                if (vatt) vatt.xhr = null;
+                _vmClearVideoXhr();
                 resolve({ status: "error", message: "Video upload timed out. Tap Retry to try again." });
             };
             if (vctl && vctl.signal) {
@@ -7146,28 +7151,36 @@ function clearDocumentUpload(idx) {
 function autoGrowInput() {
     var input = document.getElementById("chatInput");
     if (!input) return;
-    // Preserve scroll position to keep caret visible when content grows
-    var scrollTop = input.scrollTop;
-    var selectionStart = input.selectionStart;
     var max = 180;
-    input.style.height = "auto";
-    var h = Math.max(44, Math.min(input.scrollHeight, max));
-    input.style.height = h + "px";
-    // Only scroll internally once the text exceeds the 180px cap.
-    input.style.overflowY = input.scrollHeight > max ? "auto" : "hidden";
-    // Keep caret visible: if caret is at/near end, scroll to bottom so newest text stays visible.
-    // If user is editing earlier text, don't force-scroll to bottom.
-    if (document.activeElement === input && input.scrollHeight > max) {
-        try {
-            var atEnd = (selectionStart != null && selectionStart >= (input.value || '').length);
-            if (atEnd) {
-                input.scrollTop = input.scrollHeight;
-            } else {
-                // Best-effort: keep previous scroll position so editing earlier text isn't disrupted
-                input.scrollTop = scrollTop;
-            }
-        } catch(e) {}
+    function _measure() {
+        var el = document.getElementById("chatInput");
+        if (!el) return;
+        var scrollTop = el.scrollTop;
+        var selectionStart = el.selectionStart;
+        el.style.height = "auto";
+        var h = Math.max(44, Math.min(el.scrollHeight, max));
+        el.style.height = h + "px";
+        el.style.overflowY = el.scrollHeight > max ? "auto" : "hidden";
+        if (document.activeElement === el && el.scrollHeight > max) {
+            try {
+                var atEnd = (selectionStart != null && selectionStart >= (el.value || '').length);
+                if (atEnd) el.scrollTop = el.scrollHeight;
+                else el.scrollTop = scrollTop;
+            } catch(e) {}
+        }
     }
+    _measure();
+    if (input._vmGrowScheduled) return;
+    input._vmGrowScheduled = true;
+    var _again = function () {
+        try { _measure(); } catch (e) {}
+        setTimeout(function () {
+            try { _measure(); } catch (e) {}
+            try { var el = document.getElementById("chatInput"); if (el) el._vmGrowScheduled = false; } catch (e) {}
+        }, 60);
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(_again);
+    else setTimeout(_again, 0);
 }
 
 function resetComposerHeight() {
@@ -9413,41 +9426,65 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
       }
       if (finalVideoUrl) attachedUrls.push(finalVideoUrl);
       attachments.forEach(function(a){
-        if (!a || !a.url || attachedUrls.indexOf(a.url) !== -1) return;
+        if (!a) return;
+        var _aKey = a.url || a.poster || a.videoUrl || a.video_url || a.objectUrl || a.previewUrl || "";
+        if (_aKey && attachedUrls.indexOf(_aKey) !== -1) return;
         var cell = document.createElement("div");
         cell.className = "vm-chat-attach-thumb";
         cell.title = a.name || (a.type === "video" ? "Attached video" : "Attachment");
-        if (a.type === "image" || (a.type === "video" && /^data:image\//i.test(a.url))) {
-          var img = document.createElement("img");
-          img.src = a.url;
-          img.alt = a.name || (a.type === "video" ? "Attached video" : "Attached image");
-          img.loading = "lazy";
-          if (a.type === "video") {
+        if (a.type === "image" || a.type === "video") {
+          var _isVideo = a.type === "video";
+          var _poster = a.poster || ((/^data:image\//i.test(String(a.url || ""))) ? a.url : "");
+          var _playable = a.videoUrl || a.video_url || a.src || a.playable || a.objectUrl || a.previewUrl || "";
+          if (!_playable && typeof _vmMediaLinkGet === "function") _playable = _vmMediaLinkGet(a.name) || "";
+          if (_poster) {
+            var img = document.createElement("img");
+            img.src = _poster;
+            img.alt = a.name || (_isVideo ? "Attached video" : "Attached image");
+            img.loading = "lazy";
+            cell.appendChild(img);
+          } else if (_isVideo && _playable) {
+            var vthumb = document.createElement("video");
+            vthumb.src = _playable;
+            vthumb.preload = "metadata";
+            vthumb.muted = true;
+            vthumb.playsInline = true;
+            vthumb.setAttribute("playsinline", "");
+            vthumb.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;";
+            cell.appendChild(vthumb);
+          } else {
+            var img = document.createElement("img");
+            img.src = a.url || "";
+            img.alt = a.name || (_isVideo ? "Attached video" : "Attached image");
+            img.loading = "lazy";
+            cell.appendChild(img);
+          }
+          if (_isVideo) {
             var overlay = document.createElement("div");
             overlay.className = "vm-chat-attach-play";
             overlay.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>';
             cell.appendChild(overlay);
             cell.title = "Video: " + (a.name || "attached video");
-            // Persisted video thumbnails must open the player, exactly like a
-            // sent image opens the image lightbox. The stored `url` is the
-            // poster; the playable URL comes from the explicit field or the
-            // per-name link cache written at send time.
             cell.style.cursor = "pointer";
-            cell.onclick = function(ev){
-              if (ev && ev.stopPropagation) ev.stopPropagation();
-              var src = a.videoUrl || a.video_url || a.src || a.playable || "";
-              if (!src && typeof _vmMediaLinkGet === "function") src = _vmMediaLinkGet(a.name) || "";
-              if (src && typeof openVideoViewer === "function") {
-                openVideoViewer(src);
-              } else if (typeof openImageViewer === "function") {
-                openImageViewer(a.url); // poster-only fallback
-              }
-            };
+            (function(_src, _posterSrc, _name){
+              cell.onclick = function(ev){
+                if (ev && ev.stopPropagation) ev.stopPropagation();
+                var src = _src;
+                if (!src && typeof _vmMediaLinkGet === "function") src = _vmMediaLinkGet(_name) || "";
+                if (src && typeof openVideoViewer === "function") {
+                  openVideoViewer(src);
+                } else if (_posterSrc && typeof openImageViewer === "function") {
+                  openImageViewer(_posterSrc);
+                }
+              };
+            })(_playable, _poster, a.name);
           } else {
-            img.onclick = function(ev){ ev.stopPropagation(); if (typeof openImageViewer === "function") openImageViewer(a.url); };
-            cell.onclick = img.onclick;
+            var _imgSrc = _poster || a.url || "";
+            (function(src){
+              cell.style.cursor = "pointer";
+              cell.onclick = function(ev){ ev.stopPropagation(); if (src && typeof openImageViewer === "function") openImageViewer(src); };
+            })(_imgSrc);
           }
-          cell.appendChild(img);
         } else {
           // Sent documents use the SAME square cover card as the composer
           // (PDF page 1 / mini text page + file-type badge) — never a dark
@@ -16363,8 +16400,25 @@ window.VMTurnGuard = (function () {
 })();
 
 window.handleSendClick = function () {
-    if (_sendAborted || _sendAbortController) {
-        cancelSend();
+    var _busy = !!(_sendAborted || _sendAbortController || window._vmSendAbortController || window._vmActiveVideoXhr || window._vmSendInFlight || window.isSending || window._sendInFlight);
+    if (_busy) {
+        try { if (window._vmActiveVideoXhr) window._vmActiveVideoXhr.abort(); } catch (e) {}
+        try { if (window._vmSendAbortController) window._vmSendAbortController.abort(); } catch (e) {}
+        try { if (_sendAbortController) _sendAbortController.abort(); } catch (e) {}
+        try { cancelSend(); } catch (e) {}
+        try {
+            document.querySelectorAll('.vm-thinking-indicator, .thinking-indicator, [data-thinking="true"]').forEach(function(n){
+                try { if (n && n._vmActivity) n._vmActivity.abort("Stopped"); } catch(e){}
+                try { n.remove(); } catch(e){}
+            });
+        } catch (e) {}
+        window._vmActiveVideoXhr = null;
+        window._vmSendAbortController = null;
+        window._vmSendInFlight = false;
+        window.isSending = false;
+        window._sendInFlight = false;
+        try { setThinkingState(false); } catch (e) {}
+        try { vmResetComposerAfterTurn(); } catch (e) {}
         return;
     }
     // Save text BEFORE send() clears the textarea (at click time).
@@ -16526,6 +16580,8 @@ window.send = async function () {
     }
     _sendAbortController = new AbortController();
     window.__vmActiveAbortController = _sendAbortController;
+    window._vmSendAbortController = _sendAbortController;
+    window._vmSendInFlight = true;
     _sendAborted = false;
     _sendOriginalText = text;
     // Reset pending assistant response tracking for this new stream
@@ -16697,6 +16753,7 @@ window.send = async function () {
             _url = _a.dataUrl || "";
         } else if (_type === "video") {
             try { _url = await _vmVideoThumbnailDataUrl(_a); } catch (e) { _url = ""; }
+            if (!_url) _url = _a.poster || _a.coverDataUrl || _a.thumbDataUrl || "";
         } else {
             _url = _a.url || "";
         }
@@ -16711,9 +16768,12 @@ window.send = async function () {
         };
         if (_a.size) _entry.size = _a.size;
         if (_type === "video") {
-            var _playable = _a.msgVideoUrl || _a.previewUrl || _a.url || "";
+            var _playable = _a.msgVideoUrl || _a.previewUrl || _a.url || _a.objectUrl || "";
             if (_playable) _entry.videoUrl = _playable;
+            if (_a.objectUrl) _entry.objectUrl = _a.objectUrl;
+            if (_a.previewUrl) _entry.previewUrl = _a.previewUrl;
             if (_url) _entry.poster = _url;
+            if (_a.duration) _entry.duration = _a.duration;
             try { if (typeof _vmMediaLinkPut === "function") _vmMediaLinkPut(_a.name, _playable); } catch (e) {}
         } else if (_type === "file" || _a.kind === "document") {
             var _docCover = _a.coverDataUrl || _a.cover || "";
@@ -17660,6 +17720,27 @@ window.send = async function () {
             }
         }
 
+        // Mobile WebView may drop SSE early before done/text arrives; recover saved reply.
+        if (!_sendAborted && !streamError && !streamDone && !fullReply && !bubbleEl && currentChatId && _vmTurnIsActive()) {
+            try {
+                var _recRes = await apiFetch("/api/chats/" + encodeURIComponent(currentChatId), { method: "GET", credentials: "include" });
+                if (_recRes && _recRes.ok) {
+                    var _recData = await _recRes.json().catch(function(){ return null; });
+                    var _recMsgs = _recData && (_recData.messages || (_recData.chat && _recData.chat.messages) || (_recData.data && _recData.data.messages));
+                    if (Array.isArray(_recMsgs) && _recMsgs.length) {
+                        for (var _ri2 = _recMsgs.length - 1; _ri2 >= 0; _ri2--) {
+                            var _rm2 = _recMsgs[_ri2];
+                            var _rRole2 = String((_rm2 && (_rm2.role || _rm2.sender || _rm2.type)) || "").toLowerCase();
+                            if (_rRole2 === "assistant" || _rRole2 === "ai" || _rRole2 === "bot" || _rRole2 === "marcus") {
+                                var _rText2 = String((_rm2 && (_rm2.content || _rm2.message || _rm2.text || _rm2.reply)) || "").trim();
+                                if (_rText2) { fullReply = _rText2; streamDone = true; break; }
+                            }
+                        }
+                    }
+                }
+            } catch (_recErr) { console.warn("[stream] recovery fetch failed:", _recErr); }
+        }
+
         if (_sendAborted) {
             if (thinking && thinking._vmActivity) thinking._vmActivity.abort("Request interrupted");
         }
@@ -17890,7 +17971,29 @@ window.send = async function () {
         if (_sendAborted) { streamError = streamError || "aborted"; }
         else if (_vmStreamTimedOut || (err && err.message === '__vm_stream_timeout__')) { if (!streamError) streamError = 'Stream timed out. Retrying failed - please try again.'; }
         else { if (!streamError) streamError = (err && err.message) ? err.message : "Connection error"; }
-        try { if (thinking && thinking._vmActivity) thinking._vmActivity.abort("Request interrupted"); } catch(e){}
+        // Mobile WebView can throw when SSE drops early; recover saved assistant reply before retry/error.
+        if (!_sendAborted && !streamDone && !fullReply && !bubbleEl && currentChatId && typeof _vmTurnIsActive === "function" && _vmTurnIsActive()) {
+            try {
+                var _recRes2 = await apiFetch("/api/chats/" + encodeURIComponent(currentChatId), { method: "GET", credentials: "include" });
+                if (_recRes2 && _recRes2.ok) {
+                    var _recData2 = await _recRes2.json().catch(function(){ return null; });
+                    var _recMsgs2 = _recData2 && (_recData2.messages || (_recData2.chat && _recData2.chat.messages) || (_recData2.data && _recData2.data.messages));
+                    if (Array.isArray(_recMsgs2) && _recMsgs2.length) {
+                        for (var _ri3 = _recMsgs2.length - 1; _ri3 >= 0; _ri3--) {
+                            var _rm3 = _recMsgs2[_ri3];
+                            var _rRole3 = String((_rm3 && (_rm3.role || _rm3.sender || _rm3.type)) || "").toLowerCase();
+                            if (_rRole3 === "assistant" || _rRole3 === "ai" || _rRole3 === "bot" || _rRole3 === "marcus") {
+                                var _rText3 = String((_rm3 && (_rm3.content || _rm3.message || _rm3.text || _rm3.reply)) || "").trim();
+                                if (_rText3) { fullReply = _rText3; streamDone = true; streamError = null; break; }
+                            }
+                        }
+                    }
+                }
+            } catch (_recErr2) { console.warn("[stream] recovery fetch failed:", _recErr2); }
+        }
+        if (!(fullReply && streamDone)) {
+            try { if (thinking && thinking._vmActivity) thinking._vmActivity.abort("Request interrupted"); } catch(e){}
+        }
         // Retry once automatically on timeout/error/visibility-abort when no answer content was shown.
         var _vmCanRetry = !_sendAborted && (_vmStreamAttempt < _vmStreamRetryMax - 1) && !fullReply && !bubbleEl;
         if (_vmCanRetry) {
@@ -18134,6 +18237,10 @@ window.send = async function () {
     clearImageUpload();
     focusChatInput();
     } finally {
+        // Always clear send-in-flight lock / active video XHR so Stop/next send never deadlocks.
+        try { window._vmSendInFlight = false; } catch (e) {}
+        try { window._vmActiveVideoXhr = null; } catch (e) {}
+        try { window._vmSendAbortController = null; } catch (e) {}
         // Bug 2 fix: the composer can never stay frozen on "Sending...".
         // Only release the UI when this turn still owns it: a superseded turn
         // (newer send began) or a cancelled turn (cancelSend already reset the
@@ -18168,12 +18275,19 @@ window.cancelSend = function () {
         // Deactivate the attempt token so any frames already in flight are
         // dropped even if the abort arrives too late to stop the fetch.
         if (window._vmActiveTurnGuard) window._vmActiveTurnGuard.active = false;
+        if (window._vmSendAbortController) { try { window._vmSendAbortController.abort(); } catch (e) {} }
         if (window.__vmActiveAbortController) { try { window.__vmActiveAbortController.abort(); } catch (e) {} }
-        if (_sendAbortController && _sendAbortController !== window.__vmActiveAbortController) {
+        if (_sendAbortController && _sendAbortController !== window.__vmActiveAbortController && _sendAbortController !== window._vmSendAbortController) {
             try { _sendAbortController.abort(); } catch (e) {}
         }
+        try { if (window._vmActiveVideoXhr) window._vmActiveVideoXhr.abort(); } catch (e) {}
+        window._vmActiveVideoXhr = null;
         _sendAbortController = null;
         window.__vmActiveAbortController = null;
+        window._vmSendAbortController = null;
+        window._vmSendInFlight = false;
+        window.isSending = false;
+        window._sendInFlight = false;
 
         // Remove any active thinking indicator immediately (chat or media QA).
         try {
@@ -19230,18 +19344,12 @@ document.addEventListener("DOMContentLoaded", () => {
                 }
             }
         });
-        input.addEventListener("input", function () {
-            autoGrowInput();
-            updateSendButtonDim();
-        });
-        // Paste/cut/change fire BEFORE the value/scrollHeight settles, so grow
-        // on the next tick to measure the new content height accurately.
         var _growSoon = function () {
             try { autoGrowInput(); } catch (e) {}
-            setTimeout(function () {
-                try { autoGrowInput(); updateSendButtonDim(); } catch (e) {}
-            }, 0);
+            try { updateSendButtonDim(); } catch (e) {}
         };
+        input.addEventListener("input", _growSoon);
+        input.addEventListener("keyup", _growSoon);
         input.addEventListener("paste", _growSoon);
         input.addEventListener("cut", _growSoon);
         input.addEventListener("change", _growSoon);

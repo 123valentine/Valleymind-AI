@@ -735,6 +735,18 @@ _FILE_EXPORT_RE = re.compile(
     r"\b(?:export|convert|save|generate|create|make|give|send|download|attach)\b",
     re.IGNORECASE,
 )
+_FILE_EXPLICIT_INTENT_RE = re.compile(
+    r"\b(?:"
+    r"create\s+(?:a\s+)?(?:[\w.-]+\s+)?file|make\s+(?:a\s+)?(?:[\w.-]+\s+)?file|generate\s+(?:a\s+)?(?:[\w.-]+\s+)?file|"
+    r"export\s+(?:this|it|that|the\s+.+?)?\s*(?:to|as)\s+[a-z0-9]+|export\s+(?:it|this|that|as)\b|"
+    r"save\s+(?:this|it|that|the\s+.+?)?\s+as\s+[a-z0-9]+|save\s+as\s+[a-z0-9]+|"
+    r"download\s+(?:this|it|that|as|the\s+.+?\s+as)\b|download\s+as\b|"
+    r"convert\s+(?:this|it|that|the\s+.+?)?\s+to\s+[a-z0-9]+|"
+    r"give\s+me\s+(?:a\s+)?(?:download(?:able)?|file|pdf|docx|word|xlsx|excel|csv|txt|markdown|zip)\b|"
+    r"send\s+me\s+(?:a\s+)?(?:download(?:able)?|file|pdf|docx|word|xlsx|excel|csv|txt|markdown|zip)\b"
+    r")\b",
+    re.IGNORECASE,
+)
 # Documents need room for full sections, a data table and a clean conclusion.
 VM_FILE_DRAFT_MAX_TOKENS = 2800
 
@@ -752,10 +764,23 @@ def _detect_file_request(message: str) -> dict | None:
     generic = bool(_FILE_LINK_RE.search(text))
     if not fmt and not generic:
         return None
-    if fmt and not (_FILE_ACTION_RE.search(text) or generic or re.search(r"\bas\s+(?:a|an)\b", text, re.I)):
+
+    # Only trigger on explicit file creation/export/download intent.
+    # Never auto-export just because a long multi-line prompt/code snippet
+    # happens to mention a format word or generic action words like "write".
+    has_explicit_intent = bool(_FILE_EXPLICIT_INTENT_RE.search(text))
+    has_save_as_format = bool(re.search(r"\b(?:save|export|download|convert)\s+(?:it|this|that|as)\s+(?:a\s+)?(?:" + "|".join(re.escape(word) for word, _ in _FILE_FORMAT_WORDS) + r")\b", text, re.I))
+    has_as_format_file = bool(fmt and re.search(r"\b(?:as|into|to)\s+(?:a\s+)?(?:" + "|".join(re.escape(word) for word, _ in _FILE_FORMAT_WORDS) + r")(?:\s+file)?\b", text, re.I) and re.search(r"\b(?:create|make|generate|export|save|download|convert|give|send)\b", text, re.I))
+    has_download_file_link = bool(generic and re.search(r"\b(?:download|export|save|create|generate|make|give|send|attach)\b", text, re.I))
+    explicit_file_request = has_explicit_intent or has_save_as_format or has_as_format_file or has_download_file_link
+    if not explicit_file_request:
         return None
-    if generic and not _FILE_EXPORT_RE.search(text) and not fmt:
+
+    # Extra guard: long pasted/code-like content without a clear file/export ask should not trigger.
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) > 8 and not re.search(r"\b(?:create\s+(?:a\s+)?file|export\s+(?:to|as)|save\s+as|download\s+as|downloadable\s+file|file\s+link)\b", text, re.I):
         return None
+
     named = re.search(r"(?:called|titled|named)\s+[\"']?([^\"'\n,]{2,60})", text, re.I)
     title = named.group(1).strip() if named else f"ValleyMind {fmt.upper() if fmt else 'File'} Export"
     return {"format": fmt or "txt", "title": title}
