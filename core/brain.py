@@ -3,6 +3,7 @@ import os
 import re
 import threading
 import time
+import traceback
 from datetime import datetime
 from typing import Optional
 
@@ -2309,7 +2310,10 @@ def _call_llm_cluster_impl(
             groq_model = get_latest_groq_model()
             if groq_model:
                 response = _call_groq(messages, groq_model, timeout=timeout, max_completion_tokens=max_tokens)
-                return response, {"groq_used": True, "fallback_used": False, "fallback_source": ""}
+                if response and response.strip():
+                    return response, {"groq_used": True, "fallback_used": False, "fallback_source": ""}
+                last_error = RuntimeError("Groq returned an empty response")
+                print(f"[LLM CLUSTER] {last_error}. Rotating to OpenRouter.")
             print("[LLM CLUSTER] Groq skipped: no model resolved")
         except Exception as exc:
             last_error = exc
@@ -2327,7 +2331,10 @@ def _call_llm_cluster_impl(
                 messages, openrouter_model, openrouter_key,
                 openrouter_url, "OpenRouter", timeout, max_tokens=max_tokens,
             )
-            return response, {"groq_used": False, "fallback_used": True, "fallback_source": "OpenRouter"}
+            if response and response.strip():
+                return response, {"groq_used": False, "fallback_used": True, "fallback_source": "OpenRouter"}
+            last_error = RuntimeError("OpenRouter returned an empty response")
+            print(f"[LLM CLUSTER] {last_error}. Rotating to Nvidia.")
         except Exception as exc:
             last_error = exc
             print(f"[LLM CLUSTER] OpenRouter failed: {_short_error_detail(str(exc))}. Rotating to Nvidia.")
@@ -2344,7 +2351,10 @@ def _call_llm_cluster_impl(
                 messages, nvidia_model, nvidia_key,
                 nvidia_url, "Nvidia", timeout, max_tokens=max_tokens,
             )
-            return response, {"groq_used": False, "fallback_used": True, "fallback_source": "Nvidia"}
+            if response and response.strip():
+                return response, {"groq_used": False, "fallback_used": True, "fallback_source": "Nvidia"}
+            last_error = RuntimeError("Nvidia returned an empty response")
+            print(f"[LLM CLUSTER] {last_error}. Rotating to Gemini.")
         except Exception as exc:
             last_error = exc
             print(f"[LLM CLUSTER] Nvidia failed: {_short_error_detail(str(exc))}. Rotating to Gemini.")
@@ -2361,7 +2371,10 @@ def _call_llm_cluster_impl(
                 messages, gemini_model, gemini_key,
                 gemini_url, timeout, max_tokens=max_tokens,
             )
-            return response, {"groq_used": False, "fallback_used": True, "fallback_source": "Gemini"}
+            if response and response.strip():
+                return response, {"groq_used": False, "fallback_used": True, "fallback_source": "Gemini"}
+            last_error = RuntimeError("Gemini returned an empty response")
+            print(f"[LLM CLUSTER] {last_error}.")
         except Exception as exc:
             last_error = exc
             print(f"[LLM CLUSTER] Gemini failed: {_short_error_detail(str(exc))}.")
@@ -5439,6 +5452,25 @@ class MarcusBrain:
                 except Exception as exc:
                     print(f"[CONV RECOVERY] Recovery failed (non-fatal): {exc}")
 
+                # Cap verbose per-attachment analysis blocks in the last user
+                # message so a single media turn can't push the context past the
+                # provider limit and trigger the apology fallback. The vision
+                # pipeline already appends both [Attached Image Analysis] and
+                # [Attached Video Analysis] with the same combined text; keeping
+                # each under ~3.5k chars keeps the request compact.
+                def _cap_attached_analysis_blocks(text: str) -> str:
+                    cap = 3500
+                    out = text
+                    for marker in ("[Attached Image Analysis]", "[Attached Video Analysis]", "[Attached Document Context]"):
+                        idx = out.find(marker)
+                        if idx == -1:
+                            continue
+                        block = out[idx:]
+                        if len(block) > cap:
+                            head = out[:idx]
+                            out = head + block[:cap] + f"...\n[Analysis truncated at {cap} chars]"
+                    return out
+                message = _cap_attached_analysis_blocks(message)
                 msgs = self._groq_messages(
                     cid, message, image_data, live_context=live_ctx,
                     mongo_history=mongo_history, global_memories=global_memories,
@@ -5537,6 +5569,7 @@ class MarcusBrain:
                     # provider's GeneratorExit escape through the SSE endpoint.
                     return
                 except Exception as exc:
+                    traceback.print_exc()
                     print(f"[STREAM ERROR] LLM stream failed: {_short_error_detail(str(exc))}")
                     # Try next provider once with the non-streaming cluster before apologizing,
                     # but only when nothing has been emitted yet.
@@ -5548,6 +5581,7 @@ class MarcusBrain:
                             full_reply = _privacy_guard(strip_animation_tags(response))
                             yield full_reply
                         except Exception as exc2:
+                            traceback.print_exc()
                             print(f"[STREAM ERROR] All LLM providers failed: {_short_error_detail(str(exc2))}")
                             fallback = "I apologize, but I'm having trouble processing your request right now."
                             full_reply = _privacy_guard(fallback)

@@ -2442,6 +2442,9 @@
     gap:8px;
     padding:6px 0 2px;
     max-width:100%;
+    width:100%;
+    justify-content:flex-start;
+    align-items:center;
     -webkit-overflow-scrolling:touch;
     scrollbar-width:none;
     -ms-overflow-style:none;
@@ -9561,15 +9564,45 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
         var chatVidThumb = document.createElement("div");
         chatVidThumb.className = "vm-chat-attach-thumb";
         chatVidThumb.title = "Tap to play video";
-        var chatVid = document.createElement("video");
-        chatVid.src = finalVideoUrl;
-        chatVid.playsInline = true;
-        chatVid.preload = "metadata";
-        chatVid.style.display = "block";
+        var _chatVidPoster = "";
+        try {
+          if (attachments && attachments.length) {
+            for (var _api = 0; _api < attachments.length; _api++) {
+              var _aa = attachments[_api];
+              if (_aa && _aa.type === "video") {
+                var _p = _aa.poster || ((/^data:image\//i.test(String(_aa.url || ""))) ? _aa.url : "") || "";
+                if (_p) { _chatVidPoster = _p; break; }
+              }
+            }
+          }
+        } catch (e) {}
+        if (_chatVidPoster) {
+          var chatVidPosterImg = document.createElement("img");
+          chatVidPosterImg.src = _chatVidPoster;
+          chatVidPosterImg.alt = "Video preview";
+          chatVidPosterImg.loading = "lazy";
+          chatVidPosterImg.style.width = "100%";
+          chatVidPosterImg.style.height = "100%";
+          chatVidPosterImg.style.objectFit = "cover";
+          chatVidPosterImg.style.objectPosition = "center top";
+          chatVidPosterImg.style.display = "block";
+          chatVidThumb.appendChild(chatVidPosterImg);
+        } else {
+          var chatVid = document.createElement("video");
+          chatVid.src = finalVideoUrl;
+          chatVid.playsInline = true;
+          chatVid.preload = "metadata";
+          chatVid.muted = true;
+          chatVid.style.display = "block";
+          chatVid.style.width = "100%";
+          chatVid.style.height = "100%";
+          chatVid.style.objectFit = "cover";
+          chatVid.style.objectPosition = "center top";
+          chatVidThumb.appendChild(chatVid);
+        }
         var playOverlay = document.createElement("div");
         playOverlay.className = "vm-chat-attach-play";
         playOverlay.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>';
-        chatVidThumb.appendChild(chatVid);
         chatVidThumb.appendChild(playOverlay);
         chatVidThumb.onclick = function(ev){ ev.stopPropagation(); if (typeof openVideoViewer === 'function') openVideoViewer(finalVideoUrl); };
         attachRow.appendChild(chatVidThumb);
@@ -16772,8 +16805,10 @@ window.send = async function () {
         if (_type === "image") {
             _url = _a.dataUrl || "";
         } else if (_type === "video") {
-            try { _url = await _vmVideoThumbnailDataUrl(_a); } catch (e) { _url = ""; }
-            if (!_url) _url = _a.poster || _a.coverDataUrl || _a.thumbDataUrl || "";
+            // Prefer the composer-generated poster frame (data URL) so the sent
+            // bubble shows the same cover-cropped frame instead of a black box.
+            _url = _a.poster || _a.coverDataUrl || _a.thumbDataUrl || "";
+            if (!_url) { try { _url = await _vmVideoThumbnailDataUrl(_a); } catch (e) { _url = ""; } }
         } else {
             _url = _a.url || "";
         }
@@ -17004,7 +17039,11 @@ window.send = async function () {
         }
     }
 
-    var textToSend = (text || '') + (sentDocs.length ? (docContext + "\n\nUser question/request: " + (text || "Please analyze the attached document(s).")) : '');
+    var _vmHasAnyAttachedMedia = !!((_turnImageAtts && _turnImageAtts.length) || (_turnVideoAtts && _turnVideoAtts.length) || (sentDocs && sentDocs.length) || hasVideo);
+    var _vmDefaultMediaPrompt = (!_regenCtx && _vmHasAnyAttachedMedia && !String(text || "").trim())
+        ? "Analyze and describe the attached media."
+        : "";
+    var textToSend = ((_vmDefaultMediaPrompt || text || '')) + (sentDocs.length ? (docContext + "\n\nUser question/request: " + ((text || _vmDefaultMediaPrompt) || "Please analyze the attached document(s).")) : '');
 
     // Private chat-side signal for core/brain.py. It is appended to the outbound
     // message only â€” never to the visible user bubble â€” and sits before the
@@ -17041,6 +17080,11 @@ window.send = async function () {
             textToSend += "\n\n" + _vmVisionBlocks.join("\n\n") +
                 "\n\nAddress every attached item above (" + _vmAttachedKinds.join(", ") + ") cohesively in your response.";
         }
+    }
+    // Absolute fallback: never send an empty/whitespace-only prompt on media turns.
+    if (!String(textToSend || "").trim()) {
+        if (_vmHasAnyAttachedMedia) textToSend = "Analyze and describe the attached media.";
+        else textToSend = String(text || "").trim();
     }
     // Vision errors are diagnostic only. Never append them to the outbound
     // prompt: raw provider/HTTP text must not reach the model or chat history.
@@ -20215,6 +20259,15 @@ if ('serviceWorker' in navigator) {
 })();
 </script>
 <!-- END OVERRIDE CODE -->
+<style id="vm-composer-attach-row-left-align-override">
+  .vm-composer-attach-row{
+    display:flex !important;
+    justify-content:flex-start !important;
+    align-items:center !important;
+    gap:8px !important;
+    width:100% !important;
+  }
+</style>
 
 </body>
 </html>

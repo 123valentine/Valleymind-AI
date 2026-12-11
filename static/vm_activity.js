@@ -278,9 +278,29 @@
         }
       }
 
-      const dedupKey = `${event.request_id || "default"}:${event.seq ?? ""}:${event.event_id || ""}:${event.status || ""}:${event.label || ""}`;
+      const _normLabel = String(event.label || "").trim().toLowerCase().replace(/\s+/g, " ");
+      const dedupKey = `${event.request_id || "default"}:${event.seq ?? ""}:${event.event_id || ""}:${event.status || ""}:${_normLabel}`;
       if (this.seenKeys.has(dedupKey)) {
         return false;
+      }
+      // Collapse duplicate visible steps (same label) emitted via different channels
+      // e.g. "Watching video...", "Thinking...", "Synthesizing answer...".
+      if (_normLabel) {
+        const existingId = this.order.find((id) => {
+          const op = this.operations.get(id);
+          if (!op) return false;
+          const opLabel = String(op.label || "").trim().toLowerCase().replace(/\s+/g, " ");
+          return opLabel === _normLabel;
+        });
+        if (existingId) {
+          const existing = this.operations.get(existingId);
+          // Update status/progress on the existing row, but don't append a duplicate.
+          this.operations.set(existingId, { ...existing, ...event, event_id: existingId, label: existing.label || event.label });
+          this.seenKeys.add(dedupKey);
+          this.render();
+          if (this.onChange) this.onChange(this.getSnapshot());
+          return false;
+        }
       }
       this.seenKeys.add(dedupKey);
 
