@@ -19986,5 +19986,174 @@ if ('serviceWorker' in navigator) {
 <script type="module" src="/static/vrm_companion.js?vm=4"></script>
 
 
+<!-- BEGIN OVERRIDE CODE -->
+<style id="vmComposerAutogrowOverride">
+  #composer,
+  #composer > div,
+  #composerRow,
+  #composerBox,
+  .composer-box,
+  .composer-wrapper,
+  .composer-input-wrap {
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+  }
+
+  #chatInput,
+  #userInput,
+  #composer textarea {
+    display: block !important;
+    width: 100% !important;
+    box-sizing: border-box !important;
+    min-height: 44px !important;
+    max-height: min(168px, 32dvh) !important;
+    line-height: 22px !important;
+    white-space: pre-wrap !important;
+    word-wrap: break-word !important;
+    overflow-wrap: break-word !important;
+    overflow-x: hidden !important;
+    resize: none !important;
+    transition: none !important;
+  }
+</style>
+
+<script id="vmComposerAutogrowScript">
+(function () {
+  var MIN_H = 44;
+  var MAX_CAP_PX = 168; // Upward cap (~6-7 lines) so long text scrolls internally instead of covering the chat stream
+  var mirrorEl = null;
+
+  function getComposerTextarea() {
+    return (
+      document.getElementById('chatInput') ||
+      document.getElementById('userInput') ||
+      document.querySelector('#composer textarea')
+    );
+  }
+
+  function unlockAncestors(ta) {
+    var parent = ta && ta.parentElement;
+    var depth = 0;
+    while (parent && parent !== document.body && depth < 6) {
+      parent.style.setProperty('height', 'auto', 'important');
+      parent.style.setProperty('min-height', '0px', 'important');
+      parent.style.setProperty('max-height', 'none', 'important');
+      parent.style.setProperty('overflow', 'visible', 'important');
+      if (parent.id === 'composer') break;
+      parent = parent.parentElement;
+      depth++;
+    }
+  }
+
+  function getEffectiveCap() {
+    var vhCap = window.innerHeight ? Math.floor(window.innerHeight * 0.32) : MAX_CAP_PX;
+    return Math.max(110, Math.min(MAX_CAP_PX, vhCap));
+  }
+
+  function measureMirrorHeight(ta) {
+    if (!mirrorEl) {
+      mirrorEl = document.createElement('div');
+      mirrorEl.setAttribute('aria-hidden', 'true');
+      mirrorEl.style.cssText =
+        'position:fixed;top:-9999px;left:-9999px;visibility:hidden;pointer-events:none;' +
+        'white-space:pre-wrap;word-wrap:break-word;overflow-wrap:break-word;box-sizing:border-box;';
+      document.body.appendChild(mirrorEl);
+    }
+    var cs = window.getComputedStyle(ta);
+    var width = ta.getBoundingClientRect().width || ta.clientWidth || 280;
+    mirrorEl.style.width = width + 'px';
+    mirrorEl.style.font = cs.font;
+    mirrorEl.style.fontSize = cs.fontSize;
+    mirrorEl.style.fontFamily = cs.fontFamily;
+    mirrorEl.style.fontWeight = cs.fontWeight;
+    mirrorEl.style.lineHeight = cs.lineHeight === 'normal' ? '22px' : cs.lineHeight;
+    mirrorEl.style.letterSpacing = cs.letterSpacing;
+    mirrorEl.style.padding = cs.padding;
+    mirrorEl.style.border = cs.border;
+
+    var val = ta.value || '';
+    if (!val) return MIN_H;
+    mirrorEl.textContent = val.endsWith('\n') ? val + ' ' : val;
+    return Math.ceil(mirrorEl.scrollHeight);
+  }
+
+  function applyGrow(el) {
+    var ta = (el && el.tagName === 'TEXTAREA') ? el : getComposerTextarea();
+    if (!ta) return;
+
+    unlockAncestors(ta);
+    var cap = getEffectiveCap();
+
+    if (!ta.value) {
+      ta.style.setProperty('min-height', MIN_H + 'px', 'important');
+      ta.style.setProperty('height', MIN_H + 'px', 'important');
+      ta.style.setProperty('max-height', cap + 'px', 'important');
+      ta.style.setProperty('overflow-y', 'hidden', 'important');
+      return;
+    }
+
+    ta.style.setProperty('min-height', '0px', 'important');
+    ta.style.setProperty('height', '0px', 'important');
+    var nativeH = ta.scrollHeight || 0;
+    var mirrorH = measureMirrorHeight(ta);
+    var rawH = Math.max(nativeH, mirrorH);
+    var nextH = Math.min(Math.max(rawH, MIN_H), cap);
+
+    ta.style.setProperty('min-height', nextH + 'px', 'important');
+    ta.style.setProperty('height', nextH + 'px', 'important');
+    ta.style.setProperty('max-height', cap + 'px', 'important');
+    ta.style.setProperty('overflow-y', rawH > cap ? 'auto' : 'hidden', 'important');
+  }
+
+  function scheduleGrow(el) {
+    applyGrow(el);
+    requestAnimationFrame(function () { applyGrow(el); });
+    setTimeout(function () { applyGrow(el); }, 60);
+  }
+
+  window.autoGrowInput = applyGrow;
+  window.resetComposerHeight = function () {
+    var ta = getComposerTextarea();
+    if (!ta) return;
+    unlockAncestors(ta);
+    var cap = getEffectiveCap();
+    ta.style.setProperty('min-height', MIN_H + 'px', 'important');
+    ta.style.setProperty('height', MIN_H + 'px', 'important');
+    ta.style.setProperty('max-height', cap + 'px', 'important');
+    ta.style.setProperty('overflow-y', 'hidden', 'important');
+  };
+
+  function bindComposer() {
+    var ta = getComposerTextarea();
+    if (!ta || ta.dataset.vmFinalGrowBound === '1') return;
+    ta.dataset.vmFinalGrowBound = '1';
+
+    ['input', 'keydown', 'keyup', 'paste', 'cut', 'compositionend', 'change'].forEach(function (evt) {
+      ta.addEventListener(evt, function () { scheduleGrow(ta); }, true);
+    });
+
+    var lastVal = ta.value;
+    setInterval(function () {
+      if (ta.value !== lastVal) {
+        lastVal = ta.value;
+        applyGrow(ta);
+      }
+    }, 120);
+
+    applyGrow(ta);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bindComposer);
+  } else {
+    bindComposer();
+  }
+  setTimeout(bindComposer, 300);
+})();
+</script>
+<!-- END OVERRIDE CODE -->
+
 </body>
 </html>
