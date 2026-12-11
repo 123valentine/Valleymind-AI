@@ -3762,6 +3762,19 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
     .bubble.ai-rich .vm-copybox,
     .bubble.ai-rich vm-copybox{ max-width:100%; box-sizing:border-box; overflow:hidden; }
   }
+  /* Final composer autogrow guard (do not trap textarea height). */
+  #composer, #composerRow { height:auto !important; max-height:none !important; overflow:visible !important; align-items:flex-end !important; }
+  #chatInput {
+    box-sizing:border-box !important;
+    min-height:44px !important;
+    max-height:180px !important;
+    line-height:1.4 !important;
+    white-space:pre-wrap !important;
+    word-wrap:break-word !important;
+    resize:none !important;
+    width:100% !important;
+    overflow-y:hidden !important;
+  }
 </style>
 
 <!-- SIDEBAR -->
@@ -7148,46 +7161,25 @@ function clearDocumentUpload(idx) {
 
 /* Autogrow the textarea from 1 line up to max-height (180px ~ 7-8 lines),
    then scroll internally. Works for typing, pasting and voice flush. */
-function autoGrowInput() {
-    var input = document.getElementById("chatInput");
-    if (!input) return;
-    var max = 180;
+function autoGrowInput(el) {
+    el = el || document.getElementById('chatInput');
+    if (!el) return;
     function _measure() {
-        var el = document.getElementById("chatInput");
-        if (!el) return;
-        var scrollTop = el.scrollTop;
-        var selectionStart = el.selectionStart;
-        el.style.height = "auto";
-        var h = Math.max(44, Math.min(el.scrollHeight, max));
-        el.style.height = h + "px";
-        el.style.overflowY = el.scrollHeight > max ? "auto" : "hidden";
-        if (document.activeElement === el && el.scrollHeight > max) {
-            try {
-                var atEnd = (selectionStart != null && selectionStart >= (el.value || '').length);
-                if (atEnd) el.scrollTop = el.scrollHeight;
-                else el.scrollTop = scrollTop;
-            } catch(e) {}
-        }
+        var node = (el && el.id === 'chatInput') ? el : document.getElementById('chatInput');
+        if (!node) return;
+        node.style.setProperty('height', '44px', 'important');
+        const next = Math.min(Math.max(node.scrollHeight, 44), 180);
+        node.style.setProperty('height', next + 'px', 'important');
+        node.style.setProperty('overflow-y', node.scrollHeight > 180 ? 'auto' : 'hidden', 'important');
     }
     _measure();
-    if (input._vmGrowScheduled) return;
-    input._vmGrowScheduled = true;
-    var _again = function () {
-        try { _measure(); } catch (e) {}
-        setTimeout(function () {
-            try { _measure(); } catch (e) {}
-            try { var el = document.getElementById("chatInput"); if (el) el._vmGrowScheduled = false; } catch (e) {}
-        }, 60);
-    };
-    if (typeof requestAnimationFrame === "function") requestAnimationFrame(_again);
-    else setTimeout(_again, 0);
 }
 
 function resetComposerHeight() {
     var input = document.getElementById("chatInput");
     if (input) {
-        input.style.height = "";
-        input.style.overflowY = "hidden";
+        input.style.setProperty('height', '44px', 'important');
+        input.style.setProperty('overflow-y', 'hidden', 'important');
         input.scrollTop = 0;
     }
 }
@@ -19347,11 +19339,13 @@ document.addEventListener("DOMContentLoaded", () => {
         var _growSoon = function () {
             try { autoGrowInput(); } catch (e) {}
             try { updateSendButtonDim(); } catch (e) {}
+            try { if (typeof requestAnimationFrame === 'function') requestAnimationFrame(function(){ try { autoGrowInput(); } catch(e) {} }); } catch (e) {}
+            setTimeout(function () { try { autoGrowInput(); } catch (e) {} }, 50);
         };
         input.addEventListener("input", _growSoon);
-        input.addEventListener("keyup", _growSoon);
         input.addEventListener("paste", _growSoon);
         input.addEventListener("cut", _growSoon);
+        input.addEventListener("keyup", _growSoon);
         input.addEventListener("change", _growSoon);
         var composerEl = document.getElementById("composer");
         input.addEventListener("focus", function () { if (composerEl) composerEl.classList.add("focused"); });
