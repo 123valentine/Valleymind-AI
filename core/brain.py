@@ -5212,7 +5212,8 @@ class MarcusBrain:
 
                 yield {"intent": "searching_web", "query": search_message, "domain": research_domain}
                 with WebSearchAdapter.track_search(search_message) as search_act:
-                    yield {"thinking_process": {"step": "searching", "label": "Searching the web..."}}
+                    yield {"type": "status", "step": "Searching online..."}
+                    yield {"thinking_process": {"step": "searching", "label": "Searching online..."}}
 
                 # ── Full research pipeline with multi-query + page fetch ──
                 research_done = threading.Event()
@@ -5347,6 +5348,7 @@ class MarcusBrain:
                     if live_ctx and str(live_ctx).strip() == str(LIVE_DATA_UNAVAILABLE):
                         live_ctx = ""
 
+            yield {"type": "status", "step": "Synthesizing answer..."}
             yield {"thinking_process": {"step": "synthesizing", "label": "Synthesizing answer..."}}
 
             # ── Pinecone cross-session recall and knowledge fetch ─────

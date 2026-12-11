@@ -1,19 +1,19 @@
-"""Semantic Capability Router — single entry point for user request classification.
+﻿"""Semantic Capability Router â€” single entry point for user request classification.
 
 Architecture (layered routing):
-    Priority 1: Explicit UI hints   (source field from frontend — zero cost)
-    Priority 2: Metadata analysis   (attachments, message shape — zero cost)
+    Priority 1: Explicit UI hints   (source field from frontend â€” zero cost)
+    Priority 2: Metadata analysis   (attachments, message shape â€” zero cost)
     Priority 3: Semantic LLM call   (only when genuinely ambiguous)
 
 The router ONLY decides.  It never generates content.
 app.py receives the RouteDecision and dispatches to the correct pipeline(s).
 
-There is exactly one Capability enum — imported from provider_manager.
-There is exactly one output type   — RouteDecision(capabilities, confidence, reasoning).
+There is exactly one Capability enum â€” imported from provider_manager.
+There is exactly one output type   â€” RouteDecision(capabilities, confidence, reasoning).
 
 A single user request can trigger MULTIPLE capabilities.
 Example: "Explain neural networks and create an infographic"
-    → capabilities=["text", "image"]
+    â†’ capabilities=["text", "image"]
 
 Extending with new capabilities:
     1. Add a value to Capability in provider_manager.py.
@@ -34,7 +34,7 @@ from core.provider_manager import Capability
 from core.activity_v2 import track_activity
 
 
-# ── RouteDecision — the only output of the router ────────────────────────────
+# â”€â”€ RouteDecision â€” the only output of the router â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 @dataclass(frozen=True)
 class RouteDecision:
@@ -67,7 +67,7 @@ class RouteDecision:
         }
 
 
-# ── Classification prompt (used only at Priority 3) ─────────────────────────
+# â”€â”€ Classification prompt (used only at Priority 3) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 _CLASSIFY_PROMPT = """\
 You are an intent classifier for an AI assistant.  Given a user message,
@@ -75,11 +75,11 @@ determine WHICH capabilities they are requesting.  A single request can
 require MULTIPLE capabilities served together.
 
 Available capabilities (use the exact string values):
-  text   — conversation, questions, explanations, opinions, advice,
+  text   â€” conversation, questions, explanations, opinions, advice,
            brainstorming, facts, emotional support, search queries,
            code questions asked alongside conversation, or any request
            that benefits from a written explanation or discussion.
-  image  — user wants a NEW visual CREATED/GENERATED: illustration,
+  image  â€” user wants a NEW visual CREATED/GENERATED: illustration,
            artwork, original design, poster, flyer, banner, meme, diagram,
            visual concept, mockup, painting, drawing, render, or a newly
            designed logo/artwork (creative generation).
@@ -88,50 +88,50 @@ Available capabilities (use the exact string values):
            IMPORTANT: Do NOT classify as image when the user wants to SEE or
            FIND a real-world logo, product photo, person, place, brand image,
            or screenshot (e.g. "show me the Nike logo", "photo of iPhone",
-           "ChatGPT logo"). For those, use ["text"] — never generate fake
+           "ChatGPT logo"). For those, use ["text"] â€” never generate fake
            images of real entities.
-  video  — user wants a VIDEO or animation: movie, clip, footage, timelapse,
+  video  â€” user wants a VIDEO or animation: movie, clip, footage, timelapse,
            cinematic scene, animated sequence, motion graphics,
            animated birthday invitation, turning an image into motion,
            "make a video", "create a video of", "animate this",
            "turn into a video", "show this in motion".
-  audio  — user wants music, sound effects, or audio content.
-  code   — user's PRIMARY intent is to have code written, debugged,
+  audio  â€” user wants music, sound effects, or audio content.
+  code   â€” user's PRIMARY intent is to have code written, debugged,
            explained, reviewed, or refactored.
 
 Classification rules:
   1. Classify by intent, not by surface keywords.
   2. If the user attached an image ([Image attached] tag), classify
-     based on the TEXT — sending an image ≠ asking to generate one.
+     based on the TEXT â€” sending an image â‰  asking to generate one.
   3. If ambiguous, default to ["text"] (safest).
-  4. Code as a side question inside conversation → ["text"].
-     Code as the primary request → ["code"].
+  4. Code as a side question inside conversation â†’ ["text"].
+     Code as the primary request â†’ ["code"].
 
 MULTI-CAPABILITY examples:
   "Explain what a neural network is and create an infographic."
-      → ["text", "image"]
+      â†’ ["text", "image"]
   "Design a birthday flyer for John with instructions on how to customize it."
-      → ["text", "image"]
+      â†’ ["text", "image"]
   "Create a realistic lion."
-      → ["image"]
+      â†’ ["image"]
   "Generate a 3D model of a futuristic city and explain the design choices."
-      → ["text", "image"]
+      â†’ ["text", "image"]
   "Explain quantum physics."
-      → ["text"]
+      â†’ ["text"]
   "Show me a picture of a sunset over the ocean."
-      → ["image"]
+      â†’ ["image"]
   "Write me a song and generate the audio."
-      → ["text", "audio"]
+      â†’ ["text", "audio"]
   "Create a cinematic video of a lion walking through the jungle."
-      → ["video"]
+      â†’ ["video"]
   "Generate an animated birthday invitation and explain what it shows."
-      → ["text", "video"]
+      â†’ ["text", "video"]
   "Turn this image into a moving video."
-      → ["video"]
+      â†’ ["video"]
   "Create a realistic 10-second video of a futuristic city."
-      → ["video"]
+      â†’ ["video"]
   "Make a video showing how to bake a cake, with step-by-step narration."
-      → ["text", "video"]
+      â†’ ["text", "video"]
 
 Rules for combining:
   - "text" + any media = the text explains or contextualizes the media.
@@ -144,7 +144,7 @@ Respond with ONLY a JSON object (no markdown fences, no explanation):
 {"capabilities": ["<cap1>", "<cap2>", ...], "confidence": <0.0-1.0>, "reasoning": "<one sentence>"}"""
 
 
-# ── Contextual entity / plot follow-up detection ────────────────────────────
+# â”€â”€ Contextual entity / plot follow-up detection â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 _FOLLOWUP_CUE_RE = re.compile(
     r"\b(?:let'?s talk about|talk about|what happened|who directed|director|"
@@ -182,7 +182,7 @@ _QUERY_STOPWORDS = frozenset({
 })
 
 
-# ── Deterministic image-generation intent detection ───────────────────
+# â”€â”€ Deterministic image-generation intent detection â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # Zero-latency structural check (runs before the LLM classifier at P3) so
 # that explicit requests to generate/create/draw/render/design/edit a visual
 # always activate the [image] pipeline.  A generation verb must appear close
@@ -201,7 +201,7 @@ _IMAGE_GENERATION_RE = re.compile(
      + _IMAGE_NOUNS + r".{0,40}?" + _IMAGE_GEN_VERBS + r")",
     re.IGNORECASE,
 )
-# The user only wants a text prompt to paste elsewhere — never generate.
+# The user only wants a text prompt to paste elsewhere â€” never generate.
 _TEXT_ONLY_PROMPT_RE = re.compile(
     r"\b(write|give|provide|make|draft|compose)\s+(?:me\s+)?(?:a\s+)?"
     r"(?:midjourney|dalle|stable diffusion|ai\s+)?(?:image\s+)?prompt\b",
@@ -219,11 +219,11 @@ def _is_text_only_prompt(text: str) -> bool:
     return bool(_TEXT_ONLY_PROMPT_RE.search(text or ""))
 
 
-# ── Automatic research triggers (no explicit "search" needed) ───────────────
+# â”€â”€ Automatic research triggers (no explicit "search" needed) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # Fact-checkable claims/rumours, sports outcomes, and movie/TV/character
 # lookups should be grounded against the live web so the assistant can verify
 # rather than guess. These are structural checks (zero latency) and only ever
-# add the TEXT capability plus a search directive — they never force media
+# add the TEXT capability plus a search directive â€” they never force media
 # generation.
 _AUTO_SEARCH_CLAIM_RE = re.compile(
     r"(?:\bi\s+(?:saw|read|heard|found|noticed)\s+"
@@ -282,7 +282,7 @@ def _auto_web_search(message: str, history=None) -> dict:
     """Detect messages that should be grounded with a live web search.
 
     Covers explicit fact-checkable claims/rumours, sports outcomes/fixtures/
-    transfers/standings, and movie/TV/actor/character/scene inquiries — none of
+    transfers/standings, and movie/TV/actor/character/scene inquiries â€” none of
     which require the user to type the word "search". Returns
     ``{"needs_search", "search_query", "reason"}``. Deterministic and
     latency-free so it can run before the semantic classifier.
@@ -298,14 +298,19 @@ def _auto_web_search(message: str, history=None) -> dict:
     if _AUTO_SEARCH_OPINION_RE.search(text):
         return {"needs_search": False, "search_query": "", "reason": "personal opinion"}
 
-    # Attached media analysis: verify/fact-check questions or checkable claims
-    # inside the analysis should be grounded with live web search.
+    # Attached media analysis: ground visual media discussions in live web search.
     if "[Attached Video Analysis]" in text or "[Attached Image Analysis]" in text:
         _m = re.search(
             r"\[(Attached (?:Video|Image) Analysis)\]\s*(.+?)(?=\n\n\[(?:Attached |Video attachments|The user also uploaded)|\n\nUser note:|\Z)",
             text, re.DOTALL | re.IGNORECASE,
         )
         _analysis = (_m.group(2) or "").strip() if _m else ""
+        _user_q = re.sub(
+            r"\n\n\[(?:Attached (?:Video|Image) Analysis|Attached Document Context)\][\s\S]*?(?=\n\n(?:User note:|\[Attached )|\Z)",
+            " ", text, flags=re.IGNORECASE,
+        )
+        _user_q = re.sub(r"\n\n(?:Video attachments|The user also uploaded \d+ video\(s\).*)\Z", " ", _user_q, flags=re.IGNORECASE | re.DOTALL)
+        _user_q = re.sub(r"\s+", " ", _user_q).strip()
         _verify = bool(re.search(
             r"\b(?:verify|fact[- ]?check|confirm|is\s+this\s+(?:true|the\s+truth|real|fake|authentic)|real\s+or\s+fake|true\s+or\s+false|did\s+this\s+(?:really\s+)?happen|is\s+this\s+accurate|hoax|misleading)\b",
             text, re.IGNORECASE,
@@ -315,19 +320,19 @@ def _auto_web_search(message: str, history=None) -> dict:
             r"\b(?:breaking|news|report(?:ed|s|edly)?|announce(?:d|ment)?|claim(?:s|ed)?|alleg(?:e|ed|es)|official|government|president|minister|election|war|attack|killed|died|arrested|lawsuit|court|ban(?:ned)?|viral|screenshot says|footage shows)\b",
             _analysis, re.IGNORECASE,
         ))
-        if _verify or _claim_in_media or _public_claim:
-            _user_q = re.sub(
-                r"\n\n\[(?:Attached (?:Video|Image) Analysis|Attached Document Context)\][\s\S]*?(?=\n\n(?:User note:|\[Attached )|\Z)",
-                " ", text, flags=re.IGNORECASE,
-            )
-            _user_q = re.sub(r"\n\n(?:Video attachments|The user also uploaded \d+ video\(s\).*)\Z", " ", _user_q, flags=re.IGNORECASE | re.DOTALL)
-            _user_q = re.sub(r"\s+", " ", _user_q).strip()
+        _discussion = bool(re.search(
+            r"\b(?:what\s+did\b.+\bsay|what\s+was\s+said|tell\s+me\s+about|conference|press\s+conference|interview|after\b|news|who\s+is|who\s+was|what\s+happened|explain\s+this|latest|update|context|background|ongoing|discussion|match|game|vs\.?|versus|dribbl(?:e|ed|ing)|goal|scored|transfer|said\s+after)\b",
+            (_user_q + " " + _analysis), re.IGNORECASE,
+        ))
+        _named_entity = bool(re.search(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,3})\b", (_user_q + " " + _analysis[:500])))
+        _needs = _verify or _claim_in_media or _public_claim or _discussion or (_named_entity and bool(re.search(r"\b(?:who|what|when|where|why|how|tell|explain|news|latest|update|said|after|match|game|vs|interview|conference)\b", _user_q, re.IGNORECASE)))
+        if _needs:
             _claim_line = ""
             for _ln in _analysis.splitlines():
                 _ln = _ln.strip(" -*#\t")
                 if len(_ln) < 12:
                     continue
-                if re.search(r"\b(claim|headline|caption|says?|shows?|reports?|breaking|announc|alleges?|according to|states?)\b", _ln, re.IGNORECASE) or _AUTO_SEARCH_CLAIM_RE.search(_ln):
+                if re.search(r"\b(claim|headline|caption|says?|shows?|reports?|breaking|announc|alleges?|according to|states?|conference|interview|match|goal|dribbl|vs\.?|versus)\b", _ln, re.IGNORECASE) or _AUTO_SEARCH_CLAIM_RE.search(_ln):
                     _claim_line = _ln
                     break
             if not _claim_line:
@@ -338,12 +343,13 @@ def _auto_web_search(message: str, history=None) -> dict:
                         break
             _query = (_user_q + " " + _claim_line).strip() or _user_q or _analysis[:200]
             _query = re.sub(r"\s+", " ", _query).strip()[:280]
-            _reason = "Media analysis verification/fact-check" if _verify else "Checkable claim in attached media analysis"
+            _reason = "Media analysis verification/fact-check" if _verify else "Attached media visual context/news search"
             return {"needs_search": True, "search_query": _query, "reason": _reason}
+
 
     claim = bool(_AUTO_SEARCH_CLAIM_RE.search(text))
     sports = bool(_SPORTS_RE.search(text)) and bool(_SPORTS_OUTCOME_RE.search(text))
-    if sports and _AUTO_SEARCH_PERSONAL_RE.match(text) and not re.search(r"[?？]", text):
+    if sports and _AUTO_SEARCH_PERSONAL_RE.match(text) and not re.search(r"[?ï¼Ÿ]", text):
         # "I won my match" is personal news, not a lookup.
         sports = False
     media = bool(_MEDIA_LOOKUP_RE.search(text)) and bool(_MEDIA_INQUIRY_RE.search(text))
@@ -414,7 +420,7 @@ def _active_topic_from_history(history, limit: int = 6) -> str:
         "after", "before", "then", "than",
     }
     title_re = re.compile(
-        r"[《“\"']([^》”\"']{2,80})[》”\"']|"
+        r"[ã€Šâ€œ\"']([^ã€‹â€\"']{2,80})[ã€‹â€\"']|"
         r"\b((?:[A-Z0-9][\w'&-]*\s+){1,6}[A-Z0-9][\w'&-]*|[A-Z][\w'&-]{3,})\s*(?:\(\d{4}\))?"
     )
     entity_context_re = re.compile(
@@ -422,7 +428,7 @@ def _active_topic_from_history(history, limit: int = 6) -> str:
         r"product|a\.?i\.?|model)\b[\s:-]+(?:about\s+)?([^.,!?;\n]{2,70})",
         re.IGNORECASE,
     )
-    # Prefer the user's own turns; assistant phrasing ("That sounds like…") is
+    # Prefer the user's own turns; assistant phrasing ("That sounds likeâ€¦") is
     # a poor source for a search topic.
     ordered = [t for t in reversed(turns) if _is_user(t)] + [t for t in reversed(turns) if not _is_user(t)]
     for turn in ordered:
@@ -442,7 +448,7 @@ def _active_topic_from_history(history, limit: int = 6) -> str:
     return ""
 
 
-# ── Router ───────────────────────────────────────────────────────────────────
+# â”€â”€ Router â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 class CapabilityRouter:
     """Layered semantic router.  Only decides, never generates.
@@ -465,14 +471,14 @@ class CapabilityRouter:
         ----------
         message   : raw user text.
         has_image : whether the user attached an image to this message.
-        source    : explicit UI hint ("image_modal", "video_tool", …).
+        source    : explicit UI hint ("image_modal", "video_tool", â€¦).
         history   : recent conversation turns (dicts with role/content, or strings).
                     Used to resolve indirect entity/plot follow-ups into a
                     standalone, searchable query.
 
         Returns
         -------
-        RouteDecision — capabilities, confidence, reasoning.
+        RouteDecision â€” capabilities, confidence, reasoning.
         """
         start = time.perf_counter()
 
@@ -498,13 +504,13 @@ class CapabilityRouter:
             return decision
 
         with track_activity("request_understanding"):
-            # ── Priority 1: explicit UI hints (zero latency) ──────────────
+            # â”€â”€ Priority 1: explicit UI hints (zero latency) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             decision = self._p1_ui_hints(source)
             if decision:
                 self._log(decision, start)
                 return decision
 
-            # ── Automatic research triggers (zero latency) ────────────────
+            # â”€â”€ Automatic research triggers (zero latency) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             # Claims/rumours, sports outcomes and movie/character lookups are
             # grounded against the live web without the user typing "search".
             auto = _auto_web_search(message, history)
@@ -519,7 +525,7 @@ class CapabilityRouter:
                 self._log(decision, start)
                 return decision
 
-            # ── Contextual entity/plot follow-ups (zero latency) ──────────
+            # â”€â”€ Contextual entity/plot follow-ups (zero latency) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             # A follow-up such as "who directed it?" is meaningless on its own;
             # resolve it against recent turns and force a grounded web search.
             contextual = self._needs_contextual_research(message, history)
@@ -534,24 +540,24 @@ class CapabilityRouter:
                 self._log(decision, start)
                 return decision
 
-            # ── Priority 2: metadata / structural analysis (zero latency) ─
+            # â”€â”€ Priority 2: metadata / structural analysis (zero latency) â”€
             decision = self._p2_metadata(message, has_image)
             if decision:
                 self._log(decision, start)
                 return decision
 
-            # ── Priority 3: semantic LLM classification ───────────────────
+            # â”€â”€ Priority 3: semantic LLM classification â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             decision = self._p3_semantic(message, has_image, history)
             self._log(decision, start)
             return decision
 
-    # ── Contextual follow-up research ─────────────────────────────────
+    # â”€â”€ Contextual follow-up research â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     @staticmethod
     def _needs_contextual_research(message: str, history=None) -> dict:
         """Detect entity/plot follow-ups and build a standalone search query.
 
-        Inspects the current turn plus the last 4–6 history turns. Returns a
+        Inspects the current turn plus the last 4â€“6 history turns. Returns a
         dict with ``needs_search``, ``search_query`` and ``reason``. Pure code
         generation and explicit memory-only questions are deliberately ignored.
         """
@@ -574,7 +580,7 @@ class CapabilityRouter:
             and has_entity
         )
         followup = bool(cue and (has_entity or deictic) and (context or has_entity))
-        entity_question = bool(has_entity and re.search(r"[?？]\s*$", text))
+        entity_question = bool(has_entity and re.search(r"[?ï¼Ÿ]\s*$", text))
 
         if not (list_request or followup or entity_question):
             return {"needs_search": False, "search_query": "", "reason": "no contextual entity clue"}
@@ -602,7 +608,7 @@ class CapabilityRouter:
             "active_topic": topic,
         }
 
-    # ── P1: explicit UI hints ─────────────────────────────────────────
+    # â”€â”€ P1: explicit UI hints â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     @staticmethod
     def _p1_ui_hints(source: Optional[str]) -> Optional[RouteDecision]:
@@ -615,31 +621,31 @@ class CapabilityRouter:
             return RouteDecision((Capability.AUDIO,), 1.0, "Explicit audio generation from UI")
         return None
 
-    # ── P2: metadata / structural analysis ────────────────────────────
+    # â”€â”€ P2: metadata / structural analysis â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     @staticmethod
     def _p2_metadata(message: str, has_image: bool) -> Optional[RouteDecision]:
-        """Resolve obvious cases from message shape alone — no LLM needed."""
+        """Resolve obvious cases from message shape alone â€” no LLM needed."""
         text = (message or "").strip()
 
-        # Empty body with nothing attached → safe default to chat
+        # Empty body with nothing attached â†’ safe default to chat
         if not text and not has_image:
             return RouteDecision((Capability.TEXT,), 1.0, "Empty message defaults to chat")
 
-        # Image attached but no text → user is sharing, not generating
+        # Image attached but no text â†’ user is sharing, not generating
         if not text and has_image:
-            return RouteDecision((Capability.TEXT,), 0.9, "Image attachment without text intent — treating as chat")
+            return RouteDecision((Capability.TEXT,), 0.9, "Image attachment without text intent â€” treating as chat")
 
-        # ── Deterministic image-generation intent (zero latency) ──────
+        # â”€â”€ Deterministic image-generation intent (zero latency) â”€â”€â”€â”€â”€â”€
         # Explicit requests to generate/create/draw/render/design/edit a
         # visual always activate the [image] pipeline, unless the user is
         # only asking for a text prompt to paste elsewhere.
         if _is_image_generation(text) and not _is_text_only_prompt(text):
             return RouteDecision((Capability.IMAGE,), 1.0, "Deterministic image-generation intent")
 
-        return None  # genuinely ambiguous → escalate to P3
+        return None  # genuinely ambiguous â†’ escalate to P3
 
-    # ── P3: semantic LLM classification ───────────────────────────────
+    # â”€â”€ P3: semantic LLM classification â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     def _p3_semantic(self, message: str, has_image: bool, history=None) -> RouteDecision:
         """Use the application's LLM provider cluster to classify intent."""
@@ -669,9 +675,9 @@ class CapabilityRouter:
             return self._parse_json(raw)
         except Exception as exc:
             print(f"[Router] LLM classification failed: {exc}")
-            return RouteDecision((Capability.TEXT,), 0.0, f"Classification failed — defaulting to text: {exc}")
+            return RouteDecision((Capability.TEXT,), 0.0, f"Classification failed â€” defaulting to text: {exc}")
 
-    # ── Response parsing ──────────────────────────────────────────────
+    # â”€â”€ Response parsing â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     @staticmethod
     def _parse_json(raw: str) -> RouteDecision:
@@ -695,7 +701,7 @@ class CapabilityRouter:
         confidence = max(0.0, min(1.0, float(data.get("confidence", 0.5))))
         reasoning = str(data.get("reasoning", "No reasoning provided")).strip()
 
-        # Parse capabilities — handle both old single-value and new array format
+        # Parse capabilities â€” handle both old single-value and new array format
         raw_caps = data.get("capabilities") or data.get("capability") or "text"
         if isinstance(raw_caps, str):
             raw_caps = [raw_caps]
@@ -706,7 +712,7 @@ class CapabilityRouter:
             try:
                 capabilities.append(Capability(cap_str))
             except ValueError:
-                print(f"[Router] Unknown capability '{cap_str}' — skipping")
+                print(f"[Router] Unknown capability '{cap_str}' â€” skipping")
 
         if not capabilities:
             capabilities = [Capability.TEXT]
@@ -717,7 +723,7 @@ class CapabilityRouter:
             reasoning=reasoning,
         )
 
-    # ── Structured logging ────────────────────────────────────────────
+    # â”€â”€ Structured logging â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     @staticmethod
     def _log(decision: RouteDecision, start: float) -> None:
@@ -734,7 +740,7 @@ def _needs_contextual_research(message: str, history=None) -> dict:
     return CapabilityRouter._needs_contextual_research(message, history)
 
 
-# ── Module singleton ─────────────────────────────────────────────────────────
+# â”€â”€ Module singleton â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 _router: Optional[CapabilityRouter] = None
 

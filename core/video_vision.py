@@ -38,11 +38,11 @@ PROXY_HEIGHT = int(os.getenv("VL_PROXY_HEIGHT", "360"))
 PROXY_FPS = int(os.getenv("VL_PROXY_FPS", "4"))
 MAX_ANALYSIS_SECONDS = int(os.getenv("VL_MAX_SECONDS", "120"))
 MAX_PAYLOAD_MB = float(os.getenv("VL_MAX_PAYLOAD_MB", "8"))
-# Keyframe storyboard proxy: 6-8 evenly spaced frames, max 480px wide. Fast
-# enough (a few seconds even for multi-minute clips) to stay under the
-# browser/Render 90s request timeout, unlike a full-video re-encode.
-KEYFRAME_COUNT = max(6, min(8, int(os.getenv("VL_KEYFRAMES", "8"))))
-KEYFRAME_MAX_WIDTH = int(os.getenv("VL_KEYFRAME_WIDTH", "480"))
+# Keyframe storyboard proxy: 3-4 evenly spaced frames, max 768px wide. Fast
+# enough (a few seconds even for multi-minute clips) to stay under tight
+# request timeouts, unlike a full-video re-encode.
+KEYFRAME_COUNT = max(3, min(4, int(os.getenv("VL_KEYFRAMES", "4"))))
+KEYFRAME_MAX_WIDTH = int(os.getenv("VL_KEYFRAME_WIDTH", "768"))
 
 
 def available() -> bool:
@@ -97,7 +97,7 @@ def build_keyframe_proxy(src_path: str, out_path: str | None = None,
         duration = _probe_seconds(exe, src_path)
         if duration <= 0:
             return ""
-        count = max(6, min(8, int(frames or KEYFRAME_COUNT)))
+        count = max(3, min(4, int(frames or KEYFRAME_COUNT)))
         width = max(160, int(max_width or KEYFRAME_MAX_WIDTH))
         if not out:
             _fd, out = tempfile.mkstemp(
@@ -108,12 +108,10 @@ def build_keyframe_proxy(src_path: str, out_path: str | None = None,
         seq_dir = os.path.join(work, "seq")
         os.makedirs(seq_dir, exist_ok=True)
         step = duration / float(count)
-        good = 0
-        for i in range(count):
-            # Sample the middle of each slice so frame 1 is never a black
-            # intro and the last frame is never past the end.
+
+        def _grab_one(i):
             t = max(0.0, min(duration - 0.05, step * (i + 0.5)))
-            frame = os.path.join(seq_dir, f"{good:02d}.jpg")
+            frame = os.path.join(seq_dir, f"{i:02d}.jpg")
             cmd = [
                 exe, "-y", "-ss", f"{t:.3f}", "-i", src_path,
                 "-frames:v", "1", "-an",
@@ -123,8 +121,23 @@ def build_keyframe_proxy(src_path: str, out_path: str | None = None,
             try:
                 p = subprocess.run(cmd, capture_output=True, timeout=12)
             except Exception:
-                continue
+                return None
             if p.returncode == 0 and os.path.exists(frame) and os.path.getsize(frame) > 0:
+                return frame
+            return None
+
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(4, count)) as ex:
+            grabbed = list(ex.map(_grab_one, range(count)))
+        good = 0
+        for i, frame in enumerate(grabbed):
+            if frame and os.path.exists(frame):
+                target = os.path.join(seq_dir, f"{good:02d}.jpg")
+                if frame != target:
+                    try:
+                        os.replace(frame, target)
+                    except Exception:
+                        pass
                 good += 1
         if good < 2:
             return ""

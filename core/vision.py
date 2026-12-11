@@ -166,7 +166,7 @@ class VisionService:
             
             # Save as JPEG with compression
             output = io.BytesIO()
-            img.save(output, format='JPEG', quality=85, optimize=True)
+            img.save(output, format='JPEG', quality=78, optimize=True)
             new_b64 = base64.b64encode(output.getvalue()).decode('utf-8')
             return f"data:image/jpeg;base64,{new_b64}"
         except ImportError:
@@ -670,11 +670,18 @@ class VisionService:
                     success=False,
                     error="No vision-capable provider configured. Please configure NVIDIA_API_KEY or Cloudflare Workers AI.",
                 )
-            # Cloudflare fallback: analyze videos sequentially via frame/image analysis.
+            # Cloudflare fallback: analyze videos concurrently via frame/image analysis.
+            from concurrent.futures import ThreadPoolExecutor
+            indexed = list(enumerate(video_data_uri_list, start=1))
+            def _one(item):
+                idx, video_data_uri = item
+                vr = self._analyze_video_cloudflare(video_data_uri, question, context, cf_config)
+                return idx, vr
             per_video_results = []
             errors = []
-            for idx, video_data_uri in enumerate(video_data_uri_list, start=1):
-                vr = self._analyze_video_cloudflare(video_data_uri, question, context, cf_config)
+            with ThreadPoolExecutor(max_workers=min(4, max(1, len(indexed)))) as ex:
+                mapped = list(ex.map(_one, indexed))
+            for idx, vr in mapped:
                 if vr.success:
                     per_video_results.append({"index": idx, "success": True, "description": vr.description})
                 else:
@@ -1294,6 +1301,7 @@ class VisionService:
         if not raw:
             return []
         import subprocess, tempfile, shutil, glob
+        from concurrent.futures import ThreadPoolExecutor
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             return []
@@ -1303,8 +1311,8 @@ class VisionService:
             with open(src, "wb") as f:
                 f.write(raw)
             out_pat = os.path.join(tmpdir, "frame_%02d.jpg")
-            # Sample EVENLY across the full duration (up to ~1 hour), never just
-            # the first N frames. ffprobe gives duration; ffmpeg seeks each stamp.
+            # Sample 3-4 frames evenly across full duration (fast keyframe seeks).
+            max_frames = max(3, min(4, int(max_frames or 4)))
             duration = 0.0
             try:
                 ffprobe = shutil.which("ffprobe")
@@ -1312,38 +1320,42 @@ class VisionService:
                     p = subprocess.run(
                         [ffprobe, "-v", "error", "-show_entries", "format=duration",
                          "-of", "default=noprint_wrappers=1:nokey=1", src],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
                     )
                     duration = float((p.stdout or b"").decode("utf-8", "ignore").strip() or 0)
             except Exception:
                 duration = 0.0
 
             made = False
+            def _grab(idx_ts):
+                idx, ts = idx_ts
+                one = os.path.join(tmpdir, f"frame_{idx:02d}.jpg")
+                try:
+                    subprocess.run(
+                        [ffmpeg, "-y", "-ss", f"{ts:.2f}", "-i", src,
+                         "-frames:v", "1", "-vf", "scale='min(768,iw)':-2",
+                         "-q:v", "4", one],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12,
+                    )
+                    return os.path.exists(one) and os.path.getsize(one) > 0
+                except Exception:
+                    return False
+
             if duration > 0:
-                stamps = [duration * (i + 1) / (max_frames + 1) for i in range(max_frames)]
-                for idx, ts in enumerate(stamps, 1):
-                    one = os.path.join(tmpdir, f"frame_{idx:02d}.jpg")
-                    try:
-                        subprocess.run(
-                            [ffmpeg, "-y", "-ss", f"{ts:.2f}", "-i", src,
-                             "-frames:v", "1", "-vf", "scale='min(1024,iw)':-2",
-                             "-q:v", "3", one],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45,
-                        )
-                        if os.path.exists(one) and os.path.getsize(one) > 0:
-                            made = True
-                    except Exception:
-                        continue
+                stamps = [(i + 1, duration * (i + 1) / (max_frames + 1)) for i in range(max_frames)]
+                with ThreadPoolExecutor(max_workers=min(4, len(stamps))) as ex:
+                    results = list(ex.map(_grab, stamps))
+                made = any(results)
             if not made:
-                cmd = [ffmpeg, "-y", "-i", src, "-vf", "fps=1,scale='min(1024,iw)':-2", "-frames:v", str(max_frames), out_pat]
-                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+                cmd = [ffmpeg, "-y", "-i", src, "-vf", "fps=1,scale='min(768,iw)':-2", "-frames:v", str(max_frames), out_pat]
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
                 if proc.returncode != 0:
                     cmd2 = [ffmpeg, "-y", "-i", src, "-frames:v", str(max_frames), out_pat]
-                    subprocess.run(cmd2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+                    subprocess.run(cmd2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
             frames = []
-            for p in sorted(glob.glob(os.path.join(tmpdir, "frame_*.jpg")))[:max_frames]:
+            for pth in sorted(glob.glob(os.path.join(tmpdir, "frame_*.jpg")))[:max_frames]:
                 try:
-                    b = open(p, "rb").read()
+                    b = open(pth, "rb").read()
                     if b:
                         frames.append("data:image/jpeg;base64," + base64.b64encode(b).decode("utf-8"))
                 except Exception:
@@ -1358,6 +1370,22 @@ class VisionService:
         """Analyze multiple images with Cloudflare Workers AI."""
         account_id = config["account_id"]
         api_token = config["api_token"]
+        # Downscale/compress images before encoding for fast Cloudflare payloads.
+        prepared = []
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            def _prep(img):
+                try:
+                    p = self.prepare_image(img, max_dim=1024)
+                    return p or img
+                except Exception:
+                    return img
+            imgs = list(image_data_list or [])
+            if imgs:
+                with ThreadPoolExecutor(max_workers=min(4, len(imgs))) as ex:
+                    prepared = list(ex.map(_prep, imgs))
+        except Exception:
+            prepared = [self.prepare_image(img, max_dim=1024) or img for img in (image_data_list or [])]
         models = [
             "@cf/meta/llama-4-scout-17b-16e-instruct",
             "@cf/moonshotai/kimi-k2.6",
@@ -1367,7 +1395,7 @@ class VisionService:
         last_err = ""
         for model in models:
             try:
-                result = self._call_cloudflare_vision(account_id, api_token, model, image_data_list, prompt, max_tokens=2048)
+                result = self._call_cloudflare_vision(account_id, api_token, model, prepared, prompt, max_tokens=2048)
                 if result.success:
                     return result
                 last_err = result.error or last_err
@@ -1425,7 +1453,7 @@ class VisionService:
         last_body = ""
         for payload in payloads:
             try:
-                resp = requests.post(url, headers=headers, json=payload, timeout=120)
+                resp = requests.post(url, headers=headers, json=payload, timeout=20)
             except requests.exceptions.Timeout:
                 return VisionResult(success=False, error="Cloudflare vision request timed out.")
             except Exception as exc:
