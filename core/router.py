@@ -298,6 +298,49 @@ def _auto_web_search(message: str, history=None) -> dict:
     if _AUTO_SEARCH_OPINION_RE.search(text):
         return {"needs_search": False, "search_query": "", "reason": "personal opinion"}
 
+    # Attached media analysis: verify/fact-check questions or checkable claims
+    # inside the analysis should be grounded with live web search.
+    if "[Attached Video Analysis]" in text or "[Attached Image Analysis]" in text:
+        _m = re.search(
+            r"\[(Attached (?:Video|Image) Analysis)\]\s*(.+?)(?=\n\n\[(?:Attached |Video attachments|The user also uploaded)|\n\nUser note:|\Z)",
+            text, re.DOTALL | re.IGNORECASE,
+        )
+        _analysis = (_m.group(2) or "").strip() if _m else ""
+        _verify = bool(re.search(
+            r"\b(?:verify|fact[- ]?check|confirm|is\s+this\s+(?:true|the\s+truth|real|fake|authentic)|real\s+or\s+fake|true\s+or\s+false|did\s+this\s+(?:really\s+)?happen|is\s+this\s+accurate|hoax|misleading)\b",
+            text, re.IGNORECASE,
+        ))
+        _claim_in_media = bool(_AUTO_SEARCH_CLAIM_RE.search(_analysis)) or bool(_AUTO_SEARCH_CLAIM_RE.search(text))
+        _public_claim = bool(re.search(
+            r"\b(?:breaking|news|report(?:ed|s|edly)?|announce(?:d|ment)?|claim(?:s|ed)?|alleg(?:e|ed|es)|official|government|president|minister|election|war|attack|killed|died|arrested|lawsuit|court|ban(?:ned)?|viral|screenshot says|footage shows)\b",
+            _analysis, re.IGNORECASE,
+        ))
+        if _verify or _claim_in_media or _public_claim:
+            _user_q = re.sub(
+                r"\n\n\[(?:Attached (?:Video|Image) Analysis|Attached Document Context)\][\s\S]*?(?=\n\n(?:User note:|\[Attached )|\Z)",
+                " ", text, flags=re.IGNORECASE,
+            )
+            _user_q = re.sub(r"\n\n(?:Video attachments|The user also uploaded \d+ video\(s\).*)\Z", " ", _user_q, flags=re.IGNORECASE | re.DOTALL)
+            _user_q = re.sub(r"\s+", " ", _user_q).strip()
+            _claim_line = ""
+            for _ln in _analysis.splitlines():
+                _ln = _ln.strip(" -*#\t")
+                if len(_ln) < 12:
+                    continue
+                if re.search(r"\b(claim|headline|caption|says?|shows?|reports?|breaking|announc|alleges?|according to|states?)\b", _ln, re.IGNORECASE) or _AUTO_SEARCH_CLAIM_RE.search(_ln):
+                    _claim_line = _ln
+                    break
+            if not _claim_line:
+                for _ln in _analysis.splitlines():
+                    _ln = _ln.strip(" -*#\t")
+                    if len(_ln) >= 20:
+                        _claim_line = _ln
+                        break
+            _query = (_user_q + " " + _claim_line).strip() or _user_q or _analysis[:200]
+            _query = re.sub(r"\s+", " ", _query).strip()[:280]
+            _reason = "Media analysis verification/fact-check" if _verify else "Checkable claim in attached media analysis"
+            return {"needs_search": True, "search_query": _query, "reason": _reason}
+
     claim = bool(_AUTO_SEARCH_CLAIM_RE.search(text))
     sports = bool(_SPORTS_RE.search(text)) and bool(_SPORTS_OUTCOME_RE.search(text))
     if sports and _AUTO_SEARCH_PERSONAL_RE.match(text) and not re.search(r"[?？]", text):

@@ -3679,6 +3679,12 @@ def _dispatch_chat_stream(user_id, message, chat_id, image_data, persona="marcus
 
     def generate():
         yield _sse_padding_frame()
+        # Immediate status so Render/proxies see first bytes right away.
+        yield _sse_frame({"type": "status", "step": "Thinking..."}, request_id, turn_id, attempt_id)
+
+        import queue as _queue
+        import threading as _threading
+
         updated_title = None
         if message and resolved_chat_id:
             try:
@@ -3703,28 +3709,57 @@ def _dispatch_chat_stream(user_id, message, chat_id, image_data, persona="marcus
         if activity_payload:
             yield activity_payload
 
+        _q = _queue.Queue()
+
+        def _worker():
+            try:
+                # A single assistant turn may only publish ONE final reply. A second
+                # reply payload would make the client render the same answer twice
+                # (summary + follow-up, then another essay), so ignore late duplicates.
+                final_reply_emitted = False
+                for token in marcus.stream_respond(
+                    message, chat_id=resolved_chat_id, image_data=image_data,
+                    display_message=display_message, attachments=attachments,
+                    dedup_id=dedup_id, route=route,
+                ):
+                    if token is None:
+                        continue
+                    if isinstance(token, dict):
+                        if "reply" in token:
+                            if final_reply_emitted:
+                                continue
+                            final_reply_emitted = True
+                        _q.put(("frame", token))
+                    elif token:
+                        _q.put(("frame", {"token": token}))
+                _q.put(("done", None))
+            except Exception as exc:
+                _q.put(("error", str(exc)))
+                _q.put(("done", None))
+
         try:
-            # A single assistant turn may only publish ONE final reply. A second
-            # reply payload would make the client render the same answer twice
-            # (summary + follow-up, then another essay), so ignore late duplicates.
-            final_reply_emitted = False
-            for token in marcus.stream_respond(
-                message, chat_id=resolved_chat_id, image_data=image_data,
-                display_message=display_message, attachments=attachments,
-                dedup_id=dedup_id, route=route,
-            ):
-                if token is None:
-                    continue
-                if isinstance(token, dict):
-                    if "reply" in token:
-                        if final_reply_emitted:
-                            continue
-                        final_reply_emitted = True
-                    yield _sse_frame(token, request_id, turn_id, attempt_id)
-                elif token:
-                    yield _sse_frame({"token": token}, request_id, turn_id, attempt_id)
-        except Exception as exc:
-            yield _sse_frame({"error": str(exc)}, request_id, turn_id, attempt_id)
+            from flask import copy_current_request_context as _copy_ctx
+            _worker = _copy_ctx(_worker)
+        except Exception:
+            pass
+
+        _t = _threading.Thread(target=_worker, daemon=True)
+        _t.start()
+
+        _worker_done = False
+        while not _worker_done:
+            try:
+                kind, payload = _q.get(timeout=5.0)
+            except _queue.Empty:
+                # Keep-alive comment to prevent Render/proxy idle timeout.
+                yield ": ping\n\n"
+                continue
+            if kind == "frame":
+                yield _sse_frame(payload, request_id, turn_id, attempt_id)
+            elif kind == "error":
+                yield _sse_frame({"error": payload}, request_id, turn_id, attempt_id)
+            elif kind == "done":
+                _worker_done = True
 
         yield _sse_frame({
             "done": True,

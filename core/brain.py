@@ -3401,8 +3401,8 @@ def asset_clarification_message(message: str, kind: str, fmt: str = "", referenc
             f"I'll draft a complete {label} with an overview, clear sections, "
             "specific bullets and a real data table before I build the download."
         ),
-        "image": "I'll turn your idea into a focused visual prompt, generate the image, then save it to your gallery.",
-        "video": "I'll shape your idea into a short shot list, generate the clip, then save it to your gallery.",
+        "image": "I'll turn your idea into a focused visual prompt, then generate the image.",
+        "video": "I'll shape your idea into a short shot list, then generate the clip.",
     }
     suggestions = {
         "file": (
