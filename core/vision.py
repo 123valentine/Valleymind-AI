@@ -49,6 +49,8 @@ class VisionResult:
     error: str = ""
     raw: Dict[str, Any] = None
     images_analyzed: int = 0
+    images_submitted: int = 0
+    elapsed_seconds: float = 0.0
     videos_analyzed: int = 0
     video_analyzed: bool = False
 
@@ -459,6 +461,79 @@ class VisionService:
 
         return True, "", validated
 
+    # ── Provider fallback helpers for multi-image batch resilience ─────────
+    def _vision_provider_candidates(self) -> List[Tuple[str, Dict]]:
+        """Ordered list of (provider_name, config) candidates for vision."""
+        cands: List[Tuple[str, Dict]] = []
+        seen = set()
+        if self.config.openrouter_api_key:
+            cands.append(("openrouter", {"api_key": self.config.openrouter_api_key, "base_url": self.config.openrouter_base_url or "https://openrouter.ai/api/v1"}))
+            seen.add("openrouter")
+        if self.config.gemini_api_key:
+            cands.append(("gemini", {"api_key": self.config.gemini_api_key, "base_url": self.config.gemini_base_url or "https://generativelanguage.googleapis.com/v1beta"}))
+            seen.add("gemini")
+        if self.config.nvidia_api_key:
+            cands.append(("nvidia", {"api_key": self.config.nvidia_api_key, "base_url": self.config.nvidia_base_url or "https://integrate.api.nvidia.com/v1"}))
+            seen.add("nvidia")
+        if self.config.groq_api_key:
+            cands.append(("groq", {"api_key": self.config.groq_api_key, "base_url": self.config.groq_base_url}))
+            seen.add("groq")
+        cf = self._get_cloudflare_config()
+        if cf and "cloudflare" not in seen:
+            cands.append(("cloudflare", cf))
+        return cands
+
+    @staticmethod
+    def _is_retryable_error(err: str) -> bool:
+        e = (err or "").lower()
+        return any(tok in e for tok in ("429", "rate limit", "timeout", "timed out", "unavailable", "502", "503", "504"))
+
+    def _analyze_one_with_fallback(self, image_data: str, question: str, context: str) -> VisionResult:
+        """Analyze one image, trying the primary provider then falling back across
+        configured providers on 429/timeout/transient errors so a single frame
+        never poisons the whole batch."""
+        primary_name, primary_cfg = self._get_vision_provider()
+        if not primary_name or not primary_cfg:
+            return VisionResult(success=False, error="No vision-capable provider configured.")
+        ordered = []
+        if primary_name:
+            ordered.append((primary_name, primary_cfg))
+        for name, cfg in self._vision_provider_candidates():
+            if name != primary_name:
+                ordered.append((name, cfg))
+        if question:
+            prompt = question
+            if context:
+                prompt = f"{context}\n\nQuestion: {question}"
+        else:
+            prompt = "Describe this image in detail. Include objects, people, text, scene, and actions. Be accurate and concise."
+        last_err = ""
+        for name, cfg in ordered:
+            try:
+                if name == "groq":
+                    result = self._analyze_groq(image_data, prompt, cfg)
+                elif name == "openrouter":
+                    result = self._analyze_openrouter(image_data, prompt, cfg)
+                elif name == "gemini":
+                    result = self._analyze_gemini(image_data, prompt, cfg)
+                elif name == "nvidia":
+                    result = self._analyze_nvidia(image_data, prompt, cfg)
+                elif name == "cloudflare":
+                    result = self._analyze_cloudflare(image_data, prompt, cfg)
+                else:
+                    continue
+            except Exception as exc:
+                last_err = str(exc)[:200]
+                if self._is_retryable_error(last_err):
+                    continue
+                return VisionResult(success=False, error=last_err)
+            if result and result.success:
+                return result
+            last_err = (result.error or "analysis failed")[:200] if result else "analysis failed"
+            if not self._is_retryable_error(last_err):
+                return result or VisionResult(success=False, error=last_err)
+        return VisionResult(success=False, error=last_err or "All vision providers failed.")
+
     # ── Multi-image analysis via NVIDIA Nemotron ───────────────────────
     def analyze_images(
         self,
@@ -466,69 +541,115 @@ class VisionService:
         question: str = "",
         context: str = "",
     ) -> VisionResult:
-        """Analyze multiple images concurrently and return labeled per-image descriptions."""
-        valid, err, validated = self.validate_images(image_data_list)
-        if not valid:
-            return VisionResult(success=False, error=err)
+        """Analyze multiple images concurrently and return labeled per-image descriptions.
 
-        if len(validated) == 1:
-            self._emit_activity("image_video", "examining_image", detail="1 image")
-            result = self.analyze_image(validated[0], question=question, context=context)
-            if result.success:
-                desc = (result.description or "").strip()
-                if desc and not re.match(r"^\s*Image\s*1\s*[:\-]", desc, re.IGNORECASE):
-                    result.description = f"Image 1: {desc}"
-                result.images_analyzed = 1
-            return result
+        Processes images in controlled concurrent waves (max_workers=6). Per-image
+        provider fallback is applied when the primary provider rate-limits (429) or
+        times out. A single failed frame never aborts the whole batch: failed slots
+        are recorded as "Image K: [<error summary>]" while every successful result is
+        preserved in exact order. The returned VisionResult carries metadata
+        (images_submitted, images_analyzed, elapsed_seconds) so batch capacity can
+        be measured.
+        """
+        import time as _time
 
-        self._emit_activity("image_video", "processing_images", detail=f"{len(validated)} images")
+        t0 = _time.monotonic()
+        if not image_data_list or not isinstance(image_data_list, list):
+            return VisionResult(
+                success=False,
+                error="No images provided.",
+                images_submitted=0,
+                images_analyzed=0,
+                elapsed_seconds=0.0,
+            )
+        submitted = len(image_data_list)
+
+        # Per-image validation: one bad frame becomes a failed slot, never aborts the batch.
+        validated: List[Optional[str]] = []
+        valid_flags: List[bool] = []
+        for image_data in image_data_list:
+            ok, err = self.validate_image(image_data)
+            if not ok:
+                validated.append(None)
+                valid_flags.append(False)
+                continue
+            try:
+                header = image_data.split(",", 1)[0]
+                mime = header.split(";")[0].replace("data:", "").lower()
+                if mime not in self.ALLOWED_MIME_TYPES and mime != "image/*":
+                    validated.append(None)
+                    valid_flags.append(False)
+                    continue
+            except Exception:
+                validated.append(None)
+                valid_flags.append(False)
+                continue
+            validated.append(image_data)
+            valid_flags.append(True)
+
+        if not any(valid_flags):
+            return VisionResult(
+                success=False,
+                error="No valid images provided.",
+                images_submitted=submitted,
+                images_analyzed=0,
+                elapsed_seconds=round(_time.monotonic() - t0, 3),
+            )
+
+        self._emit_activity("image_video", "processing_images", detail=f"{submitted} images")
 
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        concise_multi = len(validated) > 1
+        concise_multi = submitted > 1
+        max_workers = min(6, max(1, sum(valid_flags)))
+
         def _one(item):
             idx, img = item
+            if img is None:
+                return idx, VisionResult(success=False, error="invalid image")
             per_q = question or (
                 "Identify the exact movie, TV show, actors/characters, scene, and any on-screen text/captions in 2 concise sentences."
                 if concise_multi else
                 "Describe this image in detail. Include visible text/captions/subtitles, people, objects, scene, and actions. Be accurate and concise."
             )
-            per_ctx = (context + "\n\n" if context else "") + f"This is Image {idx} of {len(validated)} in a set of attached images/frames. Focus on what is visible in this image."
-            try:
-                r = self.analyze_image(img, question=per_q, context=per_ctx)
-            except Exception as exc:
-                r = VisionResult(success=False, error=str(exc)[:200])
-            return idx, r
+            per_ctx = (context + "\n\n" if context else "") + f"This is Image {idx} of {submitted} in a set of attached images/frames. Focus on what is visible in this image."
+            r = self._analyze_one_with_fallback(img, per_q, per_ctx)
+            return r
 
-        indexed = list(enumerate(validated, start=1))
-        results = []
-        max_workers = min(6, max(1, len(indexed)))
-        per_call_timeout = 12
+        indexed = [(i + 1, validated[i]) for i in range(submitted) if valid_flags[i]]
+        results: Dict[int, VisionResult] = {}
         with ThreadPoolExecutor(max_workers=max_workers) as ex:
             future_map = {ex.submit(_one, item): item[0] for item in indexed}
             try:
-                for fut in as_completed(future_map, timeout=per_call_timeout + 5):
+                for fut in as_completed(future_map, timeout=60):
                     idx = future_map[fut]
                     try:
-                        results.append(fut.result(timeout=0))
+                        results[idx] = fut.result(timeout=0)
                     except Exception as exc:
-                        results.append((idx, VisionResult(success=False, error=f"timeout/error: {str(exc)[:120]}")))
+                        results[idx] = VisionResult(success=False, error=f"timeout/error: {str(exc)[:120]}")
             except Exception:
                 pass
             for fut, idx in future_map.items():
-                if not any(i == idx for i, _ in results):
+                if idx not in results:
                     try:
                         fut.cancel()
                     except Exception:
                         pass
-                    results.append((idx, VisionResult(success=False, error="timeout: image analysis exceeded 12s")))
-        results.sort(key=lambda x: x[0])
+                    results[idx] = VisionResult(success=False, error="timeout: image analysis exceeded batch limit")
 
         parts: List[str] = []
         errors: List[str] = []
         ok = 0
         provider = ""
-        for idx, r in results:
+        per_image: List[Dict] = []
+        for idx in range(1, submitted + 1):
+            if not valid_flags[idx - 1]:
+                emsg = "invalid image"
+                errors.append(f"Image {idx}: {emsg}")
+                parts.append(f"Image {idx}: [Analysis unavailable: {emsg}]")
+                per_image.append({"index": idx, "success": False, "error": emsg})
+                continue
+            r = results.get(idx)
             if r and r.success and (r.description or "").strip():
                 ok += 1
                 provider = provider or (r.provider or "")
@@ -537,22 +658,34 @@ class VisionService:
                     parts.append(desc)
                 else:
                     parts.append(f"Image {idx}: {desc}")
+                per_image.append({"index": idx, "success": True, "error": None, "provider": r.provider})
             else:
                 emsg = ((r.error if r else "") or "analysis failed").strip()[:200]
                 errors.append(f"Image {idx}: {emsg}")
                 parts.append(f"Image {idx}: [Analysis unavailable: {emsg}]")
+                per_image.append({"index": idx, "success": bool(r and r.success), "error": emsg, "provider": (r.provider if r else None)})
 
         combined = "\n\n".join(parts).strip()
+        elapsed = round(_time.monotonic() - t0, 3)
         if ok == 0:
-            return VisionResult(success=False, error="; ".join(errors)[:500] or "Image analysis failed.", images_analyzed=0, raw={"per_image": [{"index": idx, "success": False, "error": (r.error if r else "failed")} for idx, r in results]})
+            return VisionResult(
+                success=False,
+                error="; ".join(errors)[:500] or "Image analysis failed.",
+                images_submitted=submitted,
+                images_analyzed=0,
+                elapsed_seconds=elapsed,
+                raw={"per_image": per_image, "errors": errors},
+            )
         if ok > 1:
             self._emit_activity("image_video", "comparing_videos", detail=f"{ok} images analyzed")
         return VisionResult(
             success=True,
             description=combined,
             provider=provider or "multi-image",
+            images_submitted=submitted,
             images_analyzed=ok,
-            raw={"per_image": [{"index": idx, "success": bool(r and r.success), "error": (r.error if r else None)} for idx, r in results], "errors": errors},
+            elapsed_seconds=elapsed,
+            raw={"per_image": per_image, "errors": errors},
         )
 
     # ── Native video analysis via NVIDIA Nemotron ──────────────────────
