@@ -9577,6 +9577,22 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
       });
     }
 
+    // Contain/sizing for sent user attachments: single=164px card, multiple=3-col grid.
+    if (type === "user" && attachRow && attachRow.children && attachRow.children.length > 0) {
+        var _vmAttachCount = attachRow.children.length;
+        attachRow.classList.add(_vmAttachCount > 1 ? "vm-chat-attach-grid" : "vm-chat-attach-single");
+        if (_vmAttachCount === 1) {
+            var _only = attachRow.children[0];
+            var _isMediaThumb = _only && _only.classList && _only.classList.contains('vm-chat-attach-thumb') && !_only.classList.contains('vm-standalone-media');
+            if (_isMediaThumb) {
+                _only.style.width = "164px";
+                _only.style.height = "164px";
+                _only.style.maxWidth = "100%";
+                _only.style.borderRadius = "14px";
+            }
+        }
+    }
+
     // AI-generated / history-restored image URL. Render the full card once;
     // the old small thumbnail above it produced a duplicate bubble on reload.
     if (finalImageUrl && type !== "user" && !imageData &&
@@ -9591,7 +9607,7 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
         var chatVidThumb = document.createElement("div");
         chatVidThumb.className = "vm-chat-attach-thumb";
         chatVidThumb.title = "Tap to play video";
-        chatVidThumb.style.cssText += "width:96px !important;height:96px !important;max-width:96px !important;max-height:96px !important;border-radius:12px !important;object-fit:cover !important;flex-shrink:0 !important;overflow:hidden !important;";
+        // sizing handled by .vm-chat-attach-row single/grid classes
         var _chatVidPoster = "";
         try {
           if (attachments && attachments.length) {
@@ -20324,6 +20340,63 @@ if ('serviceWorker' in navigator) {
 })();
 </script>
 <!-- END OVERRIDE CODE -->
+<style id="vm-chat-attach-contain-override">
+  .user-message .bubble,
+  .user-message .bubble * { min-width:0; }
+  .user-message .bubble{
+    max-width:100% !important;
+    box-sizing:border-box !important;
+    overflow:hidden !important;
+  }
+  .user-message .vm-chat-attach-row{
+    max-width:100% !important;
+    min-width:0 !important;
+    box-sizing:border-box !important;
+    overflow:hidden !important;
+    width:100% !important;
+  }
+  .vm-chat-attach-row.vm-chat-attach-single{
+    display:flex !important;
+    flex-wrap:nowrap !important;
+    overflow:hidden !important;
+  }
+  .vm-chat-attach-row.vm-chat-attach-single .vm-chat-attach-thumb{
+    width:164px !important;
+    height:164px !important;
+    max-width:100% !important;
+    border-radius:14px !important;
+    overflow:hidden !important;
+    position:relative !important;
+    flex:0 0 auto !important;
+  }
+  .vm-chat-attach-row.vm-chat-attach-grid{
+    display:grid !important;
+    grid-template-columns:repeat(3, minmax(0, 1fr)) !important;
+    gap:6px !important;
+    width:100% !important;
+    max-width:100% !important;
+    box-sizing:border-box !important;
+    overflow:hidden !important;
+  }
+  .vm-chat-attach-row.vm-chat-attach-grid .vm-chat-attach-thumb{
+    aspect-ratio:1 / 1 !important;
+    width:100% !important;
+    min-width:0 !important;
+    height:auto !important;
+    max-width:none !important;
+    border-radius:10px !important;
+    overflow:hidden !important;
+    position:relative !important;
+    flex:none !important;
+  }
+  .vm-chat-attach-row .vm-chat-attach-thumb img,
+  .vm-chat-attach-row .vm-chat-attach-thumb video{
+    width:100% !important;
+    height:100% !important;
+    object-fit:cover !important;
+    display:block !important;
+  }
+</style>
 <style id="vm-composer-attach-row-left-align-override">
   #composer, #composerBox, .vm-composer, .vm-input-box {
     width:100% !important;
