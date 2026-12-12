@@ -7085,7 +7085,7 @@ function renderComposerChips() {
       x.className='vm-composer-x';
       x.title='Remove';
       x.setAttribute('aria-label','Remove attachment');
-      x.innerHTML = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" aria-hidden="true" focusable="false"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+      x.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" aria-hidden="true" focusable="false"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
       x.onclick = function(ev){ ev.stopPropagation(); vmRemoveAttachment(a.id); };
       tile.appendChild(x);
 
@@ -7108,6 +7108,8 @@ function renderComposerChips() {
     });
     chips.appendChild(row);
     chips.classList.add("has-items");
+    // Keep item #1 visible at left padding edge on initial attach/render.
+    try { row.scrollLeft = 0; } catch (e) {}
     // Any attachment add/remove/status change re-evaluates the Send button so
     // it lights up the instant media is queued (even with no typed text) and
     // only disables while a file is actively uploading.
@@ -20323,20 +20325,65 @@ if ('serviceWorker' in navigator) {
 </script>
 <!-- END OVERRIDE CODE -->
 <style id="vm-composer-attach-row-left-align-override">
+  #composer, #composerBox, .vm-composer, .vm-input-box {
+    width:100% !important;
+    max-width:100% !important;
+    min-width:0 !important;
+    box-sizing:border-box !important;
+    overflow:hidden !important;
+  }
   .vm-composer-attach-row{
     display:flex !important;
     flex-direction:row !important;
+    flex-wrap:nowrap !important;
     justify-content:flex-start !important;
     align-items:center !important;
-    gap:8px !important;
+    gap:10px !important;
     width:100% !important;
     max-width:100% !important;
+    min-width:0 !important;
+    padding:10px 12px 6px 12px !important;
+    box-sizing:border-box !important;
     overflow-x:auto !important;
     overflow-y:hidden !important;
-    box-sizing:border-box !important;
+    -webkit-overflow-scrolling:touch !important;
+    touch-action:pan-x !important;
+    overscroll-behavior-x:contain !important;
+    scrollbar-width:none !important;
   }
+  .vm-composer-attach-row::-webkit-scrollbar{ display:none !important; }
   .vm-composer-attach-tile{
-    flex:0 0 64px !important;
+    flex:0 0 104px !important;
+    width:104px !important;
+    height:104px !important;
+    min-width:104px !important;
+    max-width:104px !important;
+    border-radius:14px !important;
+    position:relative !important;
+    overflow:hidden !important;
+  }
+  .vm-composer-attach-tile img,
+  .vm-composer-attach-tile video,
+  .vm-composer-attach-tile canvas{
+    width:100% !important;
+    height:100% !important;
+    object-fit:cover !important;
+    display:block !important;
+  }
+  .vm-composer-x{
+    top:6px !important;
+    right:6px !important;
+    width:24px !important;
+    height:24px !important;
+    background:rgba(255,255,255,0.92) !important;
+    color:#111827 !important;
+    border:none !important;
+    border-radius:9999px !important;
+    display:flex !important;
+    align-items:center !important;
+    justify-content:center !important;
+    z-index:5 !important;
+    padding:0 !important;
   }
 </style>
 
