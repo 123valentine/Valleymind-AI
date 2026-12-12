@@ -3998,6 +3998,9 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
         <!-- UNIFIED COMPOSER (chips row on top, input row below) -->
         <div id="composer">
 
+          <!-- Immediate feedback while a tapped Send waits for in-flight uploads -->
+          <div id="vmComposerAttachStatus" class="vm-status-pill vm-composer-attach-status" role="status" aria-live="polite">Finishing attachment upload...</div>
+
           <!-- Attached-image chips (inside the box, above the text line) -->
           <div id="composerChips"></div>
 
@@ -5628,6 +5631,7 @@ function _vmAddAttachment(obj){
    renderComposerChips() -> _vmSyncLegacyAttachments() would rebuild it. */
 var VM_MAX_IMAGE_BYTES = 10 * 1024 * 1024;   // per image (before base64 inflation)
 var VM_MAX_VIDEO_BYTES = 100 * 1024 * 1024;  // matches the server upload ceiling
+var VM_MAX_COMPOSER_ATTACHMENTS = 20;        // max cards in the composer strip
 
 function _vmMediaKind(file) {
   if (!file) return '';
@@ -5642,27 +5646,78 @@ function _vmMediaKind(file) {
   return '';
 }
 
+/* Images are decoded one at a time (not 20 FileReaders in parallel) and
+   downscaled to 1280px JPEG so a 14–20 photo pick cannot freeze mobile Chrome. */
+var _vmImageReadChain = Promise.resolve();
 function _vmReadImageAttachment(att) {
   if (!att || !att.file) return;
   _vmSetAttachStatus(att, 'preparing', {progress:0, indeterminate:true, error:''});
-  var reader = new FileReader();
-  reader.onprogress = function(e){
-    if (e && e.lengthComputable && e.total) {
-      // Keep the ring determinate and cap at 99 until onload confirms success.
-      var pct = Math.min(99, Math.round((e.loaded / e.total) * 100));
-      _vmSetAttachProgress(att, 'preparing', pct, false);
+  _vmImageReadChain = _vmImageReadChain.then(function(){
+    return _vmDecodeImageAttachment(att);
+  }).catch(function(){});
+  return _vmImageReadChain;
+}
+
+function _vmDecodeImageAttachment(att) {
+  return new Promise(function(resolve){
+    function _done(){
+      _vmSetAttachStatus(att, 'ready', {progress:100, indeterminate:false, error:''});
+      try { _vmSyncLegacyAttachments(); } catch(e) {}
+      renderComposerChips();
+      resolve();
     }
-  };
-  reader.onload = function(e){
-    att.dataUrl = e.target.result;
-    _vmSetAttachStatus(att, 'ready', {progress:100, indeterminate:false, error:''});
-    _vmSyncLegacyAttachments();
-  };
-  reader.onerror = function(){
-    _vmSetAttachStatus(att, 'failed', {indeterminate:false, error:'Failed to read this image file.'});
-    _vmSyncLegacyAttachments();
-  };
-  reader.readAsDataURL(att.file);
+    var reader = new FileReader();
+    reader.onprogress = function(e){
+      if (e && e.lengthComputable && e.total) {
+        // Keep the ring determinate and cap at 99 until onload confirms success.
+        var pct = Math.min(99, Math.round((e.loaded / e.total) * 100));
+        _vmSetAttachProgress(att, 'preparing', pct, false);
+      }
+    };
+    reader.onload = function(e){
+      var raw = String((e && e.target && e.target.result) || '');
+      var type = String(att.type || '').toLowerCase();
+      // Animated GIFs must stay animated; keep their original bytes.
+      if (!raw || type === 'image/gif') { att.dataUrl = raw; _done(); return; }
+      var img = new Image();
+      img.onload = function(){
+        try {
+          var w = img.naturalWidth || img.width || 0;
+          var h = img.naturalHeight || img.height || 0;
+          var maxDim = 1280;
+          if (!w || !h || Math.max(w, h) <= maxDim) {
+            att.dataUrl = raw;
+          } else {
+            var scale = maxDim / Math.max(w, h);
+            var cw = Math.max(1, Math.round(w * scale));
+            var ch = Math.max(1, Math.round(h * scale));
+            var c = document.createElement('canvas');
+            c.width = cw; c.height = ch;
+            var cx = c.getContext && c.getContext('2d');
+            if (!cx) {
+              att.dataUrl = raw;
+            } else {
+              cx.fillStyle = '#0b1220';
+              cx.fillRect(0, 0, cw, ch);
+              cx.drawImage(img, 0, 0, cw, ch);
+              att.dataUrl = c.toDataURL('image/jpeg', 0.82);
+            }
+          }
+        } catch (err) {
+          att.dataUrl = raw;
+        }
+        _done();
+      };
+      img.onerror = function(){ att.dataUrl = raw; _done(); };
+      img.src = raw;
+    };
+    reader.onerror = function(){
+      _vmSetAttachStatus(att, 'failed', {indeterminate:false, error:'Failed to read this image file.'});
+      try { _vmSyncLegacyAttachments(); } catch(e) {}
+      resolve();
+    };
+    reader.readAsDataURL(att.file);
+  });
 }
 
 function _vmAddImageAttachment(file) {
@@ -5810,12 +5865,24 @@ function handleSelectedMediaFiles(files) {
     if (!files || files.length === 0) return;
     var unsupported = [];
     var oversized = [];
+    var overLimit = 0;
+    // Up to 20 attachments may live in the composer strip at once. Count only
+    // live cards so removed/failed items free their slot again.
+    var _liveCount = 0;
+    try {
+        _liveCount = vmChatAttachments.filter(function(a){
+            return a && a.status !== 'removed' && a.status !== 'failed';
+        }).length;
+    } catch (e) {}
+    var _slots = Math.max(0, VM_MAX_COMPOSER_ATTACHMENTS - _liveCount);
+    var _accepted = 0;
     // Single pass in selection order: attachments keep the order the user picked.
     // Multiple images and multiple videos are both supported; the unified
     // /api/vision/analyze endpoint handles mixed image/video batches.
     for (var i = 0; i < files.length; i++) {
         var file = files[i];
         if (!file) continue;
+        if (_accepted >= _slots) { overLimit++; continue; }
         var kind = _vmMediaKind(file);
         if (!kind) { unsupported.push(file.name || 'file'); continue; }
         if (kind === 'image') {
@@ -5831,6 +5898,10 @@ function handleSelectedMediaFiles(files) {
             }
             _vmAddVideoAttachment(file);
         }
+        _accepted++;
+    }
+    if (overLimit > 0) {
+        try { alert('You can attach up to ' + VM_MAX_COMPOSER_ATTACHMENTS + ' files per message. ' + overLimit + ' extra item' + (overLimit === 1 ? ' was' : 's were') + ' not added.'); } catch(e) {}
     }
     if (unsupported.length) {
         try { alert('Unsupported file type: ' + unsupported.join(', ') + '. Use File for documents (PDF, Word, Excel, PowerPoint, text).'); } catch(e) {}
@@ -7107,6 +7178,43 @@ function renderComposerChips() {
       row.appendChild(tile);
     });
     chips.appendChild(row);
+    // Swipe-to-scroll guard: a horizontal drag over the strip scrolls it and
+    // suppresses the thumbnail click (so swiping never opens the lightbox).
+    (function _vmWireAttachRowSwipe(rowEl){
+      var startX = 0, startY = 0, swiping = false, clearTimer = null;
+      rowEl.addEventListener('touchstart', function(e){
+        if (!e.touches || !e.touches.length) return;
+        if (clearTimer) { clearTimeout(clearTimer); clearTimer = null; }
+        startX = e.touches[0].clientX;
+        startY = e.touches[0].clientY;
+        swiping = false;
+        rowEl.removeAttribute('data-swiping');
+      }, {passive:true});
+      rowEl.addEventListener('touchmove', function(e){
+        if (!e.touches || !e.touches.length) return;
+        var dx = e.touches[0].clientX - startX;
+        var dy = e.touches[0].clientY - startY;
+        if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy)) {
+          swiping = true;
+          rowEl.setAttribute('data-swiping', '1');
+        }
+      }, {passive:true});
+      rowEl.addEventListener('touchend', function(){
+        if (!swiping) return;
+        clearTimer = setTimeout(function(){
+          clearTimer = null;
+          swiping = false;
+          rowEl.removeAttribute('data-swiping');
+        }, 400);
+      }, {passive:true});
+      // Capture phase runs before the card's own onclick, cancelling it.
+      rowEl.addEventListener('click', function(e){
+        if (rowEl.getAttribute('data-swiping') === '1') {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }, true);
+    })(row);
     chips.classList.add("has-items");
     // Keep item #1 visible at left padding edge on initial attach/render.
     try { row.scrollLeft = 0; } catch (e) {}
@@ -7283,11 +7391,12 @@ function updateSendButtonDim() {
         sendBtn.style.opacity = "0.4";
         sendBtn.style.cursor = "default";
     } else if (hasPendingAttachment) {
-        // A file is still compressing/uploading â€” keep Send visibly active but
-        // non-clickable until the thumbnail finishes (spinner shows progress).
-        sendBtn.disabled = true;
-        sendBtn.style.opacity = "0.6";
-        sendBtn.style.cursor = "wait";
+        // A file is still compressing/uploading. Keep Send tappable: send()
+        // shows "Finishing attachment upload..." and waits up to 12s, so the
+        // button never looks/behaves dead on mobile.
+        sendBtn.disabled = false;
+        sendBtn.style.opacity = "1";
+        sendBtn.style.cursor = "pointer";
     } else {
         sendBtn.disabled = false;
         sendBtn.style.opacity = "1";
@@ -7438,12 +7547,21 @@ function togglePlusMenu() {
     const menu = document.getElementById("plusMenu");
     if (!menu) return;
     const isOpen = menu.style.display === "block";
-    if (isOpen) { menu.style.display = "none"; return; }
+    if (isOpen) {
+        menu.style.display = "none";
+        var composer = document.getElementById("composer");
+        if (composer) composer.classList.remove("vm-plus-open");
+        return;
+    }
+    var composer2 = document.getElementById("composer");
+    if (composer2) composer2.classList.add("vm-plus-open");
     positionMenuAbove("plusMenu", "plusBtn");
 }
 function closePlusMenu() {
     const menu = document.getElementById("plusMenu");
     if (menu) menu.style.display = "none";
+    var composer = document.getElementById("composer");
+    if (composer) composer.classList.remove("vm-plus-open");
 }
 
 document.addEventListener("click", function (e) {
@@ -7452,6 +7570,8 @@ document.addEventListener("click", function (e) {
     if (!menu || !btn) return;
     if (!btn.contains(e.target) && !menu.contains(e.target)) {
         menu.style.display = "none";
+        var composer = document.getElementById("composer");
+        if (composer) composer.classList.remove("vm-plus-open");
     }
 });
 // Reposition open menus on window resize and visualViewport resize (keyboard).
@@ -16739,6 +16859,31 @@ window.send = async function () {
     var _fileAtts = _liveAtts.filter(function(a){return a.kind === 'image' || a.kind === 'document';});
     var _videoAtts = _liveAtts.filter(function(a){return a.kind === 'video';});
     var _audioAtts = _liveAtts.filter(function(a){return a.kind === 'audio';});
+
+    // ── Send tapped while an attachment is still preparing ──
+    // Show immediate feedback in the composer status pill and wait up to 12s
+    // instead of silently ignoring the tap (the old behaviour left Send "dead").
+    var _vmIsPendingAtt = function(a){
+        return !!a && (a.status === 'preparing' || a.status === 'uploading' ||
+                       a.status === 'processing' || a.status === 'retrying');
+    };
+    if (vmChatAttachments.some(_vmIsPendingAtt)) {
+        window._vmUploadWaitActive = true;
+        var _vmPillEl = document.getElementById('vmComposerAttachStatus');
+        if (_vmPillEl) {
+            _vmPillEl.textContent = 'Finishing attachment upload...';
+            _vmPillEl.style.display = 'inline-flex';
+        }
+        try { setInputPlaceholder('Finishing attachment upload...'); } catch (e) {}
+        var _vmWaitUntil = Date.now() + 12000;
+        while (Date.now() < _vmWaitUntil) {
+            await new Promise(function(r){ setTimeout(r, 150); });
+            if (!vmChatAttachments.some(_vmIsPendingAtt)) break;
+        }
+        if (_vmPillEl) _vmPillEl.style.display = 'none';
+        window._vmUploadWaitActive = false;
+        try { setInputPlaceholder('sending'); } catch (e) {}
+    }
     var _failedVideoAtt = _videoAtts.find(function(a){return a.status === 'failed';}) || null;
     var _hasVideo = _videoAtts.some(function(a){return a.status !== 'failed';})
       || (typeof pendingVideoFile !== 'undefined' && !!pendingVideoFile);
@@ -16813,12 +16958,18 @@ window.send = async function () {
     // BEFORE any network await (vision QA, session create). This keeps the
     // composer from freezing for 10+ seconds and never drops the message on
     // mobile. Video thumbnails are built locally (no network) first.
+    // The 12s upload wait above is done. If a card is somehow still pending,
+    // retire only that card so the ready text/media still sends — never block
+    // the turn or leave the Send button unresponsive.
     var _pendingAtt = _fileAtts.find(function(a){return a.status==='preparing'||a.status==='uploading'||a.status==='processing'||a.status==='retrying';});
     if (_pendingAtt) {
-      try { alert('Please wait for the attached ' + (_pendingAtt.kind === 'document' ? 'document to finish uploading and reading' : 'image to finish preparing') + ' before sending.'); } catch(e) {}
-      if (_regenCtx) window._regenCtx = null;
-      _releaseRefusedSend();
-      return;
+      _fileAtts.forEach(function(a){
+        if (a.status === 'preparing' || a.status === 'uploading' ||
+            a.status === 'processing' || a.status === 'retrying') {
+          a.status = 'removed';
+        }
+      });
+      try { _vmSyncLegacyAttachments(); renderComposerChips(); } catch (e) {}
     }
     var _failedAtt = _fileAtts.find(function(a){return a.status==='failed';});
     if (_failedAtt) {
@@ -18419,6 +18570,14 @@ window.send = async function () {
         try { window._vmSendInFlight = false; } catch (e) {}
         try { window._vmActiveVideoXhr = null; } catch (e) {}
         try { window._vmSendAbortController = null; } catch (e) {}
+        // Always release the "Finishing attachment upload..." wait state so the
+        // Send button can never stay locked after an early return or error.
+        try {
+            window._vmUploadWaitActive = false;
+            var _vmPillEl = document.getElementById('vmComposerAttachStatus');
+            if (_vmPillEl) _vmPillEl.style.display = 'none';
+            if (typeof updateSendButtonDim === 'function') updateSendButtonDim();
+        } catch (e) {}
         // Bug 2 fix: the composer can never stay frozen on "Sending...".
         // Only release the UI when this turn still owns it: a superseded turn
         // (newer send began) or a cancelled turn (cancelSend already reset the
@@ -20457,6 +20616,67 @@ if ('serviceWorker' in navigator) {
     justify-content:center !important;
     z-index:5 !important;
     padding:0 !important;
+  }
+</style>
+<style id="vm-composer-mobile-attach-fix">
+  /* Mobile composer: every flex ancestor between the footer and the attach
+     strip must be allowed to shrink, and the rounded box must clip so 104px
+     cards never escape its border when the Android keyboard opens. */
+  .chat-composer-bar,
+  .chat-composer-bar > div,
+  #composer,
+  #composerRow,
+  #composerChips,
+  #composerBox,
+  .vm-composer,
+  .vm-input-box{
+    min-width:0 !important;
+    max-width:100% !important;
+    box-sizing:border-box !important;
+  }
+  #composer{
+    width:100% !important;
+    overflow:hidden !important;
+  }
+  /* The + menu is absolutely positioned above the button, so the composer must
+     temporarily allow overflow while that one menu is open. */
+  #composer.vm-plus-open{ overflow:visible !important; }
+  #composerChips{
+    width:100% !important;
+    max-width:100% !important;
+    min-width:0 !important;
+    overflow:hidden !important;
+  }
+  .vm-composer-attach-row{
+    display:flex !important;
+    flex-direction:row !important;
+    flex-wrap:nowrap !important;
+    justify-content:flex-start !important;
+    align-items:center !important;
+    gap:10px !important;
+    width:100% !important;
+    max-width:100% !important;
+    min-width:0 !important;
+    overflow-x:auto !important;
+    overflow-y:hidden !important;
+    -webkit-overflow-scrolling:touch !important;
+    touch-action:pan-x !important;
+    overscroll-behavior-x:contain !important;
+    box-sizing:border-box !important;
+  }
+  .vm-composer-attach-row[data-swiping="1"]{ cursor:grabbing; }
+  .vm-composer-attach-status{
+    display:none;
+    align-self:flex-start;
+    margin:2px 0 6px;
+    padding:7px 14px;
+    font-size:12px;
+  }
+  @media (max-width:480px){
+    .chat-composer-bar{ overflow:hidden !important; }
+    .chat-composer-bar > div{ width:100% !important; overflow:hidden !important; }
+    #composer{ overflow:hidden !important; }
+    .vm-composer-attach-row{ padding:8px 10px 4px !important; gap:10px !important; }
   }
 </style>
 
