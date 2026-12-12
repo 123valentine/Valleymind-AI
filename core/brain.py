@@ -5471,27 +5471,42 @@ class MarcusBrain:
                             out = head + block[:cap] + f"...\n[Analysis truncated at {cap} chars]"
                     return out
                 message = _cap_attached_analysis_blocks(message)
-                msgs = self._groq_messages(
-                    cid, message, image_data, live_context=live_ctx,
-                    mongo_history=mongo_history, global_memories=global_memories,
-                    knowledge_data=knowledge_data, recovered_context=recovered_context,
-                    search_note=search_note, conversational_opinion=conversational_opinion,
-                )
+                try:
+                    msgs = self._groq_messages(
+                        cid, message, image_data, live_context=live_ctx,
+                        mongo_history=mongo_history, global_memories=global_memories,
+                        knowledge_data=knowledge_data, recovered_context=recovered_context,
+                        search_note=search_note, conversational_opinion=conversational_opinion,
+                    )
+                except Exception as _msg_build_exc:
+                    traceback.print_exc()
+                    print(f"[STREAM] Message build failed: {_short_error_detail(str(_msg_build_exc))}")
+                    msgs = [
+                        {"role": "system", "content": "You are ValleyMind, a helpful assistant. Reply clearly and directly."},
+                        {"role": "user", "content": message[:8000] or "Hello"},
+                    ]
                 # Time-to-first-token for this request's first real LLM chunk.
                 _llm_request_started = time.monotonic()
                 _ttft_logged = False
                 if capability == "text":
-                    capability = _detect_capability(msgs)
-                    print(f"[STREAM] Detected capability: {capability} ({_estimate_messages_tokens(msgs)} estimated tokens)")
+                    try:
+                        capability = _detect_capability(msgs)
+                        print(f"[STREAM] Detected capability: {capability} ({_estimate_messages_tokens(msgs)} estimated tokens)")
+                    except Exception as _cap_exc:
+                        print(f"[STREAM] Capability detection failed: {_short_error_detail(str(_cap_exc))}")
+                        capability = "text"
 
                 # ── Activity indicators for detected capabilities ─────────────
-                if capability == "coding":
-                    cap_act = track_activity("code_generation", label="Inspecting and writing code...", detail="Analyzing code structure")
-                elif capability in ("image", "vision"):
-                    cap_act = track_activity("image_analysis", label="Analyzing attached image...")
-                elif capability == "large":
-                    cap_act = track_activity("summarization", label="Summarizing long context...")
-                else:
+                cap_act = None
+                try:
+                    if capability == "coding":
+                        cap_act = track_activity("code_generation", label="Inspecting and writing code...", detail="Analyzing code structure")
+                    elif capability in ("image", "vision"):
+                        cap_act = track_activity("image_analysis", label="Analyzing attached image...")
+                    elif capability == "large":
+                        cap_act = track_activity("summarization", label="Summarizing long context...")
+                except Exception as _act_exc:
+                    print(f"[STREAM] Activity indicator setup failed: {_short_error_detail(str(_act_exc))}")
                     cap_act = None
 
                 def _stream_once(_msgs, _finish_box, _max_tokens=CHAT_MAX_COMPLETION_TOKENS):
@@ -5504,6 +5519,40 @@ class MarcusBrain:
                             continue
                         if item:
                             yield item
+
+                def _recover_empty_or_failed_stream(_reason: str):
+                    """Last-resort non-streaming failover when streaming yields nothing or errors."""
+                    nonlocal raw_reply, full_reply
+                    if full_reply.strip():
+                        print(f"[STREAM] {_reason} but partial output already emitted; keeping partial.")
+                        return False
+                    print(f"[STREAM] {_reason}. Attempting non-streaming cluster failover.")
+                    try:
+                        response, meta = _call_llm_cluster_impl(messages=msgs, timeout=45, capability=capability)
+                        if not (response and str(response).strip()):
+                            raise RuntimeError("Non-streaming failover returned empty response")
+                        print(f"[STREAM] Recovered via {_served_by(meta)} (non-stream fallback)")
+                        raw_reply = str(response)
+                        full_reply = _privacy_guard(strip_animation_tags(raw_reply))
+                        return True
+                    except Exception as exc2:
+                        traceback.print_exc()
+                        print(f"[STREAM ERROR] All LLM providers failed: {_short_error_detail(str(exc2))}")
+                        # Absolute last attempt: plain text-capable cluster call with default routing.
+                        try:
+                            response2, meta2 = _call_llm_cluster(msgs)
+                            if response2 and str(response2).strip():
+                                print(f"[STREAM] Recovered via {_served_by(meta2)} (secondary fallback)")
+                                raw_reply = str(response2)
+                                full_reply = _privacy_guard(strip_animation_tags(raw_reply))
+                                return True
+                        except Exception as exc3:
+                            traceback.print_exc()
+                            print(f"[STREAM ERROR] Secondary fallback failed: {_short_error_detail(str(exc3))}")
+                        fallback = "I apologize, but I'm having trouble processing your request right now."
+                        raw_reply = fallback
+                        full_reply = _privacy_guard(fallback)
+                        return True
 
                 try:
                     # Auto-continue when a provider reports finish_reason=="length" so long
@@ -5563,6 +5612,12 @@ class MarcusBrain:
                                 and _cont_n >= _max_cont):
                             yield {"truncated": True, "finish_reason": "length"}
                         break
+
+                    # Empty-stream guard: if providers completed but no text was emitted,
+                    # fail over to the non-streaming cluster instead of returning a blank reply.
+                    if not full_reply.strip():
+                        if _recover_empty_or_failed_stream("Streaming produced no content"):
+                            yield full_reply
                 except GeneratorExit:
                     # The client disconnected. The finally block below still
                     # flushes and finalizes the durable reply — do not let the
@@ -5573,22 +5628,8 @@ class MarcusBrain:
                     print(f"[STREAM ERROR] LLM stream failed: {_short_error_detail(str(exc))}")
                     # Try next provider once with the non-streaming cluster before apologizing,
                     # but only when nothing has been emitted yet.
-                    if not full_reply.strip():
-                        try:
-                            response, meta = _call_llm_cluster(msgs)
-                            print(f"[STREAM ERROR] Recovered via {_served_by(meta)} (non-stream fallback)")
-                            raw_reply = response
-                            full_reply = _privacy_guard(strip_animation_tags(response))
-                            yield full_reply
-                        except Exception as exc2:
-                            traceback.print_exc()
-                            print(f"[STREAM ERROR] All LLM providers failed: {_short_error_detail(str(exc2))}")
-                            fallback = "I apologize, but I'm having trouble processing your request right now."
-                            full_reply = _privacy_guard(fallback)
-                            yield full_reply
-                    else:
-                        # Partial output already sent - cannot safely replace; leave as-is.
-                        print("[STREAM ERROR] Partial output was emitted before failure; not replacing with apology.")
+                    if _recover_empty_or_failed_stream("Streaming failed before usable output"):
+                        yield full_reply
             finally:
                 # Flush the held-back tail (with any wire tag removed), then
                 # resolve the semantic animation for this turn. Runs even when
