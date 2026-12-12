@@ -416,6 +416,23 @@ def _auto_web_search(message: str, history=None) -> dict:
     elif sports:
         reason = "Sports result/fixture lookup needs live data"
     else:
+        # If attached visual analysis exists, avoid noisy generic trending-search
+        # lookups unless the message/analysis contains concrete clues.
+        if "[Attached Video Analysis]" in text or "[Attached Image Analysis]" in text:
+            _analysis_all = ""
+            for _am in re.finditer(
+                r"\[(Attached (?:Video|Image) Analysis)\]\s*(.+?)(?=\n\n\[(?:Attached |Video attachments|The user also uploaded)|\n\nUser note:|\Z)",
+                text, re.DOTALL | re.IGNORECASE,
+            ):
+                _analysis_all += ("\n" + (_am.group(2) or ""))
+            _analysis_all = _analysis_all.strip()
+            _quoted = re.search(r"[\"“”']([^\"“”'\n]{6,160})[\"“”']", _analysis_all)
+            _handle = re.search(r"(?<!\w)@[A-Za-z0-9_\.]{2,40}", _analysis_all)
+            _name_clue = re.search(r"\b(?:title|movie|film|show|series|episode|played by|portrayed by|actor|actress|character|starring)\s*[:\-]?\s*([A-Z][A-Za-z0-9'.:-]{1,60})", _analysis_all, re.IGNORECASE)
+            _named_entity = re.search(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3})\b", _analysis_all)
+            _has_concrete = bool(_quoted or _handle or _name_clue or _named_entity)
+            if not _has_concrete:
+                return {"needs_search": False, "search_query": "", "reason": "Attached media lacks concrete search clues; rely on visual analysis"}
         reason = "Movie/TV/character lookup needs live details"
     return {"needs_search": True, "search_query": query, "reason": reason}
 
