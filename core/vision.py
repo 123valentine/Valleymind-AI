@@ -483,11 +483,16 @@ class VisionService:
 
         self._emit_activity("image_video", "processing_images", detail=f"{len(validated)} images")
 
-        from concurrent.futures import ThreadPoolExecutor
+        from concurrent.futures import ThreadPoolExecutor, as_completed
 
+        concise_multi = len(validated) > 1
         def _one(item):
             idx, img = item
-            per_q = question or "Describe this image in detail. Include visible text/captions/subtitles, people, objects, scene, and actions. Be accurate and concise."
+            per_q = question or (
+                "Identify the exact movie, TV show, actors/characters, scene, and any on-screen text/captions in 2 concise sentences."
+                if concise_multi else
+                "Describe this image in detail. Include visible text/captions/subtitles, people, objects, scene, and actions. Be accurate and concise."
+            )
             per_ctx = (context + "\n\n" if context else "") + f"This is Image {idx} of {len(validated)} in a set of attached images/frames. Focus on what is visible in this image."
             try:
                 r = self.analyze_image(img, question=per_q, context=per_ctx)
@@ -496,8 +501,28 @@ class VisionService:
             return idx, r
 
         indexed = list(enumerate(validated, start=1))
-        with ThreadPoolExecutor(max_workers=min(4, max(1, len(indexed)))) as ex:
-            results = list(ex.map(_one, indexed))
+        results = []
+        max_workers = min(6, max(1, len(indexed)))
+        per_call_timeout = 12
+        with ThreadPoolExecutor(max_workers=max_workers) as ex:
+            future_map = {ex.submit(_one, item): item[0] for item in indexed}
+            try:
+                for fut in as_completed(future_map, timeout=per_call_timeout + 5):
+                    idx = future_map[fut]
+                    try:
+                        results.append(fut.result(timeout=0))
+                    except Exception as exc:
+                        results.append((idx, VisionResult(success=False, error=f"timeout/error: {str(exc)[:120]}")))
+            except Exception:
+                pass
+            for fut, idx in future_map.items():
+                if not any(i == idx for i, _ in results):
+                    try:
+                        fut.cancel()
+                    except Exception:
+                        pass
+                    results.append((idx, VisionResult(success=False, error="timeout: image analysis exceeded 12s")))
+        results.sort(key=lambda x: x[0])
 
         parts: List[str] = []
         errors: List[str] = []

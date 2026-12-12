@@ -324,7 +324,7 @@ def _auto_web_search(message: str, history=None) -> dict:
             text, re.IGNORECASE,
         ))
         _identify_media = bool(re.search(
-            r"\b(?:name\s+of\s+(?:this|the)\s+(?:movie|film|show|series|clip|video|song)|what\s+(?:movie|film|show|series|clip|video|song)\b|which\s+(?:movie|film|show|series|clip|video|song)\b|identify\s+(?:this|the)?\s*(?:movie|film|show|series|clip|video|scene|person|actor|actress|character)?|what\s+is\s+this\s+(?:movie|film|show|series|clip|video)|find\s+(?:this|the)\s+(?:movie|film|show|series|clip|video))\b",
+            r"\b(?:names?\s+of\s+(?:this|the|these|those)\s+(?:movies?|films?|shows?|series|clips?|videos?|songs?)|what\s+(?:movies?|films?|shows?|series|clips?|videos?|songs?)\b|which\s+(?:movies?|films?|shows?|series|clips?|videos?|songs?)\b|identify\s+(?:this|the|these|those)?\s*(?:movies?|films?|shows?|series|clips?|videos?|scenes?|persons?|actors?|actresses?|characters?)?|what\s+(?:is|are)\s+(?:this|these|those)\s+(?:movies?|films?|shows?|series|clips?|videos?)|find\s+(?:this|the|these|those)\s+(?:movies?|films?|shows?|series|clips?|videos?))\b",
             (_user_q + " " + text), re.IGNORECASE,
         ))
         _quoted = []
@@ -347,7 +347,27 @@ def _auto_web_search(message: str, history=None) -> dict:
             (_user_q + " " + _analysis_all), re.IGNORECASE,
         ))
         _named_entity = bool(re.search(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,3})\b", (_user_q + " " + _analysis_all[:500])))
-        _needs = _identify_media or _verify or _claim_in_media or _public_claim or _discussion or (_named_entity and bool(re.search(r"\b(?:who|what|when|where|why|how|tell|explain|news|latest|update|said|after|match|game|vs|interview|conference)\b", _user_q, re.IGNORECASE)))
+        _id_tokens = " ".join((_quoted[:3] + _handles[:2])).strip()
+        _name_clue = ""
+        if _identify_media and not _id_tokens:
+            _nm = re.search(r"\b(?:played by|portrayed by|actor|actress|character|starring|as)\s+([A-Z][A-Za-z'.-]+(?:\s+[A-Z][A-Za-z'.-]+){0,3})", _analysis_all)
+            if _nm:
+                _name_clue = _nm.group(1).strip()
+            if not _name_clue:
+                _nm2 = re.search(r"\b(?:title|movie|film|show|series|episode)\s*[:\-]\s*([A-Za-z0-9][^\n,]{2,60})", _analysis_all, re.IGNORECASE)
+                if _nm2:
+                    _name_clue = _nm2.group(1).strip()
+            if not _name_clue:
+                # explicit named entity in the analysis (not from generic user question)
+                _nm3 = re.search(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3})\b", _analysis_all)
+                if _nm3:
+                    _cand = _nm3.group(1).strip()
+                    if _cand.lower() not in {"image", "video", "scene", "analysis", "the", "this"}:
+                        _name_clue = _cand
+        _has_concrete_media_clue = bool(_id_tokens or _name_clue)
+        _needs = _verify or _claim_in_media or _public_claim or _discussion or (_named_entity and bool(re.search(r"\b(?:who|what|when|where|why|how|tell|explain|news|latest|update|said|after|match|game|vs|interview|conference)\b", _user_q, re.IGNORECASE)))
+        if _identify_media:
+            _needs = _has_concrete_media_clue
         if _needs:
             _claim_line = ""
             for _ln in _analysis_all.splitlines():
@@ -363,9 +383,8 @@ def _auto_web_search(message: str, history=None) -> dict:
                     if len(_ln) >= 20:
                         _claim_line = _ln
                         break
-            _id_tokens = " ".join((_quoted[:3] + _handles[:2])).strip()
             if _identify_media:
-                _query = (_user_q + " " + _id_tokens + " " + _claim_line).strip() or _user_q or _analysis_all[:200]
+                _query = (_user_q + " " + _id_tokens + " " + _name_clue + " " + _claim_line).strip() or _user_q or _analysis_all[:200]
                 _reason = "Media clip/movie identification needs live search"
             else:
                 _query = (_user_q + " " + _claim_line).strip() or _user_q or _analysis_all[:200]

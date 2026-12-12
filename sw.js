@@ -11,7 +11,7 @@
  *
  * Bump VERSION to invalidate all cached entries after a deploy.
  */
-const VERSION = 'valleymind-v15';
+const VERSION = 'valleymind-v16';
 const PRECACHE = [
   '/',
   '/manifest.json',

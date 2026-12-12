@@ -7084,7 +7084,8 @@ function renderComposerChips() {
       x.type='button';
       x.className='vm-composer-x';
       x.title='Remove';
-      x.textContent='âœ•';
+      x.setAttribute('aria-label','Remove attachment');
+      x.innerHTML = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" aria-hidden="true" focusable="false"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
       x.onclick = function(ev){ ev.stopPropagation(); vmRemoveAttachment(a.id); };
       tile.appendChild(x);
 
@@ -9588,6 +9589,7 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
         var chatVidThumb = document.createElement("div");
         chatVidThumb.className = "vm-chat-attach-thumb";
         chatVidThumb.title = "Tap to play video";
+        chatVidThumb.style.cssText += "width:96px !important;height:96px !important;max-width:96px !important;max-height:96px !important;border-radius:12px !important;object-fit:cover !important;flex-shrink:0 !important;overflow:hidden !important;";
         var _chatVidPoster = "";
         try {
           if (attachments && attachments.length) {
@@ -16950,9 +16952,15 @@ window.send = async function () {
         var _vmVisionImagesRaw = _fileAtts.filter(function(a){
             return a.kind === 'image' && a.status === 'ready' && a.dataUrl;
         }).map(function(a){ return a.dataUrl; });
+        var _imgCountEarly = _vmVisionImagesRaw.length;
+        if (_imgCountEarly > 0) {
+            try { setInputPlaceholder(_imgCountEarly > 1 ? ("Analyzing " + _imgCountEarly + " images...") : "Analyzing image..."); } catch (e) {}
+        }
+        var _vmImgMaxDim = _imgCountEarly >= 4 ? 768 : 1024;
+        var _vmImgQuality = _imgCountEarly >= 4 ? 0.75 : 0.80;
         var _vmVisionImages = await Promise.all(_vmVisionImagesRaw.map(function(dataUrl){
             return (typeof vmCompressImageDataUrl === "function")
-                ? vmCompressImageDataUrl(dataUrl, 1024, 0.80)
+                ? vmCompressImageDataUrl(dataUrl, _vmImgMaxDim, _vmImgQuality)
                 : Promise.resolve(dataUrl);
         }));
 
@@ -17131,7 +17139,9 @@ window.send = async function () {
             if (_turnImageAtts.length) _vmAttachedKinds.push("image");
             if (_turnVideoAtts.length) _vmAttachedKinds.push("video");
             textToSend += "\n\n" + _vmVisionBlocks.join("\n\n") +
-                "\n\nAddress every attached item above (" + _vmAttachedKinds.join(", ") + ") cohesively in your response.";
+                "\n\nAddress every attached item above (" + _vmAttachedKinds.join(", ") + ") cohesively in your response. " +
+                "For multiple attached images/frames, report what is visually identified in each frame (Image 1, Image 2, etc.) first. " +
+                "Do not override visual frame evidence with unrelated web/search results; if search results conflict or are generic, trust the frame evidence and say what is uncertain.";
         }
     }
     // Absolute fallback: never send an empty/whitespace-only prompt on media turns.
@@ -20315,10 +20325,18 @@ if ('serviceWorker' in navigator) {
 <style id="vm-composer-attach-row-left-align-override">
   .vm-composer-attach-row{
     display:flex !important;
+    flex-direction:row !important;
     justify-content:flex-start !important;
     align-items:center !important;
     gap:8px !important;
     width:100% !important;
+    max-width:100% !important;
+    overflow-x:auto !important;
+    overflow-y:hidden !important;
+    box-sizing:border-box !important;
+  }
+  .vm-composer-attach-tile{
+    flex:0 0 64px !important;
   }
 </style>
 
