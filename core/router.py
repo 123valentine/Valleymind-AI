@@ -305,6 +305,14 @@ def _auto_web_search(message: str, history=None) -> dict:
             text, re.DOTALL | re.IGNORECASE,
         )
         _analysis = (_m.group(2) or "").strip() if _m else ""
+        # Also collect all attached analysis blocks (image + video) for grounding.
+        _analysis_blocks = []
+        for _am in re.finditer(
+            r"\[(Attached (?:Video|Image) Analysis)\]\s*(.+?)(?=\n\n\[(?:Attached |Video attachments|The user also uploaded)|\n\nUser note:|\Z)",
+            text, re.DOTALL | re.IGNORECASE,
+        ):
+            _analysis_blocks.append((_am.group(2) or "").strip())
+        _analysis_all = "\n".join([b for b in _analysis_blocks if b]).strip() or _analysis
         _user_q = re.sub(
             r"\n\n\[(?:Attached (?:Video|Image) Analysis|Attached Document Context)\][\s\S]*?(?=\n\n(?:User note:|\[Attached )|\Z)",
             " ", text, flags=re.IGNORECASE,
@@ -315,35 +323,54 @@ def _auto_web_search(message: str, history=None) -> dict:
             r"\b(?:verify|fact[- ]?check|confirm|is\s+this\s+(?:true|the\s+truth|real|fake|authentic)|real\s+or\s+fake|true\s+or\s+false|did\s+this\s+(?:really\s+)?happen|is\s+this\s+accurate|hoax|misleading)\b",
             text, re.IGNORECASE,
         ))
-        _claim_in_media = bool(_AUTO_SEARCH_CLAIM_RE.search(_analysis)) or bool(_AUTO_SEARCH_CLAIM_RE.search(text))
+        _identify_media = bool(re.search(
+            r"\b(?:name\s+of\s+(?:this|the)\s+(?:movie|film|show|series|clip|video|song)|what\s+(?:movie|film|show|series|clip|video|song)\b|which\s+(?:movie|film|show|series|clip|video|song)\b|identify\s+(?:this|the)?\s*(?:movie|film|show|series|clip|video|scene|person|actor|actress|character)?|what\s+is\s+this\s+(?:movie|film|show|series|clip|video)|find\s+(?:this|the)\s+(?:movie|film|show|series|clip|video))\b",
+            (_user_q + " " + text), re.IGNORECASE,
+        ))
+        _quoted = []
+        for _qm in re.finditer(r"[\"“”']([^\"“”'\n]{6,160})[\"“”']", _analysis_all):
+            _qv = re.sub(r"\s+", " ", (_qm.group(1) or "").strip())
+            if _qv and _qv.lower() not in {q.lower() for q in _quoted}:
+                _quoted.append(_qv)
+        _handles = []
+        for _hm in re.finditer(r"(?<!\w)@([A-Za-z0-9_\.]{2,40})", _analysis_all):
+            _hv = "@" + _hm.group(1)
+            if _hv.lower() not in {h.lower() for h in _handles}:
+                _handles.append(_hv)
+        _claim_in_media = bool(_AUTO_SEARCH_CLAIM_RE.search(_analysis_all)) or bool(_AUTO_SEARCH_CLAIM_RE.search(text))
         _public_claim = bool(re.search(
             r"\b(?:breaking|news|report(?:ed|s|edly)?|announce(?:d|ment)?|claim(?:s|ed)?|alleg(?:e|ed|es)|official|government|president|minister|election|war|attack|killed|died|arrested|lawsuit|court|ban(?:ned)?|viral|screenshot says|footage shows)\b",
-            _analysis, re.IGNORECASE,
+            _analysis_all, re.IGNORECASE,
         ))
         _discussion = bool(re.search(
             r"\b(?:what\s+did\b.+\bsay|what\s+was\s+said|tell\s+me\s+about|conference|press\s+conference|interview|after\b|news|who\s+is|who\s+was|what\s+happened|explain\s+this|latest|update|context|background|ongoing|discussion|match|game|vs\.?|versus|dribbl(?:e|ed|ing)|goal|scored|transfer|said\s+after)\b",
-            (_user_q + " " + _analysis), re.IGNORECASE,
+            (_user_q + " " + _analysis_all), re.IGNORECASE,
         ))
-        _named_entity = bool(re.search(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,3})\b", (_user_q + " " + _analysis[:500])))
-        _needs = _verify or _claim_in_media or _public_claim or _discussion or (_named_entity and bool(re.search(r"\b(?:who|what|when|where|why|how|tell|explain|news|latest|update|said|after|match|game|vs|interview|conference)\b", _user_q, re.IGNORECASE)))
+        _named_entity = bool(re.search(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,3})\b", (_user_q + " " + _analysis_all[:500])))
+        _needs = _identify_media or _verify or _claim_in_media or _public_claim or _discussion or (_named_entity and bool(re.search(r"\b(?:who|what|when|where|why|how|tell|explain|news|latest|update|said|after|match|game|vs|interview|conference)\b", _user_q, re.IGNORECASE)))
         if _needs:
             _claim_line = ""
-            for _ln in _analysis.splitlines():
+            for _ln in _analysis_all.splitlines():
                 _ln = _ln.strip(" -*#\t")
                 if len(_ln) < 12:
                     continue
-                if re.search(r"\b(claim|headline|caption|says?|shows?|reports?|breaking|announc|alleges?|according to|states?|conference|interview|match|goal|dribbl|vs\.?|versus)\b", _ln, re.IGNORECASE) or _AUTO_SEARCH_CLAIM_RE.search(_ln):
+                if re.search(r"\b(claim|headline|caption|subtitle|on[- ]screen|says?|shows?|reports?|breaking|announc|alleges?|according to|states?|conference|interview|match|goal|dribbl|vs\.?|versus)\b", _ln, re.IGNORECASE) or _AUTO_SEARCH_CLAIM_RE.search(_ln):
                     _claim_line = _ln
                     break
             if not _claim_line:
-                for _ln in _analysis.splitlines():
+                for _ln in _analysis_all.splitlines():
                     _ln = _ln.strip(" -*#\t")
                     if len(_ln) >= 20:
                         _claim_line = _ln
                         break
-            _query = (_user_q + " " + _claim_line).strip() or _user_q or _analysis[:200]
+            _id_tokens = " ".join((_quoted[:3] + _handles[:2])).strip()
+            if _identify_media:
+                _query = (_user_q + " " + _id_tokens + " " + _claim_line).strip() or _user_q or _analysis_all[:200]
+                _reason = "Media clip/movie identification needs live search"
+            else:
+                _query = (_user_q + " " + _claim_line).strip() or _user_q or _analysis_all[:200]
+                _reason = "Media analysis verification/fact-check" if _verify else "Attached media visual context/news search"
             _query = re.sub(r"\s+", " ", _query).strip()[:280]
-            _reason = "Media analysis verification/fact-check" if _verify else "Attached media visual context/news search"
             return {"needs_search": True, "search_query": _query, "reason": _reason}
 
 

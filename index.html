@@ -5797,7 +5797,12 @@ function _vmPrimeVideoAttachment(att) {
 
 function _vmReleasePreviewUrl(att) {
   if (!att || !att.previewUrl) return;
-  try { URL.revokeObjectURL(att.previewUrl); } catch(e) {}
+  try {
+    var _vu = att.previewUrl;
+    if (!(window._vmSentVideoUrls && window._vmSentVideoUrls.has(_vu))) {
+      URL.revokeObjectURL(_vu);
+    }
+  } catch(e) {}
   att.previewUrl = '';
 }
 
@@ -8239,13 +8244,28 @@ function vmOpenTarget(target) {
     else if (target.type === "studio") { if (typeof navTo === "function") navTo("studio"); }
 }
 
-function openVideoViewer(src) {
+window._vmSentVideoUrls = window._vmSentVideoUrls || new Set();
+function openVideoViewer(src, fallbackSrc) {
     var ov = document.getElementById("videoViewerOverlay");
     var v = document.getElementById("viewerVideoMain") || (ov ? ov.querySelector("video") : null);
     var dl = document.getElementById("viewerVideoDownload");
     if (!ov || !v) return;
-    v.src = src;
-    if (dl) { dl.href = src; dl.download = "valleymind_video.mp4"; }
+    var primary = src || "";
+    var fallback = fallbackSrc || "";
+    try { v.onerror = null; } catch (e) {}
+    v.onerror = function() {
+        if (fallback && v.getAttribute("data-vm-fallback-used") !== "1") {
+            v.setAttribute("data-vm-fallback-used", "1");
+            v.src = fallback;
+            if (dl) { dl.href = fallback; dl.download = "valleymind_video.mp4"; }
+            try { var p2 = v.play(); if (p2 && p2.catch) p2.catch(function(){}); } catch (e2) {}
+            return;
+        }
+    };
+    v.setAttribute("data-vm-fallback-used", "0");
+    v.style.objectFit = "contain";
+    v.src = primary;
+    if (dl) { dl.href = fallback || primary; dl.download = "valleymind_video.mp4"; }
     ov.style.display = "flex";
     document.body.style.overflow = "hidden";
     try { var p = v.play(); if (p && p.catch) p.catch(function(){}); } catch (e) { /* autoplay may be blocked; controls remain */ }
@@ -9489,18 +9509,22 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
             cell.appendChild(overlay);
             cell.title = "Video: " + (a.name || "attached video");
             cell.style.cursor = "pointer";
-            (function(_src, _posterSrc, _name){
+            (function(_src, _posterSrc, _name, _serverUrl){
               cell.onclick = function(ev){
                 if (ev && ev.stopPropagation) ev.stopPropagation();
                 var src = _src;
                 if (!src && typeof _vmMediaLinkGet === "function") src = _vmMediaLinkGet(_name) || "";
+                try { window._vmSentVideoUrls = window._vmSentVideoUrls || new Set(); if (src && /^blob:/i.test(src)) window._vmSentVideoUrls.add(src); } catch (e) {}
+                var _fb = (_serverUrl && !/^blob:/i.test(_serverUrl)) ? _serverUrl : "";
                 if (src && typeof openVideoViewer === "function") {
-                  openVideoViewer(src);
+                  openVideoViewer(src, _fb);
+                } else if (_fb && typeof openVideoViewer === "function") {
+                  openVideoViewer(_fb, "");
                 } else if (_posterSrc && typeof openImageViewer === "function") {
                   openImageViewer(_posterSrc);
                 }
               };
-            })(_playable, _poster, a.name);
+            })(_playable, _poster, a.name, (a && (a.serverVideoUrl || a.serverUrl || a.video_url || "")) || "");
           } else {
             var _imgSrc = _poster || a.url || "";
             (function(src){
@@ -9604,7 +9628,19 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
         playOverlay.className = "vm-chat-attach-play";
         playOverlay.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>';
         chatVidThumb.appendChild(playOverlay);
-        chatVidThumb.onclick = function(ev){ ev.stopPropagation(); if (typeof openVideoViewer === 'function') openVideoViewer(finalVideoUrl); };
+        var _sentVideoFallback = "";
+        try {
+          if (attachments && attachments.length) {
+            for (var _svi = 0; _svi < attachments.length; _svi++) {
+              var _sva = attachments[_svi];
+              if (!_sva) continue;
+              var _cand = _sva.serverVideoUrl || _sva.serverUrl || _sva.video_url || _sva.url || "";
+              if (typeof _cand === "string" && _cand && !/^blob:/i.test(_cand)) { _sentVideoFallback = _cand; break; }
+            }
+          }
+        } catch (e) {}
+        try { window._vmSentVideoUrls = window._vmSentVideoUrls || new Set(); if (finalVideoUrl && /^blob:/i.test(finalVideoUrl)) window._vmSentVideoUrls.add(finalVideoUrl); } catch (e) {}
+        chatVidThumb.onclick = function(ev){ ev.stopPropagation(); if (typeof openVideoViewer === 'function') openVideoViewer(finalVideoUrl, _sentVideoFallback); };
         attachRow.appendChild(chatVidThumb);
         hasAttachments = true;
     }
@@ -16711,7 +16747,7 @@ window.send = async function () {
     }
 
     // Vision analysis results accumulator (images + videos), populated below.
-    var _vmVisionResults = { images: 0, videos: 0, combined: "", errors: [] };
+    var _vmVisionResults = { images: 0, videos: 0, combined: "", imageDesc: "", videoDesc: "", errors: [] };
     // FIX 1: Snapshot ALL attachment kinds at turn start (images + docs + video).
     // The per-turn arrays (_liveAtts/_fileAtts/_videoAtts) are the authoritative
     // source for THIS turn. We freeze them here so (a) stale findings from prior
@@ -16827,6 +16863,14 @@ window.send = async function () {
             if (_playable) _entry.videoUrl = _playable;
             if (_a.objectUrl) _entry.objectUrl = _a.objectUrl;
             if (_a.previewUrl) _entry.previewUrl = _a.previewUrl;
+            var _serverVideoUrl = _a.serverVideoUrl || _a.serverUrl || _a.video_url || "";
+            if (_serverVideoUrl) _entry.serverVideoUrl = _serverVideoUrl;
+            try {
+                window._vmSentVideoUrls = window._vmSentVideoUrls || new Set();
+                [_playable, _a.objectUrl, _a.previewUrl, _a.msgVideoUrl].forEach(function(_vu){
+                    if (_vu && /^blob:/i.test(String(_vu))) window._vmSentVideoUrls.add(String(_vu));
+                });
+            } catch (e) {}
             if (_url) _entry.poster = _url;
             if (_a.duration) _entry.duration = _a.duration;
             try { if (typeof _vmMediaLinkPut === "function") _vmMediaLinkPut(_a.name, _playable); } catch (e) {}
@@ -16974,9 +17018,15 @@ window.send = async function () {
                     var _part = _vmVisionParts[_pi];
                     var _r = _part && _part.result;
                     if (_r && _r.success) {
-                        if (_part.kind === "images") _vmVisionResults.images = _r.images_analyzed || _imgCount;
-                        if (_part.kind === "video") _vmVisionResults.videos = _r.videos_analyzed || _vidCount;
-                        var _desc = _r.description || _r.reply || "";
+                        var _desc = (_r.description || _r.reply || "").trim();
+                        if (_part.kind === "images") {
+                            _vmVisionResults.images = _r.images_analyzed || _imgCount;
+                            if (_desc) _vmVisionResults.imageDesc = (_vmVisionResults.imageDesc ? (_vmVisionResults.imageDesc + "\n\n" + _desc) : _desc);
+                        }
+                        if (_part.kind === "video") {
+                            _vmVisionResults.videos = _r.videos_analyzed || _vidCount;
+                            if (_desc) _vmVisionResults.videoDesc = (_vmVisionResults.videoDesc ? (_vmVisionResults.videoDesc + "\n\n" + _desc) : _desc);
+                        }
                         if (_desc) _vmVisionResults.combined += (_vmVisionResults.combined ? "\n\n" : "") + _desc;
                     } else {
                         _vmVisionResults.errors.push((_r && _r.error) ? _r.error : (_part.kind === "video" ? "Video analysis failed." : "Image analysis failed."));
@@ -17063,11 +17113,14 @@ window.send = async function () {
     // taken at turn start are what we report here.
     {
         var _vmVisionBlocks = [];
-        if (_turnImageAtts.length && _vmVisionResults.combined) {
-            _vmVisionBlocks.push("[Attached Image Analysis]\n" + _vmVisionResults.combined);
+        var _imgDesc = (_vmVisionResults && _vmVisionResults.imageDesc || "").trim();
+        var _vidDesc = (_vmVisionResults && _vmVisionResults.videoDesc || "").trim();
+        var _combinedDesc = (_vmVisionResults && _vmVisionResults.combined || "").trim();
+        if (_turnImageAtts.length && (_imgDesc || _combinedDesc)) {
+            _vmVisionBlocks.push("[Attached Image Analysis]\n" + (_imgDesc || _combinedDesc));
         }
-        if (_turnVideoAtts.length && _vmVisionResults.combined) {
-            _vmVisionBlocks.push("[Attached Video Analysis]\n" + _vmVisionResults.combined);
+        if (_turnVideoAtts.length && (_vidDesc || (_combinedDesc && !_imgDesc))) {
+            _vmVisionBlocks.push("[Attached Video Analysis]\n" + (_vidDesc || _combinedDesc));
         }
         if (_turnDocAtts.length && docContext) {
             _vmVisionBlocks.push("[Attached Document Context]\n" + docContext);

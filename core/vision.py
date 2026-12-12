@@ -18,6 +18,7 @@ import base64
 import io
 import json
 import os
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -465,96 +466,69 @@ class VisionService:
         question: str = "",
         context: str = "",
     ) -> VisionResult:
-        """Analyze multiple images in a single Nemotron request.
-
-        All images are sent together as image_url content parts, preserving
-        ordering. The model can describe, compare, and cross-reference them.
-        """
-        provider_name, provider_config = self._get_vision_provider()
-        nvidia_config = self._get_nvidia_config()
-        cf_config = self._get_cloudflare_config()
-        if not ((nvidia_config) or (provider_name and provider_config) or cf_config):
-            return VisionResult(
-                success=False,
-                error="No vision-capable provider configured. Please configure a vision-capable API key (Groq, OpenRouter, Gemini, NVIDIA, or Cloudflare).",
-            )
-
-        # Prefer NVIDIA for native multi-image. Fall back to Cloudflare multimodal.
-        if not nvidia_config and cf_config:
-            valid, err, validated = self.validate_images(image_data_list)
-            if not valid:
-                return VisionResult(success=False, error=err)
-            prompt = question or (
-                "Analyze these images in the order provided. Describe what you see in each image, "
-                "including objects, people, scenes, text, and actions. Compare them when relevant."
-            )
-            if context:
-                prompt = context + "\n\n" + prompt
-            result = self._analyze_cloudflare_multi(validated, prompt, cf_config)
-            result.images_analyzed = len(validated)
-            return result
-
-        if provider_name != "nvidia" and not nvidia_config:
-            # OpenRouter/Groq cannot analyse several images in one request.
-            if cf_config:
-                valid, err, validated = self.validate_images(image_data_list)
-                if not valid:
-                    return VisionResult(success=False, error=err)
-                prompt = question or "Analyze these images in order and describe what you see."
-                if context:
-                    prompt = context + "\n\n" + prompt
-                result = self._analyze_cloudflare_multi(validated, prompt, cf_config)
-                result.images_analyzed = len(validated)
-                return result
-            return VisionResult(
-                success=False,
-                error=VISION_UNAVAILABLE_MESSAGE,
-            )
-
+        """Analyze multiple images concurrently and return labeled per-image descriptions."""
         valid, err, validated = self.validate_images(image_data_list)
         if not valid:
             return VisionResult(success=False, error=err)
 
-        # Emit activity for image analysis.
         if len(validated) == 1:
-            self._emit_activity("image_video", "examining_image", detail=f"1 image")
-        else:
-            self._emit_activity("image_video", "processing_images", detail=f"{len(validated)} images")
+            self._emit_activity("image_video", "examining_image", detail="1 image")
+            result = self.analyze_image(validated[0], question=question, context=context)
+            if result.success:
+                desc = (result.description or "").strip()
+                if desc and not re.match(r"^\s*Image\s*1\s*[:\-]", desc, re.IGNORECASE):
+                    result.description = f"Image 1: {desc}"
+                result.images_analyzed = 1
+            return result
 
-        # Build content array: images first (preserving order), then text.
-        content: List[Dict[str, Any]] = []
-        for image_data in validated:
-            content.append({"type": "image_url", "image_url": {"url": image_data}})
-        if context:
-            content.append({"type": "text", "text": context})
-        if question:
-            content.append({"type": "text", "text": question})
-        else:
-            content.append({
-                "type": "text",
-                "text": (
-                    "Analyze these images in the order provided. Describe what "
-                    "you see in each image, including objects, people, scenes, "
-                    "text, and actions. If multiple images show related content, "
-                    "compare them and identify differences, similarities, and "
-                    "changes between views. Be specific and accurate."
-                ),
-            })
+        self._emit_activity("image_video", "processing_images", detail=f"{len(validated)} images")
 
-        result = self._call_nvidia_nemotron(content, question or "", max_tokens=4096)
-        if (not result.success) and cf_config:
-            print("[VISION] NVIDIA multi-image failed; falling back to Cloudflare", flush=True)
-            cf_prompt = question or (
-                "Analyze these images in the order provided. Describe what you see in each image, "
-                "including objects, people, scenes, text, and actions."
-            )
-            if context:
-                cf_prompt = context + "\n\n" + cf_prompt
-            result = self._analyze_cloudflare_multi(validated, cf_prompt, cf_config)
-        result.images_analyzed = len(validated)
-        if len(validated) > 1:
-            self._emit_activity("image_video", "comparing_videos", detail=f"{len(validated)} images compared")
-        return result
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _one(item):
+            idx, img = item
+            per_q = question or "Describe this image in detail. Include visible text/captions/subtitles, people, objects, scene, and actions. Be accurate and concise."
+            per_ctx = (context + "\n\n" if context else "") + f"This is Image {idx} of {len(validated)} in a set of attached images/frames. Focus on what is visible in this image."
+            try:
+                r = self.analyze_image(img, question=per_q, context=per_ctx)
+            except Exception as exc:
+                r = VisionResult(success=False, error=str(exc)[:200])
+            return idx, r
+
+        indexed = list(enumerate(validated, start=1))
+        with ThreadPoolExecutor(max_workers=min(4, max(1, len(indexed)))) as ex:
+            results = list(ex.map(_one, indexed))
+
+        parts: List[str] = []
+        errors: List[str] = []
+        ok = 0
+        provider = ""
+        for idx, r in results:
+            if r and r.success and (r.description or "").strip():
+                ok += 1
+                provider = provider or (r.provider or "")
+                desc = r.description.strip()
+                if re.match(rf"^\s*Image\s*{idx}\s*[:\-]", desc, re.IGNORECASE):
+                    parts.append(desc)
+                else:
+                    parts.append(f"Image {idx}: {desc}")
+            else:
+                emsg = ((r.error if r else "") or "analysis failed").strip()[:200]
+                errors.append(f"Image {idx}: {emsg}")
+                parts.append(f"Image {idx}: [Analysis unavailable: {emsg}]")
+
+        combined = "\n\n".join(parts).strip()
+        if ok == 0:
+            return VisionResult(success=False, error="; ".join(errors)[:500] or "Image analysis failed.", images_analyzed=0, raw={"per_image": [{"index": idx, "success": False, "error": (r.error if r else "failed")} for idx, r in results]})
+        if ok > 1:
+            self._emit_activity("image_video", "comparing_videos", detail=f"{ok} images analyzed")
+        return VisionResult(
+            success=True,
+            description=combined,
+            provider=provider or "multi-image",
+            images_analyzed=ok,
+            raw={"per_image": [{"index": idx, "success": bool(r and r.success), "error": (r.error if r else None)} for idx, r in results], "errors": errors},
+        )
 
     # ── Native video analysis via NVIDIA Nemotron ──────────────────────
     def analyze_video(
