@@ -5798,15 +5798,25 @@ function _vmReadVideoAsDataUrl(att, onProgress) {
 
 /* Compact poster frame used only for the saved chat attachment thumbnail.
    The original File stays in memory for the real /api/editing/run upload. */
+/* Clean dark video-frame placeholder. NEVER inject a raw blob:/video URL into
+   an <img> src — if a first frame cannot be decoded we fall back to this SVG. */
+function _vmVideoPosterPlaceholder() {
+  var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 160 160">' +
+    '<rect width="160" height="160" fill="#0b1220"/>' +
+    '<circle cx="80" cy="80" r="26" fill="rgba(255,255,255,0.12)"/>' +
+    '<polygon points="72,66 98,80 72,94" fill="#8ea2b8"/></svg>';
+  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+}
+
 function _vmVideoThumbnailDataUrl(att) {
   if (!att || !_vmIsRealFile(att.file) || typeof document === "undefined") {
-    return Promise.resolve("");
+    return Promise.resolve(_vmVideoPosterPlaceholder());
   }
   return new Promise(function(resolve) {
     var createdUrl = "";
     var url = att.previewUrl || "";
     if (!url) {
-      try { url = URL.createObjectURL(att.file); createdUrl = url; } catch (e) { return resolve(""); }
+      try { url = URL.createObjectURL(att.file); createdUrl = url; } catch (e) { return resolve(_vmVideoPosterPlaceholder()); }
     }
     var video = document.createElement("video");
     var finished = false;
@@ -5816,35 +5826,46 @@ function _vmVideoThumbnailDataUrl(att) {
       try { video.pause(); } catch (e) {}
       try { video.removeAttribute("src"); video.load(); } catch (e) {}
       if (createdUrl) { try { URL.revokeObjectURL(createdUrl); } catch (e) {} }
-      resolve(value || "");
+      resolve(value || _vmVideoPosterPlaceholder());
     }
     function draw() {
       try {
+        var vw = video.videoWidth || 0, vh = video.videoHeight || 0;
+        if (!vw || !vh) return finish(_vmVideoPosterPlaceholder());
         var canvas = document.createElement("canvas");
-        canvas.width = 160; canvas.height = 90;
+        canvas.width = 320; canvas.height = 320;
         var ctx = canvas.getContext && canvas.getContext("2d");
-        if (!ctx) return finish("");
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        finish(canvas.toDataURL("image/jpeg", 0.55));
-      } catch (e) { finish(""); }
+        if (!ctx) return finish(_vmVideoPosterPlaceholder());
+        // COVER-crop the frame into a square, top-anchored (matches the tile CSS).
+        var scale = Math.max(canvas.width / vw, canvas.height / vh);
+        var sw = Math.min(vw, canvas.width / scale);
+        var sh = Math.min(vh, canvas.height / scale);
+        var sx = Math.max(0, (vw - sw) / 2);
+        var sy = 0;
+        ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+        finish(canvas.toDataURL("image/jpeg", 0.8));
+      } catch (e) { finish(_vmVideoPosterPlaceholder()); }
     }
     video.muted = true;
+    video.defaultMuted = true;
     video.playsInline = true;
+    video.setAttribute("muted", "");
+    video.setAttribute("playsinline", "");
     video.preload = "metadata";
     video.onloadedmetadata = video.onloadeddata = function() {
       try {
-        // Seek past dark intro frames (up to 1s / 15% of duration).
-        var dur = Number(video.duration) || 2;
-        var target = Math.min(1.0, Math.max(0.05, dur * 0.15));
-        if (target > 0.01 && target < (Number.isFinite(dur) ? dur : Infinity)) {
+        var dur = Number(video.duration) || 0;
+        var target = 0.2;
+        if (!(target > 0.01 && target < dur)) target = Math.min(1.0, Math.max(0.05, dur * 0.15));
+        if (target > 0.01 && (!Number.isFinite(dur) || target < dur)) {
           video.currentTime = target;
         } else { draw(); }
       } catch (e) { draw(); }
     };
     video.onseeked = draw;
-    video.onerror = function() { finish(""); };
-    setTimeout(function() { finish(""); }, 1800);
-    try { video.src = url; } catch (e) { finish(""); }
+    video.onerror = function() { finish(_vmVideoPosterPlaceholder()); };
+    setTimeout(function() { if (!finished) draw(); }, 1800);
+    try { video.src = url; } catch (e) { finish(_vmVideoPosterPlaceholder()); }
   });
 }
 
@@ -5853,6 +5874,16 @@ function _vmAddVideoAttachment(file) {
   try { previewUrl = URL.createObjectURL(file); } catch(e) { previewUrl = ''; }
   var att = _vmAddAttachment({kind:'video', name:file.name||'video', size:file.size||0, type:file.type||'', file:file, previewUrl:previewUrl, dataUrl:null, status:'preparing', progress:0, indeterminate:true});
   _vmPrimeVideoAttachment(att);
+  // Extract a real first-frame JPEG poster immediately so the composer tile and
+  // the sent bubble never render a broken <img> (raw blob video) or blank box.
+  try {
+    _vmVideoThumbnailDataUrl(att).then(function(poster){
+      if (poster) {
+        att.poster = poster;
+        try { if (typeof renderComposerChips === 'function') renderComposerChips(); } catch (e) {}
+      }
+    });
+  } catch (e) {}
   return att;
 }
 
@@ -7062,7 +7093,15 @@ function renderComposerChips() {
           if (typeof openImageViewer === 'function') openImageViewer(src);
           else if (typeof vmOpenMediaLightbox === 'function') vmOpenMediaLightbox(src, 'image');
         };
-      } else if (a.kind === 'video' && a.previewUrl) {
+      } else if (a.kind === 'video' && (a.poster || a.previewUrl)) {
+        if (a.poster) {
+          var _vpImg = document.createElement('img');
+          _vpImg.src = a.poster;
+          _vpImg.alt = a.name || 'video';
+          _vpImg.loading = 'lazy';
+          _vpImg.style.cssText = 'width:100%;height:100%;object-fit:cover;object-position:center 18%;display:block;background:#0b1220;';
+          tile.appendChild(_vpImg);
+        } else {
         // Crisp poster frame: seek past dark intro frames, then draw to canvas.
         // Square poster canvas: the video frame is COVER-CROPPED (top-anchored)
         // into the square instead of being stretched into 16:9, so portrait
@@ -7104,6 +7143,7 @@ function renderComposerChips() {
         vd.onseeked = drawPoster;
         vd.onerror = function(){}; // poster background stays visible
         tile.appendChild(vd);
+        }
         // Duration badge MM:SS
         var dur = document.createElement('div');
         dur.className = 'vm-composer-video-duration';
@@ -7126,9 +7166,11 @@ function renderComposerChips() {
         tile.onclick = function(ev){
           if (ev && ev.target && ev.target.closest && ev.target.closest('.vm-composer-x')) return;
           if (ev && ev.stopPropagation) ev.stopPropagation();
-          if (!a.previewUrl) return;
-          if (typeof openVideoViewer === 'function') openVideoViewer(a.previewUrl);
-          else if (typeof vmOpenMediaLightbox === 'function') vmOpenMediaLightbox(a.previewUrl, 'video');
+          var _vPrimary = a.previewUrl || '';
+          var _vFallback = a.serverVideoUrl || '';
+          if (!_vPrimary && !_vFallback) return;
+          if (typeof openVideoViewer === 'function') openVideoViewer(_vPrimary, _vFallback);
+          else if (typeof vmOpenMediaLightbox === 'function') vmOpenMediaLightbox(_vPrimary || _vFallback, 'video');
         };
         // Video attachments default to Vision QA on send. AutoCut is triggered
         // only when the user explicitly types an edit request in the composer.
@@ -8404,23 +8446,54 @@ function openVideoViewer(src, fallbackSrc) {
     if (!ov || !v) return;
     var primary = src || "";
     var fallback = fallbackSrc || "";
-    try { v.onerror = null; } catch (e) {}
-    v.onerror = function() {
-        if (fallback && v.getAttribute("data-vm-fallback-used") !== "1") {
-            v.setAttribute("data-vm-fallback-used", "1");
-            v.src = fallback;
-            if (dl) { dl.href = fallback; dl.download = "valleymind_video.mp4"; }
-            try { var p2 = v.play(); if (p2 && p2.catch) p2.catch(function(){}); } catch (e2) {}
-            return;
-        }
+    // Prefer the persistent server URL whenever the primary is missing or is a
+    // blob: URL (blob URLs expire after a reload, leaving the player at 0:00).
+    if (fallback && (!primary || /^blob:/i.test(primary))) {
+        var _swap = primary; primary = fallback; fallback = _swap && !/^blob:/i.test(_swap) ? _swap : "";
+    }
+    if (!primary && fallback) { primary = fallback; fallback = ""; }
+    try { if (v._vmStallTimer) { clearTimeout(v._vmStallTimer); v._vmStallTimer = null; } } catch (e) {}
+    var _vmUseFallback = function() {
+        if (!fallback || /^blob:/i.test(fallback) || v.getAttribute("data-vm-fallback-used") === "1") return false;
+        v.setAttribute("data-vm-fallback-used", "1");
+        v.src = fallback;
+        if (dl) { dl.href = fallback; dl.download = "valleymind_video.mp4"; }
+        try { v.load(); } catch (e) {}
+        try { var pf = v.play(); if (pf && pf.catch) pf.catch(function(){}); } catch (e) {}
+        return true;
     };
+    try { v.onerror = null; } catch (e) {}
+    v.onerror = function() { _vmUseFallback(); };
     v.setAttribute("data-vm-fallback-used", "0");
     v.style.objectFit = "contain";
-    v.src = primary;
+    v.src = primary || "";
     if (dl) { dl.href = fallback || primary; dl.download = "valleymind_video.mp4"; }
     ov.style.display = "flex";
     document.body.style.overflow = "hidden";
     try { var p = v.play(); if (p && p.catch) p.catch(function(){}); } catch (e) { /* autoplay may be blocked; controls remain */ }
+    // If the primary source fails to reach readyState>0 (expired blob, codec
+    // stall), switch to the persistent fallback after 1.5s.
+    try {
+        v._vmStallTimer = setTimeout(function(){
+            v._vmStallTimer = null;
+            if (v.readyState === 0) _vmUseFallback();
+        }, 1500);
+        v.addEventListener("loadeddata", function(){ try { if (v._vmStallTimer) { clearTimeout(v._vmStallTimer); v._vmStallTimer = null; } } catch (e) {} }, { once: true });
+    } catch (e) {}
+}
+
+/* Once an upload returns a persistent server URL, retarget any already-painted
+   sent-bubble video tile so reloaded/saved threads replay the stored video. */
+function _vmSetSentVideoUrl(name, url) {
+    if (!url || /^blob:/i.test(url)) return;
+    try {
+        var cells = document.querySelectorAll('.vm-chat-attach-thumb[data-vm-att-name]');
+        for (var i = 0; i < cells.length; i++) {
+            if (cells[i].getAttribute('data-vm-att-name') === String(name || '')) {
+                cells[i].setAttribute('data-video-url', url);
+            }
+        }
+    } catch (e) {}
 }
 
 function closeVideoViewer() {
@@ -9627,9 +9700,11 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
         var cell = document.createElement("div");
         cell.className = "vm-chat-attach-thumb";
         cell.title = a.name || (a.type === "video" ? "Attached video" : "Attachment");
+        try { cell.setAttribute("data-vm-att-name", a.name || ""); } catch (e) {}
         if (a.type === "image" || a.type === "video") {
           var _isVideo = a.type === "video";
           var _poster = a.poster || ((/^data:image\//i.test(String(a.url || ""))) ? a.url : "");
+          if (!_poster && _isVideo && typeof _vmVideoPosterPlaceholder === "function") _poster = _vmVideoPosterPlaceholder();
           var _playable = a.videoUrl || a.video_url || a.src || a.playable || a.objectUrl || a.previewUrl || "";
           if (!_playable && typeof _vmMediaLinkGet === "function") _playable = _vmMediaLinkGet(a.name) || "";
           if (_poster) {
@@ -9649,7 +9724,9 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
             cell.appendChild(vthumb);
           } else {
             var img = document.createElement("img");
-            img.src = a.url || "";
+            img.src = _isVideo
+              ? (typeof _vmVideoPosterPlaceholder === "function" ? _vmVideoPosterPlaceholder() : "")
+              : (a.url || "");
             img.alt = a.name || (_isVideo ? "Attached video" : "Attached image");
             img.loading = "lazy";
             cell.appendChild(img);
@@ -9662,16 +9739,26 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
             cell.title = "Video: " + (a.name || "attached video");
             cell.style.cursor = "pointer";
             (function(_src, _posterSrc, _name, _serverUrl){
+              var _persist = (_serverUrl && !/^blob:/i.test(_serverUrl)) ? _serverUrl : "";
+              try { cell.setAttribute("data-video-url", _persist || _src || ""); } catch (e) {}
               cell.onclick = function(ev){
                 if (ev && ev.stopPropagation) ev.stopPropagation();
                 var src = _src;
+                var fb = (_serverUrl && !/^blob:/i.test(_serverUrl)) ? _serverUrl : "";
+                if (!fb && cell.getAttribute) {
+                  var _dv = cell.getAttribute("data-video-url") || "";
+                  if (_dv && !/^blob:/i.test(_dv)) fb = _dv;
+                }
                 if (!src && typeof _vmMediaLinkGet === "function") src = _vmMediaLinkGet(_name) || "";
                 try { window._vmSentVideoUrls = window._vmSentVideoUrls || new Set(); if (src && /^blob:/i.test(src)) window._vmSentVideoUrls.add(src); } catch (e) {}
-                var _fb = (_serverUrl && !/^blob:/i.test(_serverUrl)) ? _serverUrl : "";
-                if (src && typeof openVideoViewer === "function") {
-                  openVideoViewer(src, _fb);
-                } else if (_fb && typeof openVideoViewer === "function") {
-                  openVideoViewer(_fb, "");
+                if (fb && (!src || /^blob:/i.test(src))) {
+                  // Persistent server URL is preferred so reloaded/saved threads
+                  // replay even after the in-session blob URL has expired.
+                  if (typeof openVideoViewer === "function") openVideoViewer(fb, src);
+                } else if (src && typeof openVideoViewer === "function") {
+                  openVideoViewer(src, fb);
+                } else if (fb && typeof openVideoViewer === "function") {
+                  openVideoViewer(fb, "");
                 } else if (_posterSrc && typeof openImageViewer === "function") {
                   openImageViewer(_posterSrc);
                 }
@@ -17279,6 +17366,27 @@ window.send = async function () {
                         }
                         if (_part.kind === "video") {
                             _vmVisionResults.videos = _r.videos_analyzed || _vidCount;
+                            if (Array.isArray(_r.video_urls) && _r.video_urls.length) {
+                                _videoAtts.forEach(function(v, vi){
+                                    var _su = _r.video_urls[vi];
+                                    if (v && _su && !/^blob:/i.test(_su)) {
+                                        v.serverVideoUrl = _su;
+                                        try { if (typeof _vmMediaLinkPut === "function") _vmMediaLinkPut(v.name, _su); } catch (e) {}
+                                        try { if (typeof _vmSetSentVideoUrl === "function") _vmSetSentVideoUrl(v.name, _su); } catch (e) {}
+                                    }
+                                });
+                                try {
+                                    _vmStructuredAttachments.forEach(function(e){
+                                        if (!e || e.type !== "video") return;
+                                        for (var _vi = 0; _vi < _videoAtts.length; _vi++) {
+                                            if (_videoAtts[_vi] && _videoAtts[_vi].name === e.name && _videoAtts[_vi].serverVideoUrl) {
+                                                e.serverVideoUrl = _videoAtts[_vi].serverVideoUrl;
+                                                break;
+                                            }
+                                        }
+                                    });
+                                } catch (e) {}
+                            }
                             if (_desc) _vmVisionResults.videoDesc = (_vmVisionResults.videoDesc ? (_vmVisionResults.videoDesc + "\n\n" + _desc) : _desc);
                         }
                         if (_desc) _vmVisionResults.combined += (_vmVisionResults.combined ? "\n\n" : "") + _desc;

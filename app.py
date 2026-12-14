@@ -5905,6 +5905,57 @@ def api_vision_analyze():
                 results["video_raw"] = vid_result.raw
                 validated_videos = videos
 
+        # Persist the uploaded video(s) so sent bubbles can replay a durable URL
+        # after a reload (client blob: URLs expire). Added additively: a storage
+        # failure never fails the analysis response.
+        saved_video_urls = []
+        if videos:
+            try:
+                import base64 as _vm_b64
+                import tempfile as _vm_tf
+                _mm = get_media_manager(user_id)
+                for _v in videos:
+                    _tmpname = ""
+                    try:
+                        _raw = str(_v or "")
+                        if _raw.startswith("data:"):
+                            _hdr, _data = _raw.split(",", 1)
+                            _mime = (_hdr[5:].split(";")[0] or "video/mp4").strip().lower()
+                        else:
+                            _data, _mime = _raw, "video/mp4"
+                        if "webm" in _mime:
+                            _suffix = ".webm"
+                        elif "quicktime" in _mime or "mov" in _mime:
+                            _suffix = ".mov"
+                        else:
+                            _suffix = ".mp4"
+                        _blob = _vm_b64.b64decode(_data)
+                        if not _blob:
+                            continue
+                        _fh = _vm_tf.NamedTemporaryFile(delete=False, suffix=_suffix)
+                        _tmpname = _fh.name
+                        _fh.write(_blob)
+                        _fh.close()
+                        _rec = _mm.save_video(
+                            _tmpname,
+                            prompt=(question or "uploaded video")[:200],
+                            provider="Upload",
+                            chat_id=f"upload_{user_id}",
+                        )
+                        if _rec and _rec.get("local_path"):
+                            saved_video_urls.append(_rec["local_path"])
+                    except Exception as _exc:
+                        print(f"[VISION] could not persist uploaded video: {_exc}")
+                    finally:
+                        if _tmpname:
+                            try:
+                                os.remove(_tmpname)
+                            except OSError:
+                                pass
+            except Exception as _exc:
+                print(f"[VISION] video persistence failed: {_exc}")
+        results["video_urls"] = saved_video_urls
+
         # Optionally route through brain for conversational integration.
         # Reuse already-computed image/video analysis results so media is
         # analyzed exactly once per request (no duplicate NVIDIA API calls).
