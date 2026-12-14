@@ -5886,10 +5886,24 @@ function _vmVideoThumbnailDataUrl(att) {
 function _vmAddVideoAttachment(file) {
   var previewUrl = '';
   try { previewUrl = URL.createObjectURL(file); } catch(e) { previewUrl = ''; }
-  var att = _vmAddAttachment({kind:'video', name:file.name||'video', size:file.size||0, type:file.type||'', file:file, previewUrl:previewUrl, dataUrl:null, status:'preparing', progress:0, indeterminate:true});
-  // Valid poster IMMEDIATELY so the tile never flashes a broken <img> while the
-  // real first frame is decoded. Updated in place below; never clears the list.
-  att.poster = _vmVideoPosterPlaceholder();
+  // Set poster BEFORE adding so the very first render shows a valid card
+  // (never a blank/broken tile). The real first-frame JPEG replaces it later.
+  var _placeholder = (typeof _vmVideoPosterPlaceholder === 'function')
+    ? _vmVideoPosterPlaceholder() : '';
+  var att = _vmAddAttachment({
+    kind: 'video',
+    name: file.name || 'video',
+    size: file.size || 0,
+    type: file.type || 'video/*',
+    file: file,
+    previewUrl: previewUrl,
+    dataUrl: null,
+    poster: _placeholder,
+    status: 'preparing',
+    progress: 0,
+    indeterminate: true
+  });
+  try { renderComposerChips(); } catch (e) {} // ensure visible immediately
   _vmPrimeVideoAttachment(att);
   try {
     _vmVideoThumbnailDataUrl(att).then(function(poster){
@@ -7126,15 +7140,26 @@ function renderComposerChips() {
           if (typeof openImageViewer === 'function') openImageViewer(src);
           else if (typeof vmOpenMediaLightbox === 'function') vmOpenMediaLightbox(src, 'image');
         };
-      } else if (a.kind === 'video' && (a.poster || a.previewUrl)) {
-        if (a.poster) {
+      } else if (a.kind === 'video') {
+        var _vPosterSrc = a.poster || (typeof _vmVideoPosterPlaceholder === 'function' ? _vmVideoPosterPlaceholder() : '');
+        var vd = null;
+        if (_vPosterSrc) {
           var _vpImg = document.createElement('img');
-          _vpImg.src = a.poster;
+          _vpImg.src = _vPosterSrc;
           _vpImg.alt = a.name || 'video';
           _vpImg.loading = 'lazy';
           _vpImg.style.cssText = 'width:100%;height:100%;object-fit:cover;object-position:center 18%;display:block;background:#0b1220;';
           tile.appendChild(_vpImg);
-        } else {
+          // Lightweight hidden video only for duration metadata (poster already shown).
+          if (a.previewUrl) {
+            vd = document.createElement('video');
+            vd.src = a.previewUrl;
+            vd.muted = true; vd.defaultMuted = true; vd.playsInline = true; vd.preload = 'metadata';
+            vd.setAttribute('muted', ''); vd.setAttribute('playsinline', '');
+            vd.style.cssText = 'position:absolute;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;';
+            tile.appendChild(vd);
+          }
+        } else if (a.previewUrl) {
         // Crisp poster frame: seek past dark intro frames, then draw to canvas.
         // Square poster canvas: the video frame is COVER-CROPPED (top-anchored)
         // into the square instead of being stretched into 16:9, so portrait
@@ -7145,7 +7170,7 @@ function renderComposerChips() {
         var pctx = poster.getContext && poster.getContext('2d');
         if (pctx) { pctx.fillStyle = '#0b1220'; pctx.fillRect(0, 0, poster.width, poster.height); }
         tile.appendChild(poster);
-        var vd = document.createElement('video');
+        vd = document.createElement('video');
         vd.src = a.previewUrl;
         vd.muted = true; vd.defaultMuted = true; vd.playsInline = true; vd.preload = 'auto';
         vd.setAttribute('muted', ''); vd.setAttribute('playsinline', '');
@@ -7182,11 +7207,13 @@ function renderComposerChips() {
         dur.className = 'vm-composer-video-duration';
         dur.style.cssText = 'position:absolute;bottom:3px;right:3px;background:rgba(0,0,0,0.72);color:#fff;font-size:9px;padding:1px 4px;border-radius:4px;line-height:1.2;';
         dur.textContent = '--:--';
-        vd.addEventListener('loadedmetadata', function(){
-          var total = Math.max(0, Math.floor(Number(vd.duration) || 0));
-          var mm = Math.floor(total / 60), ss = total % 60;
-          dur.textContent = String(mm).padStart(2, '0') + ':' + String(ss).padStart(2, '0');
-        });
+        if (vd) {
+          vd.addEventListener('loadedmetadata', function(){
+            var total = Math.max(0, Math.floor(Number(vd.duration) || 0));
+            var mm = Math.floor(total / 60), ss = total % 60;
+            dur.textContent = String(mm).padStart(2, '0') + ':' + String(ss).padStart(2, '0');
+          });
+        }
         tile.appendChild(dur);
         var play = document.createElement('div');
         play.className = 'vm-composer-play';
