@@ -2618,9 +2618,11 @@
   }
   .vm-chat-attach-row::-webkit-scrollbar{ display:none; }
   .user-message .vm-chat-attach-row{
-    /* flex-start keeps the first thumbnail reachable when the row overflows;
-       the row block itself still sits on the right inside .user-message. */
-    justify-content:flex-start;
+    /* Align single and multi-item media attachments flush to the right edge,
+       matching the user text bubble's right alignment. */
+    justify-content:flex-end;
+    align-self:flex-end;
+    margin-left:auto;
   }
   .vm-chat-attach-thumb{
     position:relative;
@@ -17089,6 +17091,10 @@ window.send = async function () {
         }
     }
     if (isThinking) return;
+    // Bug 2 fix: reset analysis tracker and video frames on every new send so
+    // stale "Analyzed video • N steps" / frame thumbnails never leak across turns.
+    try { if (window.VMAnalysisTracker) window.VMAnalysisTracker.reset(); } catch (e) {}
+    window._vmLastVideoFrames = [];
     window._vmLastSendPosted = false;
     // Bug 1 fix: one logical user send = one dedup id. It travels with both
     // the /chat/stream request and the /chat fallback so the server can drop
@@ -18265,28 +18271,24 @@ window.send = async function () {
                     // bubble stuck on screen when the provider fails.
                     try { removeImageGenSkeleton(); } catch (e) {}
                     try { if (statusIndicator && statusIndicator.parentNode) statusIndicator.remove(); } catch (e) {}
-                    // Image/video generation already failed server-side. Render
-                    // the real error into the assistant bubble right away and
-                    // skip the JSON fallback (it would re-run the same dead
-                    // provider chain). Text errors keep the fallback path.
-                    if (_vmSawMediaIntent) {
-                        try {
-                            var _emWrapper = _vmWrapperIsCurrent(bubbleEl)
-                                ? bubbleEl
-                                : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : null);
-                            var _emText = String(evt.error || "").trim() || "Generation failed. Please try again.";
-                            if (_emWrapper) {
-                                VMFinalizeStreamedAssistant(_emWrapper, _emText);
-                            } else {
-                                addMessage(_emText, "ai");
-                            }
-                            _vmMediaErrorRendered = true;
-                        } catch (e) {}
-                        try { removeThinkingIndicator(thinking); } catch (e) {}
-                        try {
-                            if (thinking && thinking._vmActivity) thinking._vmActivity.abort("Generation failed");
-                        } catch (e) {}
-                    }
+                    // Render any SSE error into a visible assistant bubble so
+                    // plain text ("HI") and media turns alike never fail silently.
+                    try {
+                        var _emWrapper = _vmWrapperIsCurrent(bubbleEl)
+                            ? bubbleEl
+                            : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : null);
+                        var _emText = String(evt.error || "").trim() || "I'm having trouble processing your request. Please try again.";
+                        if (_emWrapper) {
+                            VMFinalizeStreamedAssistant(_emWrapper, _emText);
+                        } else {
+                            addMessage(_emText, "ai");
+                        }
+                        _vmMediaErrorRendered = true;
+                    } catch (e) {}
+                    try { removeThinkingIndicator(thinking); } catch (e) {}
+                    try {
+                        if (thinking && thinking._vmActivity) thinking._vmActivity.abort("Generation failed");
+                    } catch (e) {}
                     break;
                 }
 
@@ -21596,6 +21598,13 @@ if ('serviceWorker' in navigator) {
       render(); setPill();
     },
     fail: function(id, detail){ var s=ensureStep(id,'Step'); s.status='warn'; if(detail) s.detail=detail; render(); },
+    // Clear all tracker state so a new turn never shows stale "Analyzed video • N steps"
+    // or "Researched • N sources" pills from a previous media/link/research turn.
+    reset: function(){
+      state.kind=null; state.title='Analysis'; state.steps=[]; state.notes=[]; state.open=false; state.activeStepId=null; state.done=false; state.mediaLocked=null;
+      try { render(); } catch(e){}
+      try { setPill(); } catch(e){}
+    },
     open: open, close: close, state: function(){ return state; }
   };
   document.addEventListener('click', function(e){

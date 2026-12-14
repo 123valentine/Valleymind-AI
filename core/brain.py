@@ -5047,7 +5047,7 @@ class MarcusBrain:
                 pass
             return FALLBACK_RESPONSE
 
-    def stream_respond(self, message: str, chat_id: str = "", image_data: str = "", mongo_history: list = None, persist_image_data: bool = True, dedup_id: str = "", capability: str = "text", activity_session=None, route=None, display_message: str | None = None, attachments: list = None, has_media: bool = False):
+    def stream_respond(self, message: str, chat_id: str = "", image_data: str = "", mongo_history: list = None, persist_image_data: bool = True, dedup_id: str = "", capability: str = "text", activity_session=None, route=None, display_message: str | None = None, attachments: list = None, has_media: bool = False, has_link: bool = False):
         try:
             self.memory.reload()
             message = (message or "").strip()
