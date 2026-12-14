@@ -3822,7 +3822,7 @@ class MarcusBrain:
             used += len(block)
         return "\n\n".join(blocks)
 
-    def _groq_messages(self, chat_id: str, user_message: str, image_data: str = "", live_context: str = "", expanded_query: str = "", mongo_history: list = None, global_memories: str = "", knowledge_data: str = "", recovered_context: str = "", search_note: str = "", conversational_opinion: bool = False) -> list:
+    def _groq_messages(self, chat_id: str, user_message: str, image_data: str = "", live_context: str = "", expanded_query: str = "", mongo_history: list = None, global_memories: str = "", knowledge_data: str = "", recovered_context: str = "", search_note: str = "", conversational_opinion: bool = False, has_media: bool = False) -> list:
         try:
             self.memory.reload()
             long_term = self.memory.get_full_memory() or {}
@@ -3909,10 +3909,12 @@ class MarcusBrain:
             sections.append("")
 
         # User's own uploaded knowledge base (Settings > Knowledge Base): notes
-        # and extracted PDF text. Injected directly so the assistant can answer
-        # from the user's documents. Kept bounded and query-relevant.
+        # and extracted PDF text. Skipped when media is attached so the model
+        # reasons from the actual media content instead of unrelated documents.
         try:
-            doc_context = self._user_documents_context(user_message)
+            doc_context = ""
+            if not has_media:
+                doc_context = self._user_documents_context(user_message)
         except Exception as exc:
             print(f"[KNOWLEDGE] user documents context failed: {exc}")
             doc_context = ""
@@ -4345,13 +4347,14 @@ class MarcusBrain:
             return ""
         return "\n".join(lines)
 
-    def _try_llm_first(self, chat_id: str, user_message: str, image_data: str = "", live_context: str = "", mongo_history: list = None, global_memories: str = "", knowledge_data: str = "", recovered_context: str = "", search_note: str = "", conversational_opinion: bool = False) -> dict:
+    def _try_llm_first(self, chat_id: str, user_message: str, image_data: str = "", live_context: str = "", mongo_history: list = None, global_memories: str = "", knowledge_data: str = "", recovered_context: str = "", search_note: str = "", conversational_opinion: bool = False, has_media: bool = False) -> dict:
         try:
             messages = self._groq_messages(
                 chat_id, user_message, image_data, live_context=live_context,
                 mongo_history=mongo_history, global_memories=global_memories,
                 knowledge_data=knowledge_data, recovered_context=recovered_context,
                 search_note=search_note, conversational_opinion=conversational_opinion,
+                has_media=has_media,
             )
             response, meta = _call_llm_cluster(messages, max_tokens=CHAT_MAX_COMPLETION_TOKENS)
             if _is_reasoning_transient_failure(response):
@@ -4503,12 +4506,13 @@ class MarcusBrain:
             "meta": meta,
         }
 
-    def _think(self, chat_id: str, user_message: str, image_data: str = "", live_context: str = "", mongo_history: list = None, global_memories: str = "", knowledge_data: str = "", recovered_context: str = "", search_note: str = "", conversational_opinion: bool = False) -> dict:
+    def _think(self, chat_id: str, user_message: str, image_data: str = "", live_context: str = "", mongo_history: list = None, global_memories: str = "", knowledge_data: str = "", recovered_context: str = "", search_note: str = "", conversational_opinion: bool = False, has_media: bool = False) -> dict:
         llm_envelope = self._try_llm_first(
             chat_id, user_message, image_data, live_context=live_context,
             mongo_history=mongo_history, global_memories=global_memories,
             knowledge_data=knowledge_data, recovered_context=recovered_context,
             search_note=search_note, conversational_opinion=conversational_opinion,
+            has_media=has_media,
         )
         if llm_envelope:
             return llm_envelope
@@ -4956,9 +4960,12 @@ class MarcusBrain:
                     print(f"[MEMORY] Global recall failed: {exc}")
             if km:
                 try:
-                    knowledge_data = km.recall_sync(message)
-                    if knowledge_data:
-                        print(f"[KNOWLEDGE] Injected {len(knowledge_data)} chars of web crawl data")
+                    if not has_media:
+                        knowledge_data = km.recall_sync(message)
+                        if knowledge_data:
+                            print(f"[KNOWLEDGE] Injected {len(knowledge_data)} chars of web crawl data")
+                    else:
+                        print(f"[KNOWLEDGE] Skipping web crawl knowledge injection (media attached)")
                 except Exception as exc:
                     print(f"[KNOWLEDGE] Knowledge recall failed: {exc}")
 
@@ -4992,6 +4999,7 @@ class MarcusBrain:
                 mongo_history=mongo_history, global_memories=global_memories,
                 knowledge_data=knowledge_data, recovered_context=recovered_context,
                 search_note=search_note, conversational_opinion=conversational_opinion,
+                has_media=has_media,
             )
             self.last_response_meta = envelope.get("meta") or self._metadata(False, True, "local")
             self.last_response_meta["sources"] = list(getattr(self, "_pending_sources", []) or [])
@@ -5507,6 +5515,7 @@ class MarcusBrain:
                         mongo_history=mongo_history, global_memories=global_memories,
                         knowledge_data=knowledge_data, recovered_context=recovered_context,
                         search_note=search_note, conversational_opinion=conversational_opinion,
+                        has_media=has_media,
                     )
                 except Exception as _msg_build_exc:
                     traceback.print_exc()

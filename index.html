@@ -5885,6 +5885,68 @@ function _vmVideoPosterPlaceholder() {
   return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
 }
 
+/* Client-side frame extractor: samples up to `maxFrames` evenly-spaced frames
+   from a video File using <video> + <canvas>. Returns data-URL JPEGs with
+   timestamps, suitable for fallback analysis when the raw upload is too large
+   for mobile networks. Runs in ~1s on-device, ~150 KB total for 6 frames at
+   360px max width, quality 0.8. */
+async function vmExtractVideoFrames(file, maxFrames) {
+  maxFrames = Math.max(1, Math.min(8, maxFrames || 6));
+  return await new Promise(function(resolve) {
+    try {
+      var url = URL.createObjectURL(file);
+      var v = document.createElement('video');
+      v.muted = true; v.playsInline = true; v.preload = 'auto';
+      var done = false;
+      function finish(out) { if (done) return; done = true; try { v.pause(); } catch(e) {} try { v.removeAttribute('src'); v.load(); } catch(e) {} try { URL.revokeObjectURL(url); } catch(e) {} resolve(out || { ok: false, frames: [] }); }
+      v.onerror = function() { finish({ ok: false, frames: [], error: 'Could not read video frames.' }); };
+      v.onloadedmetadata = async function() {
+        try {
+          var dur = Number(v.duration) || 0;
+          var w = v.videoWidth || 0, h = v.videoHeight || 0;
+          var count = dur > 0 ? maxFrames : 1;
+          var times = [];
+          for (var i = 0; i < count; i++) {
+            times.push(dur ? Math.min(dur - 0.05, Math.max(0, (dur * i) / Math.max(1, count - 1 || 1))) : 0);
+          }
+          var cellW = 360, cellH = Math.max(202, Math.round(cellW * ((h || 9) / (w || 16))));
+          var results = [];
+          var grabbed = 0;
+          for (var j = 0; j < times.length; j++) {
+            await new Promise(function(resSeek) {
+              var t = times[j];
+              var onSeek = function() {
+                v.removeEventListener('seeked', onSeek);
+                try {
+                  var vw = v.videoWidth || w || 1, vh = v.videoHeight || h || 1;
+                  var scale = Math.max(cellW / vw, cellH / vh);
+                  var sw = cellW / scale, sh = cellH / scale;
+                  var sx = Math.max(0, (vw - sw) / 2), sy = Math.max(0, (vh - sh) / 2);
+                  var c = document.createElement('canvas');
+                  c.width = cellW; c.height = cellH;
+                  var ctx = c.getContext('2d');
+                  ctx.fillStyle = '#0f172a'; ctx.fillRect(0, 0, cellW, cellH);
+                  ctx.drawImage(v, sx, sy, sw, sh, 0, 0, cellW, cellH);
+                  var mm = Math.floor(t / 60), ss = Math.floor(t % 60);
+                  var ts = String(mm).padStart(2, '0') + ':' + String(ss).padStart(2, '0');
+                  results.push({ dataUrl: c.toDataURL('image/jpeg', 0.8), timestamp: ts, seconds: Math.round(t * 100) / 100 });
+                  grabbed++;
+                } catch(e) {}
+                resSeek();
+              };
+              v.addEventListener('seeked', onSeek);
+              try { v.currentTime = t; } catch(e) { v.removeEventListener('seeked', onSeek); resSeek(); }
+              setTimeout(function(){ try { v.removeEventListener('seeked', onSeek); } catch(e) {} resSeek(); }, 1200);
+            });
+          }
+          finish({ ok: grabbed > 0, frames: results, duration_s: dur, width: w, height: h, note: grabbed < count ? 'Some frames could not be sampled.' : '' });
+        } catch(err) { finish({ ok: false, frames: [], error: String(err && err.message || err) }); }
+      };
+      v.src = url;
+    } catch (e) { resolve({ ok: false, frames: [], error: String(e && e.message || e) }); }
+  });
+}
+
 function _vmVideoThumbnailDataUrl(att) {
   if (!att || !_vmIsRealFile(att.file) || typeof document === "undefined") {
     return Promise.resolve(_vmVideoPosterPlaceholder());
@@ -6004,7 +6066,18 @@ function _vmReleasePreviewUrl(att) {
   if (!att || !att.previewUrl) return;
   try {
     var _vu = att.previewUrl;
-    if (!(window._vmSentVideoUrls && window._vmSentVideoUrls.has(_vu))) {
+    // Keep blob URLs alive while they may still be referenced by sent-message
+    // bubbles or other composer attachments. Only revoke when no other
+    // reference exists (page unload handles final cleanup).
+    var _stillNeeded = false;
+    if (window._vmSentVideoUrls && window._vmSentVideoUrls.has(_vu)) _stillNeeded = true;
+    if (typeof vmChatAttachments !== 'undefined' && Array.isArray(vmChatAttachments)) {
+      for (var _i = 0; _i < vmChatAttachments.length; _i++) {
+        var _a2 = vmChatAttachments[_i];
+        if (_a2 && (_a2.msgVideoUrl === _vu || _a2.previewUrl === _vu)) { _stillNeeded = true; break; }
+      }
+    }
+    if (!_stillNeeded) {
       URL.revokeObjectURL(_vu);
     }
   } catch(e) {}
@@ -17687,46 +17760,110 @@ window.send = async function () {
                 if (_vidCount > 0) {
                     _jobs.push((async function(){
                         try { setInputPlaceholder(_vidLabel); } catch(e){}
-                        // Upload actual video files via multipart to /api/video/analyze.
-                        // (Avoids huge base64 JSON payloads which fail for real videos.)
                         var _vidDescs = [];
                         var _vidUrls = [];
                         var _vidOk = 0;
+                        var _vidFailed = false;
                         for (var _vi2 = 0; _vi2 < _videoAtts.length; _vi2++) {
                             var _vAtt = _videoAtts[_vi2];
                             if (!_vAtt || _vAtt.status === 'failed' || _vAtt.status === 'removed' || !_vAtt.file) continue;
                             try {
                                 // Step 1: metadata (client-side best effort)
                                 try {
-                                    if (window.VMAnalysisTracker) {
+                                    if (window.VMAnalysisTracker && _vmLegacyActivityAllowed()) {
                                         var _metaBits = [];
                                         if (_vAtt.name) _metaBits.push(_vAtt.name);
                                         if (_vAtt.size) _metaBits.push((Math.round((_vAtt.size/1024/1024)*100)/100) + ' MB');
-                                        window.VMAnalysisTracker.step('video_meta', {status:'active', detail:_metaBits.join(' • ') || 'Reading video metadata...'});
+                                        window.VMAnalysisTracker.step('video_meta', {status:'active', detail:_metaBits.join(' ') || 'Reading video metadata...'});
                                     }
                                 } catch(e){}
-                                // Step 2: frame thumbnails come from /api/video/analyze (backend).
-                                // Client-side contact-sheet extraction removed; backend returns compact per-timestamp frames.
+                                // Step 2: client-side frame extraction (always runs, fast).
+                                var _clientFrames = null;
                                 try {
-                                    if (window.VMAnalysisTracker) window.VMAnalysisTracker.step('video_meta', {status:'done', detail: ((_vAtt.name||'video') + ((_vAtt.size)?(' • '+(Math.round((_vAtt.size/1024/1024)*100)/100)+' MB'):'') )});
-                                    if (window.VMAnalysisTracker) window.VMAnalysisTracker.step('video_frames', {status:'active', detail:'Waiting for sampled frame thumbnails...'});
+                                    if (typeof vmExtractVideoFrames === 'function') {
+                                        _clientFrames = await vmExtractVideoFrames(_vAtt.file, 6);
+                                    }
+                                } catch(e) { _clientFrames = null; }
+                                // Always populate the tracker strip + _vmLastVideoFrames from client frames.
+                                try {
+                                    if (window.VMAnalysisTracker) {
+                                        window.VMAnalysisTracker.step('video_meta', {status:'done', detail: ((_vAtt.name||'video') + ((_vAtt.size)?(' '+(Math.round((_vAtt.size/1024/1024)*100)/100)+' MB'):'') )});
+                                        if (_clientFrames && _clientFrames.frames && _clientFrames.frames.length) {
+                                            var _cfHtml = '<div style="display:flex;gap:6px;overflow-x:auto;padding:2px 0;margin-top:4px;">';
+                                            _clientFrames.frames.forEach(function(f){
+                                                _cfHtml += '<div style="flex:0 0 auto;display:flex;flex-direction:column;align-items:center;">';
+                                                _cfHtml += '<img src="'+String(f.dataUrl||'')+'" style="width:72px;height:48px;border-radius:8px;object-fit:cover;border:1px solid rgba(148,163,184,.16);cursor:pointer;background:#0f172a;" data-vm-thumb="1" data-vm-thumb-src="'+String(f.dataUrl||'')+'" data-vm-thumb-ts="'+String(f.timestamp||'')+'">';
+                                                _cfHtml += '<span style="font:600 10px/1 Inter,system-ui,sans-serif;color:#94a3b8;margin-top:2px;white-space:nowrap;">'+String(f.timestamp||'')+'</span>';
+                                                _cfHtml += '</div>';
+                                            });
+                                            _cfHtml += '</div>';
+                                            window.VMAnalysisTracker.step('video_frames', {status:'done', detail: _clientFrames.frames.length + ' sampled frame(s)', artifact:{type:'html', html:_cfHtml, label:'Frame thumbnails'}});
+                                            window.VMAnalysisTracker.note('Sampled frames at ' + _clientFrames.frames.map(function(f){return f.timestamp;}).join(', ') + '.');
+                                            // Store for chat breakdown pairing.
+                                            try { _vAtt.videoFrames = _clientFrames.frames.map(function(f){ return {url:f.dataUrl, timestamp:f.timestamp, seconds:f.seconds}; }); } catch(e) {}
+                                            try { window._vmLastVideoFrames = _clientFrames.frames.map(function(f){ return {url:f.dataUrl, timestamp:f.timestamp, seconds:f.seconds}; }); } catch(e) {}
+                                        } else {
+                                            window.VMAnalysisTracker.step('video_frames', {status:'warn', detail:'Could not extract client frames.'});
+                                        }
+                                    }
                                 } catch(e){}
 
-                                try { if (window.VMAnalysisTracker) window.VMAnalysisTracker.step('video_read', {status:'active', detail:'Sending video for multimodal analysis...'}); } catch(e){}
-                                var _fd = new FormData();
-                                _fd.append("video", _vAtt.file, _vAtt.name || "video.mp4");
-                                _fd.append("question", _vmVisionQuestion || "");
-                                _fd.append("context", "chat");
-                                try { _fd.append("chat_id", currentChatId || ""); } catch (e) {}
-                                var _vr = await apiFetch("/api/video/analyze", {
-                                    method: "POST",
-                                    credentials: "include",
-                                    headers: authHeaders(),
-                                    body: _fd,
-                                    timeoutMs: 180000
-                                });
-                                var _vdj = await _vr.json().catch(function(){ return {}; });
-                                if (_vr.ok && _vdj && (_vdj.status === "success" || _vdj.description)) {
+                                // Step 3: try raw upload to /api/video/analyze. Skip if file > 8 MB.
+                                var _isLarge = _vAtt.size && _vAtt.size > 8 * 1024 * 1024;
+                                var _uploadOk = false;
+                                var _vdj = {};
+                                if (!_isLarge) {
+                                    try {
+                                        if (window.VMAnalysisTracker && _vmLegacyActivityAllowed()) window.VMAnalysisTracker.step('video_read', {status:'active', detail:'Sending video for multimodal analysis...'});
+                                        var _fd = new FormData();
+                                        _fd.append("video", _vAtt.file, _vAtt.name || "video.mp4");
+                                        _fd.append("question", _vmVisionQuestion || "");
+                                        _fd.append("context", "chat");
+                                        try { _fd.append("chat_id", currentChatId || ""); } catch (e) {}
+                                        var _vr = await apiFetch("/api/video/analyze", {
+                                            method: "POST",
+                                            credentials: "include",
+                                            headers: authHeaders(),
+                                            body: _fd,
+                                            timeoutMs: 180000
+                                        });
+                                        _vdj = await _vr.json().catch(function(){ return {}; });
+                                        if (_vr.ok && _vdj && (_vdj.status === "success" || _vdj.description)) {
+                                            _uploadOk = true;
+                                        }
+                                    } catch(e) { _uploadOk = false; }
+                                } else {
+                                    _uploadOk = false;
+                                }
+
+                                // Step 4: if raw upload failed or file too large, send client frames to /api/vision/analyze.
+                                if (!_uploadOk && _clientFrames && _clientFrames.frames && _clientFrames.frames.length) {
+                                    try {
+                                        if (window.VMAnalysisTracker && _vmLegacyActivityAllowed()) window.VMAnalysisTracker.step('video_read', {status:'active', detail:'Raw upload unavailable; sending sampled frames for analysis...'});
+                                        var _vfd = new FormData();
+                                        var _sendFrames = _clientFrames.frames.slice(0, 4);
+                                        _sendFrames.forEach(function(f, fi){
+                                            _vfd.append("image", f.dataUrl, ("frame_" + (fi+1) + ".jpg"));
+                                        });
+                                        _vfd.append("question", (_vmVisionQuestion || "") + "\n\nYou are analyzing 4 sampled keyframes from a video at timestamps: " + _clientFrames.frames.map(function(f){ return f.timestamp + " (" + f.seconds + "s)"; }).join(", ") + ". Give a chronological breakdown by timestamp range, describe what is visible in each frame, key UI/text, actions, and observations.");
+                                        _vfd.append("context", "chat");
+                                        try { _vfd.append("chat_id", currentChatId || ""); } catch (e) {}
+                                        var _vfr = await apiFetch("/api/vision/analyze", {
+                                            method: "POST",
+                                            credentials: "include",
+                                            headers: authHeaders(),
+                                            body: _vfd,
+                                            timeoutMs: 120000
+                                        });
+                                        var _vfdj = await _vfr.json().catch(function(){ return {}; });
+                                        if (_vfr.ok && (_vfdj.status === "success" || _vfdj.description)) {
+                                            _uploadOk = true;
+                                            _vdj = _vfdj;
+                                        }
+                                    } catch(e) {}
+                                }
+
+                                if (_uploadOk) {
                                     _vidOk++;
                                     var _vdesc = String(_vdj.description || _vdj.reply || "").trim();
                                     if (_vdesc) _vidDescs.push(_vdesc);
@@ -17740,49 +17877,32 @@ window.send = async function () {
                                     try {
                                         if (window.VMAnalysisTracker) {
                                             var _m = _vdj.meta || {};
-                                            var _metaLine = (_m.duration_s?(_m.duration_s+'s'):'') + ((_m.width&&_m.height)?(' • '+_m.width+'x'+_m.height):'') + (_m.size_mb?(' • '+_m.size_mb+' MB'):'');
+                                            var _metaLine = (_m.duration_s?(_m.duration_s+'s'):'') + ((_m.width&&_m.height)?(' '+_m.width+'x'+_m.height):'') + (_m.size_mb?(' '+_m.size_mb+' MB'):'');
                                             if (_metaLine) window.VMAnalysisTracker.step('video_meta', {status:'done', detail:_metaLine});
                                             window.VMAnalysisTracker.step('video_read', {status:'done', detail:'Video analyzed' + (_vdj.provider?(' via '+_vdj.provider):'') + '.'});
                                             window.VMAnalysisTracker.note('Summarizing what happens in the video and key observations...');
-                                            // Surface compact per-timestamp frame thumbnails (tappable) in the drawer.
-                                            try {
-                                                if (window.VMAnalysisTracker) {
-                                                    var _frs = Array.isArray(_vdj.frames) ? _vdj.frames : [];
-                                                    if (_frs.length) {
-                                                        // Store frames on the attachment for later chat breakdown pairing.
-                                                        try { _vAtt.videoFrames = _frs; } catch (e) {}
-                                                        try { window._vmLastVideoFrames = _frs; } catch (e) {}
-                                                        var _thumbHtml = '<div style="display:flex;gap:6px;overflow-x:auto;padding:2px 0;margin-top:4px;">';
-                                                        _frs.forEach(function(f){
-                                                            _thumbHtml += '<div style="flex:0 0 auto;display:flex;flex-direction:column;align-items:center;">';
-                                                            _thumbHtml += '<img src="'+String(f.url||'')+'" style="width:72px;height:48px;border-radius:8px;object-fit:cover;border:1px solid rgba(148,163,184,.16);cursor:pointer;background:#0f172a;" data-vm-thumb="1" data-vm-thumb-src="'+String(f.url||'')+'" data-vm-thumb-ts="'+String(f.timestamp||'')+'">';
-                                                            _thumbHtml += '<span style="font:600 10px/1 Inter,system-ui,sans-serif;color:#94a3b8;margin-top:2px;white-space:nowrap;">'+String(f.timestamp||'')+'</span>';
-                                                            _thumbHtml += '</div>';
-                                                        });
-                                                        _thumbHtml += '</div>';
-                                                        window.VMAnalysisTracker.step('video_frames', {status:'done', detail: _frs.length + ' sampled frame(s)', artifact:{type:'html', html:_thumbHtml, label:'Frame thumbnails'}});
-                                                        window.VMAnalysisTracker.note('Sampled frames at ' + _frs.map(function(f){return f.timestamp;}).join(', ') + '.');
-                                                    } else {
-                                                        window.VMAnalysisTracker.step('video_frames', {status:'warn', detail:'No frame thumbnails available.'});
-                                                    }
-                                                }
-                                            } catch(e){}
+                                            var _bkfrs = Array.isArray(_vdj.frames) ? _vdj.frames : [];
+                                            if (_bkfrs.length && !_clientFrames) {
+                                                try { _vAtt.videoFrames = _bkfrs; } catch (e) {}
+                                                try { window._vmLastVideoFrames = _bkfrs; } catch (e) {}
+                                            }
                                         }
                                     } catch(e){}
                                 } else {
+                                    _vidFailed = true;
                                     _vmVisionResults.errors.push((_vdj && _vdj.message) ? _vdj.message : "Video analysis failed.");
-                                    try { if (window.VMAnalysisTracker) window.VMAnalysisTracker.step('video_read', {status:'warn', detail:(_vdj && _vdj.message) ? _vdj.message : 'Video analysis failed.'}); } catch(e){}
+                                    try { if (window.VMAnalysisTracker && _vmLegacyActivityAllowed()) window.VMAnalysisTracker.step('video_read', {status:'warn', detail:(_vdj && _vdj.message) ? _vdj.message : 'Video analysis failed.'}); } catch(e){}
                                 }
                             } catch (e) {
+                                _vidFailed = true;
                                 _vmVisionResults.errors.push("Video analysis error: " + String(e && e.message || e).slice(0,160));
-                                try { if (window.VMAnalysisTracker) window.VMAnalysisTracker.fail('video_read', String(e && e.message || e).slice(0,160)); } catch(e2){}
+                                try { if (window.VMAnalysisTracker && _vmLegacyActivityAllowed()) window.VMAnalysisTracker.fail('video_read', String(e && e.message || e).slice(0,160)); } catch(e2){}
                             }
                         }
                         try { if (window.__vmPreThinking && window.__vmPreThinking._vmActivity) window.__vmPreThinking._vmActivity.ingest({ event_id:"vision_video", operation:"video_analysis", status:"completed", label:_vidLabel || "Watched video" }); } catch(e){}
-                        return { kind:"video", result:{ success: _vidOk > 0, description: _vidDescs.join("\n\n"), video_urls: _vidUrls, videos_analyzed: _vidOk } };
+                        return { kind:"video", result:{ success: _vidOk > 0, description: _vidDescs.join("\n\n"), video_urls: _vidUrls, videos_analyzed: _vidOk, failed: _vidFailed } };
                     })());
                 }
-                var _vmVisionParts = await Promise.all(_jobs);
                 try {
                     if (window.VMAnalysisTracker) {
                         var _st = window.VMAnalysisTracker.state();
@@ -17863,6 +17983,23 @@ window.send = async function () {
 
         // If vision completely failed and there is no text, we still proceed
         // so the user gets an error message rather than a silent hang.
+    }
+
+    // Bug 2: if a video was attached but no [Attached Video Analysis] was
+    // produced (both raw upload and client-frame fallback failed), abort the
+    // /chat/stream call so Marcus never answers from the Knowledge Base
+    // without seeing the actual video content.
+    if (_vidCount > 0) {
+        var _vidDesc2 = (_vmVisionResults && _vmVisionResults.videoDesc || "").trim();
+        var _vidCombined2 = (_vmVisionResults && _vmVisionResults.combined || "").trim();
+        if (!_vidDesc2 && !_vidCombined2.includes("[Attached Video Analysis]")) {
+            try { setThinkingState(false); } catch (e) {}
+            try { setInputPlaceholder("idle"); } catch (e) {}
+            var _errMsg2 = "I couldn't analyze the attached video. The upload or frame extraction failed, so I don't have video content to reason about. Please try attaching the video again or use a shorter clip.";
+            addMessage(_errMsg2, "ai");
+            try { removeThinkingIndicator(thinking); } catch (e) {}
+            return;
+        }
     }
 
     // Lock thinking state
@@ -17990,7 +18127,7 @@ window.send = async function () {
         } catch (e) {}
         var _vmFeedClientStage = function (stage, label, op) {
             try {
-                if (thinking && thinking._vmActivity) {
+                if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) {
                     thinking._vmActivity.ingest({
                         event_id: "media_" + stage,
                         operation: op,
@@ -18067,7 +18204,7 @@ window.send = async function () {
                 if (statusIndicator && statusIndicator.parentNode) statusIndicator.remove();
             } catch(e){}
             statusIndicator = null;
-            try { if (thinking && thinking._vmActivity) thinking._vmActivity.abort("Request interrupted"); } catch(e){}
+            try { if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) thinking._vmActivity.abort("Request interrupted"); } catch(e){}
             if (!fullReply && !bubbleEl) {
                 try { removeThinkingIndicator(thinking); } catch(e){}
             }
@@ -18153,7 +18290,7 @@ window.send = async function () {
                         var _fbMsgs = document.getElementById("messages");
                         var _fbTarget = _fbWrapper || (_fbMsgs ? _fbMsgs.lastElementChild : null);
                         var _fbBubble = _fbTarget ? _fbTarget.querySelector(".bubble") : null;
-                        if (thinking && thinking._vmActivity) {
+                        if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) {
                             try { if (_fbBubble) _fbBubble.insertBefore(thinking._vmActivity.rootEl, _fbBubble.firstChild); } catch (e) {}
                             try { thinking._vmActivity.finish(true); } catch (e) {}
                         }
@@ -18256,7 +18393,7 @@ window.send = async function () {
                 }
 
                 if (evt && evt.type === "activity" && evt.activity) {
-                    if (thinking && thinking._vmActivity) thinking._vmActivity.ingest(evt);
+                    if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) thinking._vmActivity.ingest(evt);
                     continue;
                 }
 
@@ -18287,7 +18424,7 @@ window.send = async function () {
                     } catch (e) {}
                     try { removeThinkingIndicator(thinking); } catch (e) {}
                     try {
-                        if (thinking && thinking._vmActivity) thinking._vmActivity.abort("Generation failed");
+                        if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) thinking._vmActivity.abort("Generation failed");
                     } catch (e) {}
                     break;
                 }
@@ -18342,7 +18479,7 @@ window.send = async function () {
                     }
                     if (evt.intent === "searching_web") {
                         try {
-                            if (thinking && thinking._vmActivity) thinking._vmActivity.ingest({
+                            if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) thinking._vmActivity.ingest({
                                 event_id: "search_web",
                                 operation: "web_search",
                                 status: "started",
@@ -18436,7 +18573,7 @@ window.send = async function () {
                     var mStage = String(evt.stage || "");
 
                     /* 1. Feed the stage label into the existing thinking pill. */
-                    if (thinking && thinking._vmActivity) {
+                    if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) {
                         var stageLabel = {
                             intent: "Analyzing your request...",
                             generating: /video/i.test(mType) ? "Crafting your video..." : "Crafting your image...",
@@ -18490,7 +18627,7 @@ window.send = async function () {
                     var _st = String(evt.step || evt.label || evt.message || "").trim();
                     if (_st) {
                         try { setInputPlaceholder(_st); } catch (e) {}
-                        if (thinking && thinking._vmActivity) {
+                        if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) {
                             var _stOp = /search|research|web|lookup/i.test(_st) ? "web_search"
                                 : /synthes|answer|reply|writ|generat/i.test(_st) ? "synthesizing"
                                 : /video|watch/i.test(_st) ? "video_analysis"
@@ -18526,7 +18663,7 @@ window.send = async function () {
 
                 if (evt.thinking_process) {
                     var tp = evt.thinking_process;
-                    if (thinking && thinking._vmActivity) {
+                    if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) {
                         var _tpStep = String(tp.step || "reasoning");
                         var _tpLabel = String(tp.label || "").trim();
                         // Normalise backend stages into human status labels so the
@@ -18551,7 +18688,7 @@ window.send = async function () {
 
                 /* ---- ACTIVITY (legacy envelope without type) â†’ same tracker ---- */
                 if (evt.activity) {
-                    if (thinking && thinking._vmActivity) thinking._vmActivity.ingest(evt);
+                    if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) thinking._vmActivity.ingest(evt);
                     continue;
                 }
                 if (evt.activity_complete || evt.activity_failed || evt.activity_cancelled) {
@@ -18748,7 +18885,7 @@ window.send = async function () {
                 }
             }
             if (streamError) {
-                if (thinking && thinking._vmActivity) thinking._vmActivity.abort("Request interrupted");
+                if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) thinking._vmActivity.abort("Request interrupted");
                 break;
             }
         }
@@ -18775,7 +18912,7 @@ window.send = async function () {
         }
 
         if (_sendAborted) {
-            if (thinking && thinking._vmActivity) thinking._vmActivity.abort("Request interrupted");
+            if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) thinking._vmActivity.abort("Request interrupted");
         }
 
         /* If the stream delivered only a final reply (no chunks), finalize the
@@ -18853,7 +18990,7 @@ window.send = async function () {
             /* Settle the existing thinking pill cleanly (single status source,
                no second pill). The tracker dedupes a repeated completion step,
                so "Understood request" is never added twice. */
-            if (thinking && thinking._vmActivity) {
+            if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) {
                 thinking._vmActivity.ingest({
                     event_id: "media_complete",
                     operation: "media_complete",
@@ -18913,7 +19050,7 @@ window.send = async function () {
                     try { _vmStaleSlots[_si].remove(); } catch (e) {}
                 }
             }
-            if (thinking && thinking._vmActivity) {
+            if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) {
                 thinking._vmActivity.ingest({
                     event_id: "media_complete",
                     operation: "media_complete",
@@ -18929,7 +19066,7 @@ window.send = async function () {
            and enables the bottom-sheet step drawer on tap. */
         if (bubbleEl && !streamError) {
             var _actBub = bubbleEl.querySelector(".bubble");
-            if (thinking && thinking._vmActivity) {
+            if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) {
                 if (_actBub && _vmActivityRoot && _vmActivityRoot.parentNode !== _actBub) {
                     _actBub.insertBefore(_vmActivityRoot, _actBub.firstChild);
                 }
@@ -19025,7 +19162,7 @@ window.send = async function () {
             } catch (_recErr2) { console.warn("[stream] recovery fetch failed:", _recErr2); }
         }
         if (!(fullReply && streamDone)) {
-            try { if (thinking && thinking._vmActivity) thinking._vmActivity.abort("Request interrupted"); } catch(e){}
+            try { if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) thinking._vmActivity.abort("Request interrupted"); } catch(e){}
         }
         // Retry once automatically on timeout/error/visibility-abort when no answer content was shown.
         var _vmCanRetry = !_sendAborted && (_vmStreamAttempt < _vmStreamRetryMax - 1) && !fullReply && !bubbleEl;
@@ -19079,7 +19216,7 @@ window.send = async function () {
             // while the JSON fallback runs.
             try { removeImageGenSkeleton(); } catch (e) {}
             removeThinkingIndicator(thinking);
-            if (thinking && thinking._vmActivity) thinking._vmActivity.abort("Request interrupted");
+            if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) thinking._vmActivity.abort("Request interrupted");
             var body2 = { message: text || "(image attached)", persona: currentPersona };
             if (currentChatId) body2.chat_id = currentChatId;
             // Bug 1 fix: the same dedup id as the stream attempt, so the
@@ -19125,11 +19262,11 @@ window.send = async function () {
             }
             // Ingest activity events from the JSON response into the unified tracker.
             if (fallbackData && fallbackData.activities && Array.isArray(fallbackData.activities)) {
-                if (thinking && thinking._vmActivity) thinking._vmActivity.ingestBatch(fallbackData.activities);
+                if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) thinking._vmActivity.ingestBatch(fallbackData.activities);
             }
             if (fallbackRes.status === 401) {
                 try { removeImageGenSkeleton(); } catch (e) {}
-                if (thinking && thinking._vmActivity) thinking._vmActivity.abort("Request interrupted");
+                if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) thinking._vmActivity.abort("Request interrupted");
                 removeThinkingIndicator(thinking);
                 clearAuthToken(); setAppVisible(false);
                 var errorEl = document.getElementById("loginError");
@@ -19158,7 +19295,7 @@ window.send = async function () {
             var _fbMsgs = document.getElementById("messages");
             var _fbTarget = _fbWrapper || (_fbMsgs ? _fbMsgs.lastElementChild : null);
             var _fbBubble = _fbTarget ? _fbTarget.querySelector(".bubble") : null;
-            if (thinking && thinking._vmActivity) {
+            if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) {
                 if (_fbBubble) _fbBubble.insertBefore(thinking._vmActivity.rootEl, _fbBubble.firstChild);
                 thinking._vmActivity.finish(true);
             }
@@ -21438,6 +21575,18 @@ if ('serviceWorker' in navigator) {
   </div>
 </div>
 <script>
+/* Suppress legacy .vm-activity bar when VMAnalysisTracker is media-locked
+   (video/image/link), so only the new tracker renders in the drawer. */
+function _vmLegacyActivityAllowed() {
+  try {
+    if (window.VMAnalysisTracker && typeof window.VMAnalysisTracker.state === 'function') {
+      var _st = window.VMAnalysisTracker.state();
+      if (_st && _st.mediaLocked) return false;
+    }
+  } catch (e) {}
+  return true;
+}
+
 (function(){
   var state = { kind:null, title:'Analysis', steps:[], notes:[], open:false, activeStepId:null, done:false, mediaLocked:null };
   // Lock the tracker to a media kind (video|image) so SSE research events cannot
