@@ -396,7 +396,13 @@ class VisionService:
             if context:
                 prompt = f"{context}\n\nQuestion: {question}"
         else:
-            prompt = "Describe this image in detail. Include objects, people, text, scene, and actions. Be accurate and concise."
+            prompt = (
+                "Describe this image in detail. Include objects, people, text, scene, and actions. Be accurate and concise.\n\n"
+                "VISUAL GROUNDING RULES (follow strictly):\n"
+                "1) Per-subject kit & team accuracy: Identify each person separately by their exact jersey color, crest, sponsor logo, and team. Distinguish each role and kit (for example, a goalkeeper in a green kit versus an outfield player in a light-blue Manchester City kit). Never merge two opposing players onto the same team or transfer one person's kit details to another.\n"
+                "2) Strict equipment & detail verification: Only state that a person is wearing goalkeeper gloves, headgear, badges, or holding an object if it is clearly and unmistakably visible on that specific person in the pixels. If hands are bare or partially cropped, describe only what is actually visible instead of guessing.\n"
+                "3) Separate graphic text from people: Transcribe any scoreboard, match stats, captions, or overlays accurately, but never let scoreboard team names override what each individual player is visibly wearing."
+            )
         
         try:
             if provider_name == "groq":
@@ -608,9 +614,11 @@ class VisionService:
             if img is None:
                 return idx, VisionResult(success=False, error="invalid image")
             per_q = question or (
-                "Identify the exact movie, TV show, actors/characters, scene, and any on-screen text/captions in 2 concise sentences."
+                "Identify the exact movie, TV show, actors/characters, scene, and any on-screen text/captions in 2 concise sentences. "
+                "Accuracy rules: describe each person separately by exact jersey color, crest, sponsor, and team (e.g. a green goalkeeper vs a light-blue Manchester City outfield player) and never put opposing players on the same team; only mention goalkeeper gloves, headgear, badges, or held objects if clearly visible on that specific person (if hands are bare or cropped, say only what is visible, do not guess); transcribe scoreboards/captions accurately without letting scoreboard team names override each player's visible kit."
                 if concise_multi else
-                "Describe this image in detail. Include visible text/captions/subtitles, people, objects, scene, and actions. Be accurate and concise."
+                "Describe this image in detail. Include visible text/captions/subtitles, people, objects, scene, and actions. Be accurate and concise. "
+                "Accuracy rules: identify each person separately by exact jersey color, crest, sponsor, and team (e.g. a green goalkeeper vs a light-blue Manchester City outfield player) and never merge opposing players onto one team; state goalkeeper gloves, headgear, badges, or held objects only if clearly visible on that specific person (if hands are bare or cropped, describe only what is visible, do not guess); transcribe scoreboards/captions accurately without letting scoreboard team names override what each player visibly wears."
             )
             per_ctx = (context + "\n\n" if context else "") + f"This is Image {idx} of {submitted} in a set of attached images/frames. Focus on what is visible in this image."
             r = self._analyze_one_with_fallback(img, per_q, per_ctx)
