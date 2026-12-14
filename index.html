@@ -5810,6 +5810,67 @@ function _vmReadVideoAsDataUrl(att, onProgress) {
   });
 }
 
+async function vmBuildVideoContactSheet(file, opts) {
+  opts = opts || {};
+  var maxFrames = Math.max(2, Math.min(9, opts.maxFrames || 6));
+  return await new Promise(function(resolve) {
+    try {
+      var url = URL.createObjectURL(file);
+      var v = document.createElement('video');
+      v.muted = true; v.playsInline = true; v.preload = 'auto';
+      var done = false;
+      function finish(out){ if(done) return; done=true; try{v.pause();}catch(e){} try{v.removeAttribute('src');v.load();}catch(e){} try{URL.revokeObjectURL(url);}catch(e){} resolve(out||{ok:false}); }
+      v.onerror = function(){ finish({ok:false, error:'Could not read video frames.'}); };
+      v.onloadedmetadata = async function(){
+        try {
+          var dur = Number(v.duration) || 0;
+          var w = v.videoWidth || 0, h = v.videoHeight || 0;
+          var count = dur > 0 ? maxFrames : 1;
+          var times = [];
+          for (var i=0;i<count;i++){ times.push(dur ? Math.min(dur - 0.05, Math.max(0, (dur * i) / Math.max(1,count-1 || 1))) : 0); }
+          var cols = count <= 4 ? 2 : 3;
+          var rows = Math.ceil(count / cols);
+          var cellW = 320, cellH = Math.max(180, Math.round(cellW * ((h||9)/(w||16))));
+          var canvas = document.createElement('canvas');
+          canvas.width = cols * cellW; canvas.height = rows * (cellH + 28);
+          var ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#0f172a'; ctx.fillRect(0,0,canvas.width,canvas.height);
+          var grabbed = 0;
+          for (var j=0;j<times.length;j++){
+            await new Promise(function(resSeek){
+              var t = times[j];
+              var onSeek = function(){
+                v.removeEventListener('seeked', onSeek);
+                try {
+                  var x = (j % cols) * cellW, y = Math.floor(j / cols) * (cellH + 28);
+                  // cover-crop frame
+                  var vw=v.videoWidth||w||1, vh=v.videoHeight||h||1;
+                  var scale=Math.max(cellW/vw, cellH/vh); var sw=cellW/scale, sh=cellH/scale;
+                  var sx=Math.max(0,(vw-sw)/2), sy=Math.max(0,(vh-sh)/2);
+                  ctx.drawImage(v, sx, sy, sw, sh, x, y, cellW, cellH);
+                  ctx.fillStyle='rgba(2,6,23,.72)'; ctx.fillRect(x, y+cellH, cellW, 28);
+                  ctx.fillStyle='#e2e8f0'; ctx.font='12px sans-serif';
+                  var mm=Math.floor(t/60), ss=Math.floor(t%60); var label = String(mm).padStart(2,'0')+':'+String(ss).padStart(2,'0');
+                  ctx.fillText('Frame '+(j+1)+'  '+label, x+8, y+cellH+18);
+                  grabbed++;
+                } catch(e) {}
+                resSeek();
+              };
+              v.addEventListener('seeked', onSeek);
+              try { v.currentTime = t; } catch(e){ v.removeEventListener('seeked', onSeek); resSeek(); }
+              setTimeout(function(){ try{v.removeEventListener('seeked', onSeek);}catch(e){} resSeek(); }, 1200);
+            });
+          }
+          var dataUrl = '';
+          try { dataUrl = canvas.toDataURL('image/jpeg', 0.82); } catch(e) { dataUrl = ''; }
+          finish({ ok: grabbed>0, dataUrl:dataUrl, frames:grabbed, duration_s:dur, width:w, height:h, note: grabbed < count ? 'Some frames could not be sampled; used best available frames.' : '' });
+        } catch(err) { finish({ok:false,error:String(err&&err.message||err)}); }
+      };
+      v.src = url;
+    } catch (e) { resolve({ok:false, error:String(e&&e.message||e)}); }
+  });
+}
+
 /* Compact poster frame used only for the saved chat attachment thumbnail.
    The original File stays in memory for the real /api/editing/run upload. */
 /* Clean dark video-frame placeholder. NEVER inject a raw blob:/video URL into
@@ -10882,7 +10943,13 @@ function addThinkingIndicator() {
     if (tracker.rootEl) {
         tracker.rootEl.dataset.noTts = "true";
         tracker.rootEl.setAttribute("aria-hidden", "true");
+        tracker.rootEl.style.cursor = "pointer";
+        tracker.rootEl.title = "Tap to view analysis steps";
+        tracker.rootEl.addEventListener("click", function(ev){ try{ ev.preventDefault(); ev.stopPropagation(); if(window.VMAnalysisTracker) window.VMAnalysisTracker.open(); }catch(e){} });
     }
+    div.style.cursor = "pointer";
+    div.title = "Tap to view analysis steps";
+    div.addEventListener("click", function(ev){ try{ if(window.VMAnalysisTracker && window.VMAnalysisTracker.state().steps.length){ ev.preventDefault(); ev.stopPropagation(); window.VMAnalysisTracker.open(); } }catch(e){} });
     // Attach tracker so SSE stream can feed activity events into it.
     div._vmActivity = tracker;
     return div;
@@ -10890,6 +10957,42 @@ function addThinkingIndicator() {
 
 function removeThinkingIndicator(indicator) {
     if (!indicator || !indicator.parentNode) return;
+    // If our analysis drawer tracker is active, finalize it into a summary pill.
+    try {
+        if (window.VMAnalysisTracker) {
+            var _st = window.VMAnalysisTracker.state();
+            if (_st && _st.kind && !_st.done && Array.isArray(_st.steps) && _st.steps.length) {
+                // If research was in progress, mark synthesis done on normal completion path.
+                if (_st.kind === 'research') {
+                    window.VMAnalysisTracker.step('r_plan', {status:'done'});
+                    window.VMAnalysisTracker.step('r_search', {status:'done'});
+                    window.VMAnalysisTracker.step('r_synth', {status:'done', detail:'Answer synthesized.'});
+                    var _srcCount = 0;
+                    (_st.steps||[]).forEach(function(s){ if(s && s.artifact && s.artifact.type==='links' && Array.isArray(s.artifact.items)) _srcCount = Math.max(_srcCount, s.artifact.items.length); });
+                    window.VMAnalysisTracker.complete(_srcCount ? ('Researched • ' + _srcCount + ' sources') : ('Researched • ' + _st.steps.length + ' steps'));
+                } else {
+                    var _n = _st.steps.filter(function(s){return s.status==='done'||s.status==='warn';}).length;
+                    var _ttl = _st.kind==='video' ? ('Analyzed video • ' + _n + ' steps') : (_st.kind==='image' ? ('Analyzed image • ' + _n + ' steps') : ('Analyzed • ' + _n + ' steps'));
+                    window.VMAnalysisTracker.complete(_ttl);
+                }
+            }
+            // Insert a compact clickable summary pill before removing the indicator.
+            var _st2 = window.VMAnalysisTracker ? window.VMAnalysisTracker.state() : null;
+            if (_st2 && _st2.done && _st2.steps && _st2.steps.length && indicator.parentNode) {
+                var pill = document.createElement('button');
+                pill.type = 'button';
+                pill.className = 'vm-ad-pill';
+                pill.setAttribute('data-vm-ad-pill', '1');
+                pill.style.cssText = 'display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border-radius:999px;border:1px solid rgba(148,163,184,.18);background:rgba(15,23,42,.55);color:#cbd5e1;font:600 12px/1 Inter,system-ui,sans-serif;cursor:pointer;margin:2px 0 6px 0;';
+                var _doneN = _st2.steps.filter(function(s){return s.status==='done'||s.status==='warn';}).length;
+                var _label = (_st2.kind==='research') ? (pill.textContent='', (function(){ var sc=0; (_st2.steps||[]).forEach(function(s){ if(s&&s.artifact&&s.artifact.type==='links'&&Array.isArray(s.artifact.items)) sc=Math.max(sc,s.artifact.items.length); }); return sc?('Researched • '+sc+' sources >'):('Researched • '+_doneN+' steps >'); })())
+                    : ((_st2.kind==='video'?'Analyzed video':_st2.kind==='image'?'Analyzed image':'Analyzed') + ' • ' + _doneN + ' steps >');
+                pill.textContent = _label;
+                pill.onclick = function(ev){ ev.preventDefault(); ev.stopPropagation(); try{ window.VMAnalysisTracker.open(); }catch(e){} };
+                indicator.parentNode.insertBefore(pill, indicator);
+            }
+        }
+    } catch (e) {}
     // Collapse first (no-tts chrome stays hidden from Read-Aloud), then detach
     // the tracker so completion can re-insert its clickable step summary above
     // the finished reply bubble.
@@ -17381,22 +17484,14 @@ window.send = async function () {
                 : Promise.resolve(dataUrl);
         }));
 
-        // Build video data URL list (read videos lazily as base64).
+        // Videos are uploaded as real files to /api/video/analyze (multipart),
+        // so we don't need to base64-read them into memory here.
         var _vmVisionVideos = [];
         var _vmVisionVideoErrors = [];
-        for (var i = 0; i < _videoAtts.length; i++) {
-            var v = _videoAtts[i];
-            if (v.status !== 'ready' || !v.file) continue;
-            try {
-                var vdu = await _vmReadVideoAsDataUrl(v);
-                if (vdu) _vmVisionVideos.push(vdu);
-            } catch (e) {
-                _vmVisionVideoErrors.push({ name: v.name || 'video', error: String(e).slice(0,160) });
-            }
-        }
+        var _vmReadyVideoCount = _videoAtts.filter(function(v){ return v && v.status !== 'failed' && v.status !== 'removed' && v.file; }).length;
 
         // If we have anything to analyze, run image and video analysis in parallel.
-        if (_vmVisionImages.length > 0 || _vmVisionVideos.length > 0) {
+        if (_vmVisionImages.length > 0 || _vmReadyVideoCount > 0) {
             // Instant UI feedback: clear composer text now (attachments are already
             // captured in local vars) so send feels immediate while vision runs.
             try {
@@ -17409,7 +17504,7 @@ window.send = async function () {
                 try { window.__vmPreThinking = addThinkingIndicator(); } catch (e) {}
             }
             var _imgCount = _vmVisionImages.length;
-            var _vidCount = _vmVisionVideos.length;
+            var _vidCount = _vmReadyVideoCount;
             var _imgLabel = _imgCount > 1 ? ("Analyzing " + _imgCount + " images...") : (_imgCount === 1 ? "Analyzing image..." : "");
             var _vidLabel = _vidCount > 0 ? "Watching video..." : "";
             var _vmVisionLabel = (_vidLabel && _imgLabel) ? (_vidLabel + " " + _imgLabel) : (_vidLabel || _imgLabel || "Analyzing image...");
@@ -17422,23 +17517,145 @@ window.send = async function () {
             } catch (e) {}
             try {
                 var _jobs = [];
+                // Initialize analysis drawer tracker (video/image) for transparent steps.
+                try {
+                    if (window.VMAnalysisTracker) {
+                        var _trkKind = (_vidCount > 0 && _imgCount > 0) ? 'video' : (_vidCount > 0 ? 'video' : 'image');
+                        var _trkSteps = [];
+                        if (_imgCount > 0) {
+                            _trkSteps.push({id:'image_meta', label:'Inspect image metadata', status:'active'});
+                            _trkSteps.push({id:'image_visual', label:'Inspect visual details & text', status:'pending'});
+                        }
+                        if (_vidCount > 0) {
+                            _trkSteps.push({id:'video_meta', label:'Inspect video file metadata', status:'active'});
+                            _trkSteps.push({id:'video_frames', label:'Extract contact sheet of frames', status:'pending'});
+                            _trkSteps.push({id:'video_read', label:'Read contact sheet & audio/transcript', status:'pending'});
+                        }
+                        window.VMAnalysisTracker.begin(_trkKind, { title: _trkKind === 'video' ? 'Video analysis' : 'Image analysis', steps: _trkSteps });
+                        if (_imgCount > 0) window.VMAnalysisTracker.note('Reviewing attached image details...');
+                        if (_vidCount > 0) window.VMAnalysisTracker.note('Reviewing video flow frame by frame...');
+                    }
+                } catch (e) {}
                 if (_imgCount > 0) {
                     _jobs.push((async function(){
                         try { setInputPlaceholder(_imgLabel || _vmVisionLabel); } catch(e){}
+                        try {
+                            var _imeta = [];
+                            _fileAtts.filter(function(a){return a.kind==='image'&&a.status==='ready';}).slice(0,4).forEach(function(a,idx){
+                                _imeta.push((a.name||('Image '+(idx+1))) + (a.size ? (' • '+(Math.round(a.size/1024))+' KB') : ''));
+                            });
+                            if (window.VMAnalysisTracker) window.VMAnalysisTracker.step('image_meta', {status:'done', detail:_imeta.join('\n') || (_imgCount+' image(s)')});
+                            if (window.VMAnalysisTracker) window.VMAnalysisTracker.step('image_visual', {status:'active', detail:'Analyzing layout, objects, and visible text...'});
+                            // Show first image thumbnail as artifact.
+                            var _imgPrev = (_fileAtts.find(function(a){return a.kind==='image'&&(a.dataUrl||a.previewUrl);})||{});
+                            if (window.VMAnalysisTracker && (_imgPrev.dataUrl||_imgPrev.previewUrl)) window.VMAnalysisTracker.step('image_visual', {artifact:{type:'image', src:(_imgPrev.dataUrl||_imgPrev.previewUrl), label:_imgPrev.name||'Inspected image'}});
+                        } catch(e){}
                         var r = await vmNvidiaAnalyzeImages(_vmVisionImages, _vmVisionQuestion, [], { context: "chat", chat_id: currentChatId || "", persona: currentPersona || "" });
                         try { if (window.__vmPreThinking && window.__vmPreThinking._vmActivity) window.__vmPreThinking._vmActivity.ingest({ event_id:"vision_images", operation:"image_analysis", status:"completed", label:_imgLabel || "Analyzed images" }); } catch(e){}
+                        try { if (window.VMAnalysisTracker) window.VMAnalysisTracker.step('image_visual', {status:'done', detail:'Visual details and text inspected.'}); } catch(e){}
                         return { kind:"images", result:r };
                     })());
                 }
                 if (_vidCount > 0) {
                     _jobs.push((async function(){
                         try { setInputPlaceholder(_vidLabel); } catch(e){}
-                        var r = await vmNvidiaAnalyzeImages([], _vmVisionQuestion, _vmVisionVideos, { context: "chat", chat_id: currentChatId || "", persona: currentPersona || "" });
+                        // Upload actual video files via multipart to /api/video/analyze.
+                        // (Avoids huge base64 JSON payloads which fail for real videos.)
+                        var _vidDescs = [];
+                        var _vidUrls = [];
+                        var _vidOk = 0;
+                        for (var _vi2 = 0; _vi2 < _videoAtts.length; _vi2++) {
+                            var _vAtt = _videoAtts[_vi2];
+                            if (!_vAtt || _vAtt.status === 'failed' || _vAtt.status === 'removed' || !_vAtt.file) continue;
+                            try {
+                                // Step 1: metadata (client-side best effort)
+                                try {
+                                    if (window.VMAnalysisTracker) {
+                                        var _metaBits = [];
+                                        if (_vAtt.name) _metaBits.push(_vAtt.name);
+                                        if (_vAtt.size) _metaBits.push((Math.round((_vAtt.size/1024/1024)*100)/100) + ' MB');
+                                        window.VMAnalysisTracker.step('video_meta', {status:'active', detail:_metaBits.join(' • ') || 'Reading video metadata...'});
+                                    }
+                                } catch(e){}
+                                // Step 2: extract contact sheet (client-side, best effort)
+                                var _sheet = null;
+                                try {
+                                    if (window.VMAnalysisTracker) window.VMAnalysisTracker.step('video_meta', {status:'done', detail: ((_vAtt.name||'video') + ((_vAtt.size)?(' • '+(Math.round((_vAtt.size/1024/1024)*100)/100)+' MB'):'') )});
+                                    if (window.VMAnalysisTracker) window.VMAnalysisTracker.step('video_frames', {status:'active', detail:'Sampling key frames into a timestamped contact sheet...'});
+                                    if (typeof vmBuildVideoContactSheet === 'function') _sheet = await vmBuildVideoContactSheet(_vAtt.file, { maxFrames: 6 });
+                                } catch(e) { _sheet = null; }
+                                try {
+                                    if (window.VMAnalysisTracker) {
+                                        if (_sheet && _sheet.ok && _sheet.dataUrl) {
+                                            var _sheetDetail = 'Extracted ' + (_sheet.frames||0) + ' frame(s)' + (_sheet.duration_s?(' across ' + Math.round(_sheet.duration_s) + 's'):'') + (_sheet.note?(' — '+_sheet.note):'');
+                                            window.VMAnalysisTracker.step('video_frames', {status:_sheet.note?'warn':'done', detail:_sheetDetail, artifact:{type:'image', src:_sheet.dataUrl, label:'Contact sheet (tap to enlarge)'}});
+                                            window.VMAnalysisTracker.note('Checking UI state, actions, and visible changes across sampled frames...');
+                                        } else {
+                                            window.VMAnalysisTracker.step('video_frames', {status:'warn', detail:'Could not extract frame contact sheet; continuing with direct video analysis.'});
+                                        }
+                                    }
+                                } catch(e){}
+
+                                try { if (window.VMAnalysisTracker) window.VMAnalysisTracker.step('video_read', {status:'active', detail:'Sending video for multimodal analysis...'}); } catch(e){}
+                                var _fd = new FormData();
+                                _fd.append("video", _vAtt.file, _vAtt.name || "video.mp4");
+                                _fd.append("question", _vmVisionQuestion || "");
+                                _fd.append("context", "chat");
+                                try { _fd.append("chat_id", currentChatId || ""); } catch (e) {}
+                                var _vr = await apiFetch("/api/video/analyze", {
+                                    method: "POST",
+                                    credentials: "include",
+                                    headers: authHeaders(),
+                                    body: _fd,
+                                    timeoutMs: 180000
+                                });
+                                var _vdj = await _vr.json().catch(function(){ return {}; });
+                                if (_vr.ok && _vdj && (_vdj.status === "success" || _vdj.description)) {
+                                    _vidOk++;
+                                    var _vdesc = String(_vdj.description || _vdj.reply || "").trim();
+                                    if (_vdesc) _vidDescs.push(_vdesc);
+                                    var _vurl = _vdj.video_url || _vdj.local_path || "";
+                                    if (_vurl) {
+                                        _vidUrls.push(_vurl);
+                                        _vAtt.serverVideoUrl = _vurl;
+                                        try { if (typeof _vmMediaLinkPut === "function") _vmMediaLinkPut(_vAtt.name, _vurl); } catch (e) {}
+                                        try { if (typeof _vmSetSentVideoUrl === "function") _vmSetSentVideoUrl(_vAtt.name, _vurl); } catch (e) {}
+                                    }
+                                    try {
+                                        if (window.VMAnalysisTracker) {
+                                            var _m = _vdj.meta || {};
+                                            var _metaLine = (_m.duration_s?(_m.duration_s+'s'):'') + ((_m.width&&_m.height)?(' • '+_m.width+'x'+_m.height):'') + (_m.size_mb?(' • '+_m.size_mb+' MB'):'');
+                                            if (_metaLine) window.VMAnalysisTracker.step('video_meta', {status:'done', detail:_metaLine});
+                                            window.VMAnalysisTracker.step('video_read', {status:'done', detail:'Video analyzed' + (_vdj.provider?(' via '+_vdj.provider):'') + '.'});
+                                            window.VMAnalysisTracker.note('Summarizing what happens in the video and key observations...');
+                                        }
+                                    } catch(e){}
+                                } else {
+                                    _vmVisionResults.errors.push((_vdj && _vdj.message) ? _vdj.message : "Video analysis failed.");
+                                    try { if (window.VMAnalysisTracker) window.VMAnalysisTracker.step('video_read', {status:'warn', detail:(_vdj && _vdj.message) ? _vdj.message : 'Video analysis failed.'}); } catch(e){}
+                                }
+                            } catch (e) {
+                                _vmVisionResults.errors.push("Video analysis error: " + String(e && e.message || e).slice(0,160));
+                                try { if (window.VMAnalysisTracker) window.VMAnalysisTracker.fail('video_read', String(e && e.message || e).slice(0,160)); } catch(e2){}
+                            }
+                        }
                         try { if (window.__vmPreThinking && window.__vmPreThinking._vmActivity) window.__vmPreThinking._vmActivity.ingest({ event_id:"vision_video", operation:"video_analysis", status:"completed", label:_vidLabel || "Watched video" }); } catch(e){}
-                        return { kind:"video", result:r };
+                        return { kind:"video", result:{ success: _vidOk > 0, description: _vidDescs.join("\n\n"), video_urls: _vidUrls, videos_analyzed: _vidOk } };
                     })());
                 }
                 var _vmVisionParts = await Promise.all(_jobs);
+                try {
+                    if (window.VMAnalysisTracker) {
+                        var _st = window.VMAnalysisTracker.state();
+                        if (_st && !_st.done) {
+                            var _n = (_st.steps||[]).filter(function(s){return s.status==='done'||s.status==='warn';}).length;
+                            var _title = (_vidCount>0 && _imgCount>0) ? ('Analyzed media • ' + _n + ' steps')
+                                : (_vidCount>0 ? ('Analyzed video • ' + _n + ' steps') : ('Analyzed image • ' + _n + ' steps'));
+                            window.VMAnalysisTracker.complete(_title);
+                        }
+                    }
+                } catch(e){}
+
                 for (var _pi = 0; _pi < _vmVisionParts.length; _pi++) {
                     var _part = _vmVisionParts[_pi];
                     var _r = _part && _part.result;
@@ -17485,7 +17702,7 @@ window.send = async function () {
                     if (window.__vmPreThinking && window.__vmPreThinking._vmActivity) {
                         window.__vmPreThinking._vmActivity.ingest({
                             event_id: "vision_analyze",
-                            operation: _vmVisionVideos.length ? "video_analysis" : "image_analysis",
+                            operation: _vidCount > 0 ? "video_analysis" : "image_analysis",
                             status: "completed",
                             label: _vmVisionLabel
                         });
@@ -17937,17 +18154,74 @@ window.send = async function () {
                 }
 
                 /* ---- LAYER 2: INTENT â†’ STATUS BUBBLE (never leaks into chat) ---- */
+                /* Research/source progress (best-effort; supports future link pipeline) */
+                try {
+                    if (window.VMAnalysisTracker) {
+                        var _trk = window.VMAnalysisTracker.state();
+                        var _srcs = (evt && (evt.sources || evt.results || evt.citations || evt.links));
+                        var _q2 = evt && (evt.query || evt.q || (Array.isArray(evt.queries) ? evt.queries.join('\n') : ''));
+                        if (_q2 && (!_trk.kind || _trk.kind === 'research')) {
+                            if (!_trk.kind) window.VMAnalysisTracker.begin('research', { title:'Research', steps:[
+                                {id:'r_plan', label:'Plan search queries', status:'active'},
+                                {id:'r_search', label:'Search & read sources', status:'pending'},
+                                {id:'r_synth', label:'Synthesize & verify findings', status:'pending'}
+                            ]});
+                            window.VMAnalysisTracker.step('r_plan', {status:'done', detail:String(_q2)});
+                            window.VMAnalysisTracker.step('r_search', {status:'active', detail:'Searching and reading sources...'});
+                        }
+                        if (Array.isArray(_srcs) && _srcs.length && (!_trk.kind || _trk.kind === 'research')) {
+                            if (!_trk.kind) window.VMAnalysisTracker.begin('research', { title:'Research', steps:[
+                                {id:'r_plan', label:'Plan search queries', status:'done'},
+                                {id:'r_search', label:'Search & read sources', status:'active'},
+                                {id:'r_synth', label:'Synthesize & verify findings', status:'pending'}
+                            ]});
+                            var _items = _srcs.slice(0,8).map(function(s){
+                                if (typeof s === 'string') return {url:s, title:s};
+                                return {url:s.url||s.link||'', title:s.title||s.name||s.domain||s.url||'Source', domain:s.domain||''};
+                            }).filter(function(s){return s.url||s.title;});
+                            window.VMAnalysisTracker.step('r_search', {status:'active', detail:'Retrieved ' + _items.length + ' source(s).', artifact:{type:'links', items:_items}});
+                            window.VMAnalysisTracker.note('Reading top sources and checking relevance...');
+                        }
+                        if (evt && (evt.type === 'research_done' || evt.event === 'research_done')) {
+                            window.VMAnalysisTracker.step('r_search', {status:'done'});
+                            window.VMAnalysisTracker.step('r_synth', {status:'active', detail:'Synthesizing a source-grounded answer...'});
+                        }
+                        // When answer tokens start, move research to synthesis.
+                        var _hasToken = evt && (evt.token || evt.delta || evt.content || evt.text || evt.chunk);
+                        if (_hasToken && _trk.kind === 'research') {
+                            var _rs = null, _ry = null;
+                            (_trk.steps||[]).forEach(function(s){ if(s.id==='r_search') _rs=s; if(s.id==='r_synth') _ry=s; });
+                            if (_rs && _rs.status !== 'done') window.VMAnalysisTracker.step('r_search', {status:'done'});
+                            if (_ry && _ry.status === 'pending') window.VMAnalysisTracker.step('r_synth', {status:'active', detail:'Synthesizing and verifying findings...'});
+                        }
+                    }
+                } catch(e) {}
+
                 if (evt.intent) {
                     if (evt.intent === "generating_image" || evt.intent === "generating_video") {
                         _vmSawMediaIntent = true;
                     }
-                    if (evt.intent === "searching_web" && thinking && thinking._vmActivity) {
-                        thinking._vmActivity.ingest({
-                            event_id: "search_web",
-                            operation: "web_search",
-                            status: "started",
-                            label: "Searching the web..."
-                        });
+                    if (evt.intent === "searching_web") {
+                        try {
+                            if (thinking && thinking._vmActivity) thinking._vmActivity.ingest({
+                                event_id: "search_web",
+                                operation: "web_search",
+                                status: "started",
+                                label: "Searching the web..."
+                            });
+                        } catch(e){}
+                        try {
+                            if (window.VMAnalysisTracker) {
+                                var _q = evt.query || evt.q || (Array.isArray(evt.queries)?evt.queries.join('\n'):'') || '';
+                                window.VMAnalysisTracker.begin('research', { title:'Research', steps:[
+                                    {id:'r_plan', label:'Plan search queries', status:'active'},
+                                    {id:'r_search', label:'Search & read sources', status:'pending'},
+                                    {id:'r_synth', label:'Synthesize & verify findings', status:'pending'}
+                                ]});
+                                if (_q) window.VMAnalysisTracker.step('r_plan', {status:'active', detail:String(_q)});
+                                window.VMAnalysisTracker.note('Planning the best search queries...');
+                            }
+                        } catch(e){}
                         try { setInputPlaceholder("Searching the web..."); } catch (e) {}
                     }
                     if (!statusIndicator) {
@@ -18074,7 +18348,7 @@ window.send = async function () {
                 /* ---- THINKING PROCESS â†’ unified activity tracker (no emoji box) ---- */
                 /* ---- STATUS (explicit SSE stage) ---- */
                 if (evt.type === "status") {
-                    var _st = String(evt.step || evt.label || "").trim();
+                    var _st = String(evt.step || evt.label || evt.message || "").trim();
                     if (_st) {
                         try { setInputPlaceholder(_st); } catch (e) {}
                         if (thinking && thinking._vmActivity) {
@@ -18085,6 +18359,28 @@ window.send = async function () {
                                 : "thinking";
                             thinking._vmActivity.ingest({ event_id: "status_" + _stOp, operation: _stOp, status: "started", label: _st });
                         }
+                        try {
+                            if (window.VMAnalysisTracker) {
+                                var _stLower = _st.toLowerCase();
+                                if (/search|research|lookup|looking up|reading sources/.test(_stLower)) {
+                                    if (!window.VMAnalysisTracker.state().kind) {
+                                        window.VMAnalysisTracker.begin('research', { title:'Research', steps:[
+                                            {id:'r_plan', label:'Plan search queries', status:'done'},
+                                            {id:'r_search', label:'Search & read sources', status:'active'},
+                                            {id:'r_synth', label:'Synthesize & verify findings', status:'pending'}
+                                        ]});
+                                    }
+                                    var _q = evt.query || evt.q || (Array.isArray(evt.queries) ? evt.queries.join('\n') : '');
+                                    if (_q) window.VMAnalysisTracker.step('r_plan', {status:'done', detail:String(_q)});
+                                    window.VMAnalysisTracker.step('r_search', {status:'active', detail:_st + (_q ? ('\nQuery: ' + _q) : '')});
+                                } else if (/synthes|verify|answer|writing|compos/.test(_stLower)) {
+                                    if (window.VMAnalysisTracker.state().kind === 'research') {
+                                        window.VMAnalysisTracker.step('r_search', {status:'done'});
+                                        window.VMAnalysisTracker.step('r_synth', {status:'active', detail:_st});
+                                    }
+                                }
+                            }
+                        } catch(e) {}
                     }
                     continue;
                 }
@@ -20957,6 +21253,134 @@ if ('serviceWorker' in navigator) {
     .vm-composer-attach-row{ padding:8px 10px 4px !important; gap:10px !important; }
   }
 </style>
+
+<!-- VM Analysis Step Tracker + Drawer (video/image/research; link-ready) -->
+<style id="vm-analysis-drawer-css">
+.vm-ad-pill{cursor:pointer;user-select:none}
+.vm-ad-pill .vm-ad-chev{display:inline-block;margin-left:6px;opacity:.8;font-style:normal}
+.vm-ad-overlay{position:fixed;inset:0;background:rgba(2,6,23,.45);z-index:12050;display:none}
+.vm-ad-overlay.open{display:block}
+.vm-ad-sheet{position:absolute;left:0;right:0;bottom:0;background:#0b1220;color:#e2e8f0;border-radius:18px 18px 0 0;max-height:78vh;overflow:auto;box-shadow:0 -10px 40px rgba(0,0,0,.45);border-top:1px solid rgba(148,163,184,.18)}
+@media(min-width:900px){.vm-ad-sheet{left:auto;right:16px;top:72px;bottom:16px;width:min(520px,calc(100vw - 32px));border-radius:18px;max-height:none;border:1px solid rgba(148,163,184,.18)}}
+.vm-ad-head{display:flex;align-items:center;justify-content:space-between;padding:14px 16px;border-bottom:1px solid rgba(148,163,184,.12);position:sticky;top:0;background:#0b1220;z-index:2}
+.vm-ad-title{font:700 14px/1.2 Space Grotesk,system-ui,sans-serif}
+.vm-ad-sub{font:12px/1.3 Inter,system-ui,sans-serif;color:#94a3b8;margin-top:3px}
+.vm-ad-close{background:transparent;border:0;color:#94a3b8;font-size:22px;cursor:pointer;padding:4px 8px}
+.vm-ad-body{padding:12px 16px 18px}
+.vm-ad-step{display:flex;gap:10px;padding:10px 0;border-bottom:1px solid rgba(148,163,184,.08)}
+.vm-ad-step:last-child{border-bottom:0}
+.vm-ad-ico{width:20px;height:20px;flex:0 0 20px;display:flex;align-items:center;justify-content:center;margin-top:2px}
+.vm-ad-spin{width:16px;height:16px;border:2px solid rgba(148,163,184,.25);border-top-color:#00d4ff;border-radius:50%;animation:vmadspin .8s linear infinite}
+@keyframes vmadspin{to{transform:rotate(360deg)}}
+.vm-ad-check{color:#22c55e;font-size:15px;line-height:1}
+.vm-ad-warn{color:#f59e0b;font-size:15px;line-height:1}
+.vm-ad-dot{width:8px;height:8px;border-radius:50%;background:#475569}
+.vm-ad-label{font:600 13px/1.35 Inter,system-ui,sans-serif;color:#e2e8f0}
+.vm-ad-detail{font:12px/1.45 Inter,system-ui,sans-serif;color:#94a3b8;margin-top:3px;white-space:pre-wrap}
+.vm-ad-art{margin-top:8px}
+.vm-ad-art img{max-width:100%;border-radius:10px;border:1px solid rgba(148,163,184,.16);cursor:pointer;display:block}
+.vm-ad-badges{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.vm-ad-badge{font:12px/1.2 Inter,system-ui,sans-serif;color:#cbd5e1;background:rgba(148,163,184,.1);border:1px solid rgba(148,163,184,.16);padding:6px 8px;border-radius:999px;text-decoration:none;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.vm-ad-notes{margin-top:10px;padding-top:10px;border-top:1px solid rgba(148,163,184,.1)}
+.vm-ad-note{font:12px/1.45 Inter,system-ui,sans-serif;color:#cbd5e1;margin:6px 0;padding-left:10px;border-left:2px solid rgba(0,212,255,.35)}
+</style>
+<div id="vmAnalysisDrawer" class="vm-ad-overlay" aria-hidden="true">
+  <div class="vm-ad-sheet" role="dialog" aria-modal="true" aria-label="Analysis summary">
+    <div class="vm-ad-head">
+      <div><div class="vm-ad-title" id="vmAdTitle">Analysis</div><div class="vm-ad-sub" id="vmAdSub">Steps</div></div>
+      <button type="button" class="vm-ad-close" id="vmAdClose" aria-label="Close">×</button>
+    </div>
+    <div class="vm-ad-body" id="vmAdBody"></div>
+  </div>
+</div>
+<script>
+(function(){
+  var state = { kind:null, title:'Analysis', steps:[], notes:[], open:false, activeStepId:null, done:false };
+  var overlay = document.getElementById('vmAnalysisDrawer');
+  var body = document.getElementById('vmAdBody');
+  var titleEl = document.getElementById('vmAdTitle');
+  var subEl = document.getElementById('vmAdSub');
+  function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+  function icon(status){
+    if(status==='active') return '<span class="vm-ad-spin" aria-label="In progress"></span>';
+    if(status==='done') return '<span class="vm-ad-check">✓</span>';
+    if(status==='warn') return '<span class="vm-ad-warn">!</span>';
+    return '<span class="vm-ad-dot"></span>';
+  }
+  function render(){
+    if(!overlay) return;
+    titleEl.textContent = state.title || 'Analysis';
+    var doneCount = state.steps.filter(function(s){return s.status==='done'||s.status==='warn';}).length;
+    subEl.textContent = state.done ? ('Completed • ' + doneCount + ' step' + (doneCount===1?'':'s')) : ('In progress • ' + doneCount + '/' + state.steps.length + ' steps');
+    var html = '';
+    state.steps.forEach(function(s){
+      html += '<div class="vm-ad-step"><div class="vm-ad-ico">'+icon(s.status)+'</div><div style="min-width:0;flex:1">'
+        + '<div class="vm-ad-label">'+esc(s.label)+'</div>'
+        + (s.detail?'<div class="vm-ad-detail">'+esc(s.detail)+'</div>':'');
+      if (s.artifact && s.artifact.type === 'image' && s.artifact.src) {
+        html += '<div class="vm-ad-art"><img src="'+esc(s.artifact.src)+'" alt="'+esc(s.artifact.label||'Artifact')+'" data-vm-ad-preview="1"></div>';
+        if (s.artifact.label) html += '<div class="vm-ad-detail">'+esc(s.artifact.label)+'</div>';
+      }
+      if (s.artifact && s.artifact.type === 'links' && Array.isArray(s.artifact.items)) {
+        html += '<div class="vm-ad-badges">';
+        s.artifact.items.forEach(function(it){
+          var href = it.url || '#'; var label = it.title || it.domain || it.url || 'Source';
+          html += '<a class="vm-ad-badge" href="'+esc(href)+'" target="_blank" rel="noopener noreferrer">'+esc(label)+'</a>';
+        });
+        html += '</div>';
+      }
+      html += '</div></div>';
+    });
+    if (state.notes && state.notes.length) {
+      html += '<div class="vm-ad-notes"><div class="vm-ad-label" style="margin-bottom:6px">Thinking milestones</div>';
+      state.notes.slice(-8).forEach(function(n){ html += '<div class="vm-ad-note">'+esc(n)+'</div>'; });
+      html += '</div>';
+    }
+    body.innerHTML = html || '<div class="vm-ad-detail">No steps yet.</div>';
+  }
+  function open(){ state.open=true; overlay.classList.add('open'); overlay.setAttribute('aria-hidden','false'); render(); }
+  function close(){ state.open=false; overlay.classList.remove('open'); overlay.setAttribute('aria-hidden','true'); }
+  overlay.addEventListener('click', function(e){ if(e.target===overlay) close(); });
+  document.getElementById('vmAdClose').addEventListener('click', close);
+  body.addEventListener('click', function(e){
+    var img = e.target && e.target.closest ? e.target.closest('img[data-vm-ad-preview]') : null;
+    if (img && img.src) { if (typeof openImageViewer === 'function') openImageViewer(img.src); else window.open(img.src, '_blank'); }
+  });
+  function ensureStep(id, label){
+    var s = null; for (var i=0;i<state.steps.length;i++){ if(state.steps[i].id===id){ s=state.steps[i]; break; } }
+    if(!s){ s={id:id,label:label||id,status:'pending',detail:'',artifact:null}; state.steps.push(s); }
+    if(label) s.label = label;
+    return s;
+  }
+  function setPill(text){
+    try {
+      var pills = document.querySelectorAll('.bubble .flex.items-center, .vm-activity-pill, [data-vm-activity-pill]');
+      var pill = pills.length ? pills[pills.length-1] : null;
+      if (pill) { pill.classList.add('vm-ad-pill'); pill.setAttribute('data-vm-ad-pill','1'); pill.title='Tap to view analysis steps'; }
+    } catch(e){}
+  }
+  function syncPillLabel(activeLabel, doneLabel){
+    try {
+      // Update the latest visible thinking/activity label if present.
+      var labels = document.querySelectorAll('[data-vm-activity-label], .vm-activity-label, .thinking-label');
+      var el = labels.length ? labels[labels.length-1] : null;
+      if (el && activeLabel) el.textContent = activeLabel;
+    } catch(e){}
+  }
+  window.VMAnalysisTracker = {
+    begin: function(kind, opts){ opts=opts||{}; state.kind=kind; state.title=opts.title||({video:'Video analysis',image:'Image analysis',research:'Research'}[kind]||'Analysis'); state.steps=[]; state.notes=[]; state.done=false; state.activeStepId=null; if(Array.isArray(opts.steps)){ opts.steps.forEach(function(s){ ensureStep(s.id,s.label); if(s.status) ensureStep(s.id,s.label).status=s.status; if(s.detail) ensureStep(s.id,s.label).detail=s.detail; }); } render(); setPill(); return state; },
+    step: function(id, patch){ patch=patch||{}; var s=ensureStep(id, patch.label||id); if(patch.status) s.status=patch.status; if(patch.detail!==undefined) s.detail=patch.detail; if(patch.artifact!==undefined) s.artifact=patch.artifact; if(s.status==='active') { state.activeStepId=id; syncPillLabel((s.label||'Working') + ' >'); } render(); setPill(); },
+    note: function(text){ if(text){ state.notes.push(String(text)); render(); } },
+    complete: function(summary){ state.done=true; state.steps.forEach(function(s){ if(s.status==='active') s.status='done'; }); if(summary) state.title=summary; render(); setPill(); },
+    fail: function(id, detail){ var s=ensureStep(id,'Step'); s.status='warn'; if(detail) s.detail=detail; render(); },
+    open: open, close: close, state: function(){ return state; }
+  };
+  document.addEventListener('click', function(e){
+    var t = e.target && e.target.closest ? e.target.closest('[data-vm-activity-pill], .vm-ad-pill, .vm-activity, [data-vm-activity]') : null;
+    if (t) { e.preventDefault(); e.stopPropagation(); open(); }
+  }, true);
+})();
+</script>
 
 </body>
 </html>

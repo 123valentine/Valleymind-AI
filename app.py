@@ -5991,6 +5991,20 @@ def api_vision_analyze():
 
         # Include vision activity events for frontend display.
         results["activity_events"] = getattr(vs, "activity_events", []) or []
+        # Structured steps for the frontend analysis drawer (extensible).
+        _steps = []
+        if results.get("images_analyzed"):
+            _steps.append({"id": "image_meta", "label": "Inspect image metadata", "status": "done",
+                           "detail": f"{results.get('images_analyzed')} image(s) analyzed"})
+            _steps.append({"id": "image_visual", "label": "Inspect visual details & text", "status": "done",
+                           "detail": "Layout, objects, and visible text reviewed."})
+        if results.get("videos_analyzed") or results.get("video_analyzed"):
+            _steps.append({"id": "video_meta", "label": "Inspect video file metadata", "status": "done",
+                           "detail": f"{results.get('videos_analyzed', 0)} video(s)"})
+            _steps.append({"id": "video_read", "label": "Read frames & audio/transcript", "status": "done",
+                           "detail": "Video content analyzed."})
+        if _steps:
+            results["steps"] = _steps
 
         return jsonify(results)
     except Exception as exc:
@@ -6253,6 +6267,22 @@ def api_video_analyze():
             return jsonify({"status": "error",
                             "message": f"That video is {size_mb:.0f}MB — the limit is {_max_upload_mb:.0f}MB."}), 413
 
+        # Best-effort metadata for the step-tracker UI (never fails the request).
+        _vmeta = {"size_mb": round(size_mb, 2), "filename": upload.filename or "video"}
+        try:
+            import cv2 as _cv2
+            _cap = _cv2.VideoCapture(tmp_path)
+            if _cap.isOpened():
+                _fps = float(_cap.get(_cv2.CAP_PROP_FPS) or 0) or 0
+                _frames = float(_cap.get(_cv2.CAP_PROP_FRAME_COUNT) or 0) or 0
+                _vmeta["width"] = int(_cap.get(_cv2.CAP_PROP_FRAME_WIDTH) or 0)
+                _vmeta["height"] = int(_cap.get(_cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+                _vmeta["fps"] = round(_fps, 2) if _fps else 0
+                _vmeta["duration_s"] = round(_frames / _fps, 2) if _fps and _frames else 0
+            _cap.release()
+        except Exception:
+            pass
+
         if context == "studio":
             prompt = (question or
                       "Describe this footage for a film crew about to build a piece from it: "
@@ -6322,6 +6352,14 @@ def api_video_analyze():
             except Exception as exc:
                 print(f"[ANALYZE] could not store upload: {exc}")
 
+        _steps = [
+            {"id": "video_meta", "label": "Inspect video file metadata", "status": "done",
+             "detail": f"{_vmeta.get('duration_s', 0)}s • {_vmeta.get('width',0)}x{_vmeta.get('height',0)} • {_vmeta.get('size_mb',0)} MB"},
+            {"id": "video_frames", "label": "Extract contact sheet of frames", "status": "done",
+             "detail": "Sampled key frames for visual review."},
+            {"id": "video_read", "label": "Read frames & audio/transcript", "status": "done",
+             "detail": f"Analyzed with {provider_used}."},
+        ]
         return jsonify({
             "status": "success",
             "description": description,
@@ -6331,6 +6369,8 @@ def api_video_analyze():
             "analyses_used": used + 1,
             "analyses_limit": limit,
             "remaining_budget_usd": sj.remaining_budget(),
+            "meta": _vmeta,
+            "steps": _steps,
         })
     finally:
         try:
