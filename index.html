@@ -10983,7 +10983,7 @@ function removeThinkingIndicator(indicator) {
                 pill.type = 'button';
                 pill.className = 'vm-ad-pill';
                 pill.setAttribute('data-vm-ad-pill', '1');
-                pill.style.cssText = 'display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border-radius:999px;border:1px solid rgba(148,163,184,.18);background:rgba(15,23,42,.55);color:#cbd5e1;font:600 12px/1 Inter,system-ui,sans-serif;cursor:pointer;margin:2px 0 6px 0;';
+                pill.style.cssText = 'display:inline-flex;align-items:center;gap:8px;padding:2px 0;border-radius:0;border:none;outline:none;background:transparent;color:#94a3b8;font:600 12px/1 Inter,system-ui,sans-serif;cursor:pointer;margin:2px 0 6px 0;';
                 var _doneN = _st2.steps.filter(function(s){return s.status==='done'||s.status==='warn';}).length;
                 var _label = (_st2.kind==='research') ? (pill.textContent='', (function(){ var sc=0; (_st2.steps||[]).forEach(function(s){ if(s&&s.artifact&&s.artifact.type==='links'&&Array.isArray(s.artifact.items)) sc=Math.max(sc,s.artifact.items.length); }); return sc?('Researched • '+sc+' sources >'):('Researched • '+_doneN+' steps >'); })())
                     : ((_st2.kind==='video'?'Analyzed video':_st2.kind==='image'?'Analyzed image':'Analyzed') + ' • ' + _doneN + ' steps >');
@@ -11218,6 +11218,17 @@ function VMSetLiveAssistantText(bubble, text) {
 /* Finalize an SSE reply in place. The completion event is authoritative: it
    REPLACES the partial stream text, never appends a second assistant wrapper.
    Calling it again with the same text is harmless (idempotent). */
+function _vmEscHtml(s) {
+    return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+function _vmFindFrameByTs(frames, ts) {
+    if (!frames || !Array.isArray(frames)) return null;
+    for (var i = 0; i < frames.length; i++) {
+        if (frames[i] && frames[i].timestamp === ts) return frames[i];
+    }
+    return null;
+}
 function VMFinalizeStreamedAssistant(wrapper, text) {
     if (!wrapper) return null;
     var bubble = wrapper.querySelector ? wrapper.querySelector(".bubble") : null;
@@ -11226,9 +11237,36 @@ function VMFinalizeStreamedAssistant(wrapper, text) {
         bubble.className = "bubble";
         wrapper.insertBefore(bubble, wrapper.firstChild);
     }
+    var finalHtml = String(text == null ? "" : text);
+    // Inject compact frame thumbnails next to timestamped video breakdown sections.
+    var _frs = window._vmLastVideoFrames;
+    if (_frs && Array.isArray(_frs) && _frs.length) {
+        var tsRe = /^(\d{1,2}:\d{2})\s*[–-]\s*(\d{1,2}:\d{2})/;
+        var lines = finalHtml.split("\n");
+        var out = [];
+        for (var li = 0; li < lines.length; li++) {
+            var line = lines[li];
+            var m = line.match(tsRe);
+            if (m) {
+                var f = _vmFindFrameByTs(_frs, m[1]);
+                if (f && f.url) {
+                    out.push('<div style="display:flex;align-items:flex-start;gap:10px;margin:12px 0 8px 0;">');
+                    out.push('<img src="'+_vmEscHtml(f.url)+'" style="width:84px;height:54px;border-radius:8px;object-fit:cover;border:1px solid rgba(148,163,184,.16);flex:0 0 auto;background:#0f172a;" alt="'+_vmEscHtml(m[1])+'">');
+                    out.push('<span style="font:600 10px/1.2 Inter,system-ui,sans-serif;color:#94a3b8;background:rgba(15,23,42,.8);padding:2px 6px;border-radius:4px;white-space:nowrap;flex:0 0 auto;margin-top:2px;">'+_vmEscHtml(m[1])+'</span>');
+                    out.push('<div style="min-width:0;flex:1">'+_vmEscHtml(line)+'</div>');
+                    out.push('</div>');
+                } else {
+                    out.push(_vmEscHtml(line));
+                }
+            } else {
+                out.push(_vmEscHtml(line));
+            }
+        }
+        finalHtml = out.join("\n");
+    }
     var span = document.createElement("span");
     span.className = "vm-stream-text";
-    span.textContent = String(text == null ? "" : text);
+    span.innerHTML = finalHtml;
     bubble.textContent = "";
     bubble.appendChild(span);
     if (wrapper.dataset) wrapper.dataset.vmFinalized = "1";
@@ -17661,23 +17699,11 @@ window.send = async function () {
                                         window.VMAnalysisTracker.step('video_meta', {status:'active', detail:_metaBits.join(' • ') || 'Reading video metadata...'});
                                     }
                                 } catch(e){}
-                                // Step 2: extract contact sheet (client-side, best effort)
-                                var _sheet = null;
+                                // Step 2: frame thumbnails come from /api/video/analyze (backend).
+                                // Client-side contact-sheet extraction removed; backend returns compact per-timestamp frames.
                                 try {
                                     if (window.VMAnalysisTracker) window.VMAnalysisTracker.step('video_meta', {status:'done', detail: ((_vAtt.name||'video') + ((_vAtt.size)?(' • '+(Math.round((_vAtt.size/1024/1024)*100)/100)+' MB'):'') )});
-                                    if (window.VMAnalysisTracker) window.VMAnalysisTracker.step('video_frames', {status:'active', detail:'Sampling key frames into a timestamped contact sheet...'});
-                                    if (typeof vmBuildVideoContactSheet === 'function') _sheet = await vmBuildVideoContactSheet(_vAtt.file, { maxFrames: 6 });
-                                } catch(e) { _sheet = null; }
-                                try {
-                                    if (window.VMAnalysisTracker) {
-                                        if (_sheet && _sheet.ok && _sheet.dataUrl) {
-                                            var _sheetDetail = 'Extracted ' + (_sheet.frames||0) + ' frame(s)' + (_sheet.duration_s?(' across ' + Math.round(_sheet.duration_s) + 's'):'') + (_sheet.note?(' — '+_sheet.note):'');
-                                            window.VMAnalysisTracker.step('video_frames', {status:_sheet.note?'warn':'done', detail:_sheetDetail, artifact:{type:'image', src:_sheet.dataUrl, label:'Contact sheet (tap to enlarge)'}});
-                                            window.VMAnalysisTracker.note('Checking UI state, actions, and visible changes across sampled frames...');
-                                        } else {
-                                            window.VMAnalysisTracker.step('video_frames', {status:'warn', detail:'Could not extract frame contact sheet; continuing with direct video analysis.'});
-                                        }
-                                    }
+                                    if (window.VMAnalysisTracker) window.VMAnalysisTracker.step('video_frames', {status:'active', detail:'Waiting for sampled frame thumbnails...'});
                                 } catch(e){}
 
                                 try { if (window.VMAnalysisTracker) window.VMAnalysisTracker.step('video_read', {status:'active', detail:'Sending video for multimodal analysis...'}); } catch(e){}
@@ -17712,12 +17738,26 @@ window.send = async function () {
                                             if (_metaLine) window.VMAnalysisTracker.step('video_meta', {status:'done', detail:_metaLine});
                                             window.VMAnalysisTracker.step('video_read', {status:'done', detail:'Video analyzed' + (_vdj.provider?(' via '+_vdj.provider):'') + '.'});
                                             window.VMAnalysisTracker.note('Summarizing what happens in the video and key observations...');
-                                            // Always surface the backend contact sheet (tappable) in the drawer.
+                                            // Surface compact per-timestamp frame thumbnails (tappable) in the drawer.
                                             try {
                                                 if (window.VMAnalysisTracker) {
-                                                    var _cs = _vdj.contact_sheet_url || _vdj.contact_sheet_uri || '';
-                                                    if (_cs) {
-                                                        window.VMAnalysisTracker.step('video_frames', {status:'done', artifact:{type:'image', src:_cs, label:'Contact sheet (tap to enlarge)'}});
+                                                    var _frs = Array.isArray(_vdj.frames) ? _vdj.frames : [];
+                                                    if (_frs.length) {
+                                                        // Store frames on the attachment for later chat breakdown pairing.
+                                                        try { _vAtt.videoFrames = _frs; } catch (e) {}
+                                                        try { window._vmLastVideoFrames = _frs; } catch (e) {}
+                                                        var _thumbHtml = '<div style="display:flex;gap:6px;overflow-x:auto;padding:2px 0;margin-top:4px;">';
+                                                        _frs.forEach(function(f){
+                                                            _thumbHtml += '<div style="flex:0 0 auto;display:flex;flex-direction:column;align-items:center;">';
+                                                            _thumbHtml += '<img src="'+String(f.url||'')+'" style="width:72px;height:48px;border-radius:8px;object-fit:cover;border:1px solid rgba(148,163,184,.16);cursor:pointer;background:#0f172a;" data-vm-thumb="1" data-vm-thumb-src="'+String(f.url||'')+'" data-vm-thumb-ts="'+String(f.timestamp||'')+'">';
+                                                            _thumbHtml += '<span style="font:600 10px/1 Inter,system-ui,sans-serif;color:#94a3b8;margin-top:2px;white-space:nowrap;">'+String(f.timestamp||'')+'</span>';
+                                                            _thumbHtml += '</div>';
+                                                        });
+                                                        _thumbHtml += '</div>';
+                                                        window.VMAnalysisTracker.step('video_frames', {status:'done', detail: _frs.length + ' sampled frame(s)', artifact:{type:'html', html:_thumbHtml, label:'Frame thumbnails'}});
+                                                        window.VMAnalysisTracker.note('Sampled frames at ' + _frs.map(function(f){return f.timestamp;}).join(', ') + '.');
+                                                    } else {
+                                                        window.VMAnalysisTracker.step('video_frames', {status:'warn', detail:'No frame thumbnails available.'});
                                                     }
                                                 }
                                             } catch(e){}
@@ -21376,6 +21416,11 @@ if ('serviceWorker' in navigator) {
 .vm-ad-detail{font:12px/1.45 Inter,system-ui,sans-serif;color:#94a3b8;margin-top:3px;white-space:pre-wrap}
 .vm-ad-art{margin-top:8px}
 .vm-ad-art img{max-width:100%;border-radius:10px;border:1px solid rgba(148,163,184,.16);cursor:pointer;display:block}
+.vm-ad-thumb-strip{display:flex;gap:6px;overflow-x:auto;padding:4px 0;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+.vm-ad-thumb-strip::-webkit-scrollbar{display:none}
+.vm-ad-thumb{flex:0 0 auto;display:flex;flex-direction:column;align-items:center}
+.vm-ad-thumb img{width:72px;height:48px;border-radius:8px;object-fit:cover;border:1px solid rgba(148,163,184,.16);cursor:pointer;background:#0f172a;display:block}
+.vm-ad-thumb span{font:600 10px/1 Inter,system-ui,sans-serif;color:#94a3b8;margin-top:2px;white-space:nowrap}
 .vm-ad-badges{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 .vm-ad-badge{font:12px/1.2 Inter,system-ui,sans-serif;color:#cbd5e1;background:rgba(148,163,184,.1);border:1px solid rgba(148,163,184,.16);padding:6px 8px;border-radius:999px;text-decoration:none;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .vm-ad-notes{margin-top:10px;padding-top:10px;border-top:1px solid rgba(148,163,184,.1)}
@@ -21441,6 +21486,10 @@ if ('serviceWorker' in navigator) {
         });
         html += '</div>';
       }
+      if (s.artifact && s.artifact.type === 'html' && s.artifact.html) {
+        html += '<div class="vm-ad-art">' + s.artifact.html + '</div>';
+        if (s.artifact.label) html += '<div class="vm-ad-detail">'+esc(s.artifact.label)+'</div>';
+      }
       html += '</div></div>';
     });
     if (state.notes && state.notes.length) {
@@ -21456,7 +21505,9 @@ if ('serviceWorker' in navigator) {
   document.getElementById('vmAdClose').addEventListener('click', close);
   body.addEventListener('click', function(e){
     var img = e.target && e.target.closest ? e.target.closest('img[data-vm-ad-preview]') : null;
-    if (img && img.src) { if (typeof openImageViewer === 'function') openImageViewer(img.src); else window.open(img.src, '_blank'); }
+    if (img && img.src) { if (typeof openImageViewer === 'function') openImageViewer(img.src); else window.open(img.src, '_blank'); return; }
+    var thumb = e.target && e.target.closest ? e.target.closest('img[data-vm-thumb]') : null;
+    if (thumb && thumb.dataset && thumb.dataset.vmThumbSrc) { if (typeof openImageViewer === 'function') openImageViewer(thumb.dataset.vmThumbSrc); else window.open(thumb.dataset.vmThumbSrc, '_blank'); }
   });
   function ensureStep(id, label){
     var s = null; for (var i=0;i<state.steps.length;i++){ if(state.steps[i].id===id){ s=state.steps[i]; break; } }

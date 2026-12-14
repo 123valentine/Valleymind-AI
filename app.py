@@ -6300,11 +6300,12 @@ def api_video_analyze():
                 "If audio/transcript is unavailable, say so briefly. Ignore phone status-bar chrome unless asked."
             )
 
-        # Build a real frame contact sheet (source of truth for visual grounding).
+        # Build per-timestamp frame thumbnails (replaces the oversized contact sheet).
         contact_sheet_uri = ""
         contact_sheet_url = ""
         frame_uris = []
         frame_count = 0
+        frame_thumbs = []  # [{url, timestamp, seconds}]
         try:
             import cv2 as _cv2
             import base64 as _b64
@@ -6315,69 +6316,73 @@ def api_video_analyze():
                 dur = (total / fps) if fps and total else float(_vmeta.get("duration_s") or 0)
                 n = 6
                 times = [0.0] if dur <= 0 else [min(dur - 0.05, max(0.0, (dur * i) / max(1, n - 1))) for i in range(n)]
-                cols = 3
-                cell_w, cell_h = 360, 202
-                rows = (len(times) + cols - 1) // cols
-                sheet = None
+                thumb_w = 240
+                sheet_dir = os.path.join(app.static_folder, 'generated', 'video_sheets')
+                os.makedirs(sheet_dir, exist_ok=True)
+                sheet_uid = uuid.uuid4().hex[:10]
                 for idx, t in enumerate(times):
                     cap.set(_cv2.CAP_PROP_POS_MSEC, t * 1000.0)
                     ok, frame = cap.read()
                     if not ok or frame is None:
                         continue
                     frame_count += 1
+                    h, w = frame.shape[:2]
+                    # Build a light data-URI keyframe (up to 4 for the vision prompt).
                     if len(frame_uris) < 4:
                         okj, bufj = _cv2.imencode('.jpg', frame, [int(_cv2.IMWRITE_JPEG_QUALITY), 82])
                         if okj:
                             frame_uris.append('data:image/jpeg;base64,' + _b64.b64encode(bufj.tobytes()).decode('ascii'))
-                    h, w = frame.shape[:2]
-                    scale = max(cell_w / max(1, w), cell_h / max(1, h))
-                    nw, nh = int(w * scale), int(h * scale)
+                    # Save an individual thumbnail JPEG (max width 240px) for the UI strip.
+                    scale = thumb_w / max(1, w)
+                    if scale < 1:
+                        nw, nh = thumb_w, int(h * scale)
+                    else:
+                        nw, nh = w, h
                     resized = _cv2.resize(frame, (nw, nh))
-                    x0 = max(0, (nw - cell_w) // 2); y0 = max(0, (nh - cell_h) // 2)
-                    crop = resized[y0:y0+cell_h, x0:x0+cell_w]
-                    if sheet is None:
-                        import numpy as _np
-                        sheet = _np.zeros((rows * (cell_h + 34), cols * cell_w, 3), dtype=_np.uint8)
-                        sheet[:] = (15, 23, 42)
-                    r = idx // cols; c = idx % cols
-                    y = r * (cell_h + 34); x = c * cell_w
-                    sheet[y:y+cell_h, x:x+cell_w] = crop
-                    mm = int(t // 60); ss = int(t % 60)
-                    label = f"Frame {idx+1}  {mm:02d}:{ss:02d}"
-                    _cv2.rectangle(sheet, (x, y+cell_h), (x+cell_w, y+cell_h+34), (15,23,42), -1)
-                    _cv2.putText(sheet, label, (x+8, y+cell_h+22), _cv2.FONT_HERSHEY_SIMPLEX, 0.55, (226,232,240), 1, _cv2.LINE_AA)
-                cap.release()
-                if sheet is not None:
-                    ok2, buf2 = _cv2.imencode('.jpg', sheet, [int(_cv2.IMWRITE_JPEG_QUALITY), 84])
-                    if ok2:
-                        contact_sheet_uri = 'data:image/jpeg;base64,' + _b64.b64encode(buf2.tobytes()).decode('ascii')
+                    thumb_name = f"frame_{sheet_uid}_{idx}.jpg"
+                    thumb_path = os.path.join(sheet_dir, thumb_name)
+                    ok_t, buf_t = _cv2.imencode('.jpg', resized, [int(_cv2.IMWRITE_JPEG_QUALITY), 84])
+                    thumb_url = ""
+                    if ok_t:
                         try:
-                            sheet_dir = os.path.join(app.static_folder, 'generated', 'video_sheets')
-                            os.makedirs(sheet_dir, exist_ok=True)
-                            sheet_name = f"sheet_{uuid.uuid4().hex[:10]}.jpg"
-                            with open(os.path.join(sheet_dir, sheet_name), 'wb') as sf:
-                                sf.write(buf2.tobytes())
-                            contact_sheet_url = f"/static/generated/video_sheets/{sheet_name}"
+                            with open(thumb_path, 'wb') as tf:
+                                tf.write(buf_t.tobytes())
+                            thumb_url = f"/static/generated/video_sheets/{thumb_name}"
                         except Exception:
-                            pass
+                            thumb_url = ""
+                    mm = int(t // 60); ss = int(t % 60)
+                    ts_label = f"{mm}:{ss:02d}"
+                    frame_thumbs.append({
+                        "url": thumb_url,
+                        "timestamp": ts_label,
+                        "seconds": round(t, 2),
+                    })
+                cap.release()
+                if frame_thumbs:
+                    # Backward compat: contact_sheet_url points at the first frame thumb.
+                    contact_sheet_url = frame_thumbs[0]["url"]
+                    contact_sheet_uri = ""
             else:
                 try: cap.release()
                 except Exception: pass
         except Exception as _sheet_exc:
-            print(f"[ANALYZE] contact sheet extraction failed: {_sheet_exc}")
+            print(f"[ANALYZE] frame thumbnail extraction failed: {_sheet_exc}")
 
         # 1) Vision analysis using actual extracted frames/contact sheet (source of truth).
         provider_used = ""
         description = ""
         tokens = 0
         nvidia_error = ""
-        analysis_images = [contact_sheet_uri] + frame_uris if contact_sheet_uri else list(frame_uris)
+        analysis_images = list(frame_uris)
+        # Exact sampled timestamps so the vision breakdown aligns with the frames.
+        _ts_list = ", ".join(f"{ft['timestamp']}" for ft in frame_thumbs) if frame_thumbs else "0:00"
         frame_prompt = (
             prompt + "\n\n"
-            "You are given sampled frames/contact sheet from the uploaded video. "
+            "You are given sampled keyframes from the uploaded video, each with a timestamp. "
             "Use only what is visible in these frames. "
+            f"Sampled timestamps: {_ts_list}\n"
             "Return:\n"
-            "1) Chronological breakdown by timestamp/range\n"
+            "1) Chronological breakdown by timestamp/range (use the exact timestamps above)\n"
             "2) Key on-screen text/errors/UI states\n"
             "3) What the user is doing and what the app is doing\n"
             "4) Concrete issues/observations and actionable next steps\n"
@@ -6464,6 +6469,7 @@ def api_video_analyze():
             "contact_sheet_url": contact_sheet_url,
             "contact_sheet_uri": contact_sheet_uri,
             "frame_count": frame_count,
+            "frames": frame_thumbs,
         })
     finally:
         try:
