@@ -17059,8 +17059,8 @@ window.send = async function () {
     }
 
     // ── Send tapped while an attachment is still preparing ──
-    // Show immediate feedback in the composer status pill and wait up to 12s
-    // instead of silently ignoring the tap (the old behaviour left Send "dead").
+    // Brief wait for client-side compression/upload (max 4s) so we don't hang.
+    // If it is still finishing, proceed anyway using any available preview/data.
     var _vmIsPendingAtt = function(a){
         return !!a && (a.status === 'preparing' || a.status === 'uploading' ||
                        a.status === 'processing' || a.status === 'retrying');
@@ -17073,7 +17073,7 @@ window.send = async function () {
             _vmPillEl.style.display = 'inline-flex';
         }
         try { setInputPlaceholder('Finishing attachment upload...'); } catch (e) {}
-        var _vmWaitUntil = Date.now() + 12000;
+        var _vmWaitUntil = Date.now() + 4000;
         while (Date.now() < _vmWaitUntil) {
             await new Promise(function(r){ setTimeout(r, 150); });
             if (!(Array.isArray(vmChatAttachments) && vmChatAttachments.some(_vmIsPendingAtt))) break;
@@ -17081,6 +17081,14 @@ window.send = async function () {
         if (_vmPillEl) _vmPillEl.style.display = 'none';
         window._vmUploadWaitActive = false;
         try { setInputPlaceholder('sending'); } catch (e) {}
+        // Refresh snapshots after the wait (statuses may have changed).
+        try {
+            _liveAtts = (typeof vmChatAttachments !== 'undefined' && Array.isArray(vmChatAttachments))
+                ? vmChatAttachments.filter(function(a){return a && a.status !== 'removed';}) : [];
+            _fileAtts = _liveAtts.filter(function(a){return a.kind === 'image' || a.kind === 'document';});
+            _videoAtts = _liveAtts.filter(function(a){return a.kind === 'video';});
+            _audioAtts = _liveAtts.filter(function(a){return a.kind === 'audio';});
+        } catch (e) {}
     }
     var _failedVideoAtt = _videoAtts.find(function(a){return a.status === 'failed';}) || null;
     var _hasVideo = _videoAtts.some(function(a){return a.status !== 'failed';})
@@ -17156,19 +17164,34 @@ window.send = async function () {
     // BEFORE any network await (vision QA, session create). This keeps the
     // composer from freezing for 10+ seconds and never drops the message on
     // mobile. Video thumbnails are built locally (no network) first.
-    // The 12s upload wait above is done. If a card is somehow still pending,
-    // retire only that card so the ready text/media still sends — never block
-    // the turn or leave the Send button unresponsive.
+    // The 4s upload wait above is done. If a card is somehow still pending,
+    // keep it when it already has usable bytes/preview so a media turn still sends.
     var _pendingAtt = _fileAtts.find(function(a){return a.status==='preparing'||a.status==='uploading'||a.status==='processing'||a.status==='retrying';});
     if (_pendingAtt) {
-      _fileAtts.forEach(function(a){
+      for (var _pai = 0; _pai < _fileAtts.length; _pai++) {
+        var a = _fileAtts[_pai];
         if (a.status === 'preparing' || a.status === 'uploading' ||
             a.status === 'processing' || a.status === 'retrying') {
-          a.status = 'removed';
+          var _hasUsable = (a.kind === 'image' && (a.dataUrl || a.previewUrl || a.file))
+            || (a.kind === 'document' && (a.extractedText || a.dataUrl));
+          if (!_hasUsable) { a.status = 'removed'; continue; }
+          // If image compression is still finishing, use raw file data URL now.
+          if (a.kind === 'image' && !a.dataUrl && a.file && typeof _vmReadImageAttachment === 'function') {
+            try { await _vmReadImageAttachment(a); } catch (e) {}
+          }
+          if (a.kind === 'image' && !a.dataUrl && a.previewUrl && /^data:/i.test(a.previewUrl)) a.dataUrl = a.previewUrl;
+          if (a.status !== 'ready') a.status = (a.dataUrl || a.extractedText) ? 'ready' : a.status;
         }
-      });
+      }
       try { _vmSyncLegacyAttachments(); renderComposerChips(); } catch (e) {}
+      _fileAtts = (Array.isArray(vmChatAttachments) ? vmChatAttachments : []).filter(function(a){return a && a.status !== 'removed' && (a.kind === 'image' || a.kind === 'document');});
     }
+    // Also allow still-preparing videos with a file/preview to proceed.
+    _videoAtts.forEach(function(a){
+      if (a && (a.status === 'preparing' || a.status === 'uploading' || a.status === 'processing' || a.status === 'retrying')) {
+        if (a.file || a.previewUrl || a.dataUrl) a.status = 'ready';
+      }
+    });
     var _failedAtt = _fileAtts.find(function(a){return a.status==='failed';});
     if (_failedAtt) {
       var _failedMsg = _failedAtt.kind === 'document'
@@ -17181,8 +17204,8 @@ window.send = async function () {
     }
 
     // Capture display payload before the composer is cleared.
-    var sentImage = _fileAtts.filter(function(a){ return a.kind === 'image' && a.status !== 'failed' && a.dataUrl; })
-        .map(function(a){ return a.dataUrl; });
+    var sentImage = _fileAtts.filter(function(a){ return a.kind === 'image' && a.status !== 'failed' && (a.dataUrl || a.previewUrl); })
+        .map(function(a){ return a.dataUrl || a.previewUrl; });
     if ((!sentImage || !sentImage.length) && typeof pendingImageData !== 'undefined' && pendingImageData && pendingImageData.length) {
         sentImage = pendingImageData.slice();
     }
