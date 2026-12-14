@@ -5503,18 +5503,30 @@ window._userPreferences = {};
 }); })();
 
 document.getElementById('chatImageInput').addEventListener('change', function (event) {
-    var files = event.target.files;
-    if (files && files.length) handleSelectedMediaFiles(files);
-    this.value = "";
+    var inputEl = this;
+    try {
+        var files = Array.prototype.slice.call((event.target && event.target.files) || []);
+        if (files.length) handleSelectedMediaFiles(files);
+    } catch (e) {
+        console.warn("[composer] image pick failed:", e && e.message);
+    } finally {
+        try { inputEl.value = ""; } catch (e) {}
+    }
 });
 
 document.getElementById('chatCameraInput').addEventListener('change', function (event) {
     // Camera/file capture must go through the unified attachment list, otherwise
     // renderComposerChips() -> _vmSyncLegacyAttachments() rebuilds pendingImageData
     // from vmChatAttachments and silently drops the captured photo.
-    var files = event.target.files;
-    if (files && files.length) handleSelectedMediaFiles(files);
-    this.value = ""; // allow re-capturing the same file name
+    var inputEl = this;
+    try {
+        var files = Array.prototype.slice.call((event.target && event.target.files) || []);
+        if (files.length) handleSelectedMediaFiles(files);
+    } catch (e) {
+        console.warn("[composer] camera pick failed:", e && e.message);
+    } finally {
+        try { inputEl.value = ""; } catch (e) {} // allow re-capturing the same file name
+    }
 });
 
 /* â€”â€” Video upload + analysis (Qwen3-VL) â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€” */
@@ -5748,7 +5760,9 @@ function _vmDecodeImageAttachment(att) {
 }
 
 function _vmAddImageAttachment(file) {
-  var att = _vmAddAttachment({kind:'image', name:file.name||'image', size:file.size||0, type:file.type||'', file:file, dataUrl:null, status:'preparing', progress:0, indeterminate:true});
+  var previewUrl = '';
+  try { previewUrl = URL.createObjectURL(file); } catch(e) { previewUrl = ''; }
+  var att = _vmAddAttachment({kind:'image', name:file.name||'image', size:file.size||0, type:file.type||'', file:file, dataUrl:null, previewUrl:previewUrl, status:'preparing', progress:0, indeterminate:true});
   _vmReadImageAttachment(att);
   return att;
 }
@@ -5873,16 +5887,17 @@ function _vmAddVideoAttachment(file) {
   var previewUrl = '';
   try { previewUrl = URL.createObjectURL(file); } catch(e) { previewUrl = ''; }
   var att = _vmAddAttachment({kind:'video', name:file.name||'video', size:file.size||0, type:file.type||'', file:file, previewUrl:previewUrl, dataUrl:null, status:'preparing', progress:0, indeterminate:true});
+  // Valid poster IMMEDIATELY so the tile never flashes a broken <img> while the
+  // real first frame is decoded. Updated in place below; never clears the list.
+  att.poster = _vmVideoPosterPlaceholder();
   _vmPrimeVideoAttachment(att);
-  // Extract a real first-frame JPEG poster immediately so the composer tile and
-  // the sent bubble never render a broken <img> (raw blob video) or blank box.
   try {
     _vmVideoThumbnailDataUrl(att).then(function(poster){
-      if (poster) {
-        att.poster = poster;
+      if (poster && vmChatAttachments && vmChatAttachments.indexOf(att) !== -1) {
+        att.poster = poster; // in-place update on the SAME attachment object
         try { if (typeof renderComposerChips === 'function') renderComposerChips(); } catch (e) {}
       }
-    });
+    }).catch(function(){});
   } catch (e) {}
   return att;
 }
@@ -5941,22 +5956,27 @@ function handleSelectedMediaFiles(files) {
         var file = files[i];
         if (!file) continue;
         if (_accepted >= _slots) { overLimit++; continue; }
-        var kind = _vmMediaKind(file);
-        if (!kind) { unsupported.push(file.name || 'file'); continue; }
-        if (kind === 'image') {
-            if (file.size > VM_MAX_IMAGE_BYTES) {
-                oversized.push((file.name || 'image') + ' (' + _vmFmtBytes(file.size) + ')');
-                continue;
+        try {
+            var kind = _vmMediaKind(file);
+            if (!kind) { unsupported.push(file.name || 'file'); continue; }
+            if (kind === 'image') {
+                if (file.size > VM_MAX_IMAGE_BYTES) {
+                    oversized.push((file.name || 'image') + ' (' + _vmFmtBytes(file.size) + ')');
+                    continue;
+                }
+                _vmAddImageAttachment(file);
+            } else {
+                if (file.size > VM_MAX_VIDEO_BYTES) {
+                    oversized.push((file.name || 'video') + ' (' + _vmFmtBytes(file.size) + ')');
+                    continue;
+                }
+                _vmAddVideoAttachment(file);
             }
-            _vmAddImageAttachment(file);
-        } else {
-            if (file.size > VM_MAX_VIDEO_BYTES) {
-                oversized.push((file.name || 'video') + ' (' + _vmFmtBytes(file.size) + ')');
-                continue;
-            }
-            _vmAddVideoAttachment(file);
+            _accepted++;
+        } catch (err) {
+            // One unreadable file must never lock out the rest of the pick.
+            console.warn("[composer] failed to add attachment:", err && err.message);
         }
-        _accepted++;
     }
     if (overLimit > 0) {
         try { alert('You can attach up to ' + VM_MAX_COMPOSER_ATTACHMENTS + ' items per message for fast, full analysis. ' + overLimit + ' extra item' + (overLimit === 1 ? ' was' : 's were') + ' not added.'); } catch(e) {}
@@ -5967,8 +5987,8 @@ function handleSelectedMediaFiles(files) {
     if (oversized.length) {
         try { alert('Too large: ' + oversized.join(', ') + '. Images must be 10 MB or smaller and videos 100 MB or smaller.'); } catch(e) {}
     }
-    _vmSyncLegacyAttachments();
-    renderComposerChips();
+    try { _vmSyncLegacyAttachments(); } catch (e) {}
+    try { renderComposerChips(); } catch (e) { console.warn("[composer] chip render failed:", e && e.message); }
 }
 
 function _vmStartDocumentExtraction(att, isRetry){
@@ -6703,17 +6723,22 @@ function _vmAddDocumentFiles(files){
 }
 
 document.getElementById('chatVideoInput').addEventListener('change', function (event) {
-    var file = event.target.files[0];
-    if (!file) return;
-    var maxMb = 100;
-    if (file.size > maxMb * 1024 * 1024) {
-        alert("That video is " + (file.size / 1024 / 1024).toFixed(0) + "MB. The limit is " + maxMb + "MB.");
-        this.value = "";
-        return;
+    var inputEl = this;
+    try {
+        var file = (event.target && event.target.files && event.target.files[0]) || null;
+        if (!file) return;
+        var maxMb = 100;
+        if (file.size > maxMb * 1024 * 1024) {
+            alert("That video is " + (file.size / 1024 / 1024).toFixed(0) + "MB. The limit is " + maxMb + "MB.");
+            return;
+        }
+        // route through unified handler to keep progress/card UI consistent
+        handleSelectedMediaFiles([file]);
+    } catch (e) {
+        console.warn("[composer] video pick failed:", e && e.message);
+    } finally {
+        try { inputEl.value = ""; } catch (e) {}
     }
-    // route through unified handler to keep progress/card UI consistent
-    handleSelectedMediaFiles([file]);
-    this.value = "";
 });
 
 /* Funny audio clips travel with a video edit as real File objects. They are
@@ -6744,8 +6769,15 @@ document.getElementById('chatAudioInput').addEventListener('change', function (e
 });
 
 (function(){ var _m = document.getElementById('chatMediaInput'); if (_m) _m.addEventListener('change', function(event){
-    handleSelectedMediaFiles(event.target.files);
-    this.value = '';
+    var inputEl = this;
+    try {
+        var files = Array.prototype.slice.call((event.target && event.target.files) || []);
+        if (files.length) handleSelectedMediaFiles(files);
+    } catch (e) {
+        console.warn("[composer] media pick failed:", e && e.message);
+    } finally {
+        try { inputEl.value = ''; } catch (e) {}
+    }
 }); })();
 
 (function(){ var _d = document.getElementById('chatDocumentInput'); if (_d) _d.addEventListener('change', function(event){
@@ -7066,6 +7098,7 @@ function renderComposerChips() {
     var row = document.createElement('div');
     row.className = 'vm-composer-attach-row';
     vmChatAttachments.forEach(function(a){
+      try {
       var tile = document.createElement('div');
       tile.className = 'vm-composer-attach-tile';
       tile.dataset.attId = a.id;
@@ -7076,9 +7109,9 @@ function renderComposerChips() {
       }
 
       // Thumbnail content
-      if (a.kind === 'image' && a.dataUrl) {
+      if (a.kind === 'image' && (a.dataUrl || a.previewUrl)) {
         var im = document.createElement('img');
-        im.src = a.dataUrl; im.alt = a.name || 'image';
+        im.src = a.dataUrl || a.previewUrl; im.alt = a.name || 'image';
         im.style.cssText = 'width:100%;height:100%;object-fit:cover;object-position:center top;display:block;';
         tile.appendChild(im);
         // Tap the thumbnail (not the Ã— remove button) to open the full image
@@ -7247,6 +7280,7 @@ function renderComposerChips() {
       }
 
       row.appendChild(tile);
+      } catch (tileErr) { console.warn("[composer] tile render failed:", tileErr && tileErr.message); }
     });
     chips.appendChild(row);
     // Swipe-to-scroll guard: a horizontal drag over the strip scrolls it and
