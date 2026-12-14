@@ -6472,6 +6472,306 @@ def api_video_analyze():
             pass
 
 
+@app.route("/api/link/analyze", methods=["POST"])
+def api_link_analyze():
+    """Safely fetch and analyze a pasted URL (video link or webpage).
+
+    Returns { ok, link_kind, meta, steps, analysis_context } so the frontend
+    can render a Link Preview Card inside VMAnalysisTracker and inject the
+    extracted context into /chat/stream. Never leaks raw system instructions.
+    """
+    user_id, error = _require_login()
+    if error:
+        return error
+
+    import socket, ipaddress, re, html as _html_mod
+    from urllib.parse import urlparse, quote
+    from bs4 import BeautifulSoup
+    try:
+        import requests as _requests
+    except Exception:
+        _requests = None
+
+    # ---- SSRF / safety guard helpers ----
+    BLOCKED_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "::"}
+    PRIVATE_NETS = [
+        ipaddress.ip_network("10.0.0.0/8"),
+        ipaddress.ip_network("172.16.0.0/12"),
+        ipaddress.ip_network("192.168.0.0/16"),
+        ipaddress.ip_network("169.254.0.0/16"),
+    ]
+
+    def _host_blocked(hostname):
+        if not hostname:
+            return True
+        h = hostname.lower().strip()
+        if h in BLOCKED_HOSTS:
+            return True
+        try:
+            infos = socket.getaddrinfo(h, None, timeout=5)
+        except Exception:
+            return True
+        for _fam, _type, _proto, _canon, _sa in infos:
+            addr = _sa[0]
+            try:
+                ip = ipaddress.ip_address(addr)
+            except ValueError:
+                continue
+            if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+                return True
+            for net in PRIVATE_NETS:
+                if ip in net:
+                    return True
+        return False
+
+    data = request.get_json(silent=True) or {}
+    url = str(data.get("url") or "").strip()
+    if not url:
+        return jsonify({"status": "error", "message": "No URL provided."}), 400
+    try:
+        p = urlparse(url)
+    except Exception:
+        return jsonify({"status": "error", "message": "Invalid URL."}), 400
+    if p.scheme not in ("http", "https"):
+        return jsonify({"status": "error", "message": "Only http:// and https:// links are supported."}), 400
+    if _host_blocked(p.hostname):
+        return jsonify({"status": "error", "message": "That link cannot be fetched (blocked address)."}), 403
+
+    if _requests is None:
+        return jsonify({"status": "error", "message": "HTTP client unavailable."}), 500
+
+    # ---- Fetch with timeout + size cap ----
+    headers = {
+        "User-Agent": "ValleyMind-LinkBot/1.0 (+https://valleymind.ai; contact: support)",
+        "Accept": "text/html,application/json,*/*",
+    }
+    try:
+        resp = _requests.get(url, headers=headers, timeout=15, allow_redirects=True, stream=True)
+    except Exception:
+        return jsonify({"status": "error", "message": "Could not open the link."}), 502
+
+    status_code = resp.status_code
+    content_type = (resp.headers.get("Content-Type") or "").lower()
+    final_url = resp.url or url
+    max_bytes = 2_000_000  # 2 MB cap
+    chunks = []
+    total = 0
+    try:
+        for chunk in resp.iter_content(chunk_size=8192):
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                break
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+    content = b"".join(chunks)
+
+    # ---- Classify link kind ----
+    is_video_page = bool(re.search(r"(youtube\.com|youtu\.be|vimeo\.com)", final_url, re.I))
+    is_direct_video = bool(re.search(r"\.(mp4|webm|mov|m4v)(\?|#|$)", final_url, re.I)) or content_type.startswith("video/")
+    is_html = "text/html" in content_type
+
+    steps = []
+    meta = {}
+    analysis_context = ""
+
+    if is_video_page:
+        # ---- Video link (YouTube / Vimeo / social) ----
+        steps.append({"id": "link_open", "label": "Open & resolve video link", "status": "done",
+                      "detail": "Resolving title, channel, duration, and thumbnail."})
+        title = ""
+        author = ""
+        duration = ""
+        thumbnail = ""
+        try:
+            if re.search(r"youtube\.com|youtu\.be", final_url, re.I):
+                oembed_url = "https://www.youtube.com/oembed?url=" + quote(final_url, safe="") + "&format=json"
+            elif re.search(r"vimeo\.com", final_url, re.I):
+                oembed_url = "https://vimeo.com/api/oembed.json?url=" + quote(final_url, safe="")
+            else:
+                oembed_url = ""
+            if oembed_url:
+                ores = _requests.get(oembed_url, headers=headers, timeout=10)
+                if ores.ok:
+                    oj = ores.json()
+                    title = oj.get("title", "") or ""
+                    author = oj.get("author_name", "") or ""
+                    thumbnail = oj.get("thumbnail_url", "") or ""
+        except Exception:
+            pass
+        # Fallback: OpenGraph from the page HTML we already fetched
+        if (not title or not thumbnail) and is_html:
+            try:
+                soup = BeautifulSoup(content, "html.parser")
+                if not title:
+                    og = soup.find("meta", property="og:title") or soup.find("meta", attrs={"name": "og:title"})
+                    title = og.get("content", "") if og else ""
+                    if not title and soup.title:
+                        title = soup.title.get_text(strip=True) or ""
+                if not thumbnail:
+                    og = soup.find("meta", property="og:image") or soup.find("meta", attrs={"name": "og:image"})
+                    thumbnail = og.get("content", "") if og else ""
+            except Exception:
+                pass
+        # Transcript / captions (YouTube)
+        transcript = ""
+        has_transcript = False
+        try:
+            m = re.search(r"(?:v=|youtu\.be/|embed/)([A-Za-z0-9_-]{6,})", final_url)
+            if m:
+                vid = m.group(1)
+                tt_url = "https://www.youtube.com/api/timedtext?v=" + vid + "&lang=en&fmt=json3"
+                try:
+                    tres = _requests.get(tt_url, headers=headers, timeout=10)
+                    if tres.ok:
+                        tdata = tres.json()
+                        parts = []
+                        for ev in (tdata.get("events") or []):
+                            for seg in (ev.get("segs") or []):
+                                parts.append(seg.get("utf8", ""))
+                        transcript = " ".join(parts).strip()
+                        has_transcript = bool(transcript)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        steps.append({"id": "link_fetch", "label": "Fetch transcript & preview", "status": "done" if has_transcript else "warn",
+                      "detail": ("Captured timestamped captions." if has_transcript else "No captions available; using metadata only.")})
+        meta = {
+            "url": final_url, "domain": p.hostname or "",
+            "title": title or (p.path or "video"),
+            "author": author or "",
+            "duration": duration or "",
+            "thumbnail": thumbnail or "",
+            "has_transcript": has_transcript,
+        }
+        analysis_context = (
+            "[Attached Link Analysis]\n"
+            "Link type: video (" + (p.hostname or "") + ")\n"
+            "Title: " + title + "\n"
+            "Channel/author: " + author + "\n"
+            "Thumbnail: " + thumbnail + "\n"
+            "Transcript/captions available: " + str(has_transcript) + "\n"
+        )
+        if transcript:
+            analysis_context += "\nTimestamped transcript (first part):\n" + transcript[:3000] + "\n"
+        analysis_context += (
+            "\nPlease answer directly from the opened link's contents. "
+            "If this is a video, give a chronological, timestamped breakdown of what happens "
+            "(e.g., 0:00-0:15, 0:15-0:30). Do not launch a separate web search."
+        )
+    elif is_direct_video:
+        # Direct video file URL - probe metadata
+        steps.append({"id": "link_open", "label": "Open & resolve video link", "status": "done",
+                      "detail": "Probing video metadata."})
+        steps.append({"id": "link_fetch", "label": "Fetch transcript & preview", "status": "warn",
+                      "detail": "Direct video link: download & upload as attachment for full analysis."})
+        meta = {
+            "url": final_url, "domain": p.hostname or "",
+            "title": os.path.basename(p.path) or "video",
+            "author": "", "duration": "", "thumbnail": "",
+            "has_transcript": False,
+        }
+        analysis_context = (
+            "[Attached Link Analysis]\n"
+            "Link type: direct video (" + (p.hostname or "") + ")\n"
+            "URL: " + final_url + "\n"
+            "Note: Direct video links cannot be streamed here. Download the file and attach it, "
+            "or paste a YouTube/Vimeo link for transcript-based analysis.\n"
+            "\nAnswer from whatever context is available; do not launch a separate web search."
+        )
+    elif is_html and status_code == 200:
+        # ---- Webpage / article / docs / repos ----
+        steps.append({"id": "link_open", "label": "Open link", "status": "done",
+                      "detail": "Fetched page with redirects followed."})
+        steps.append({"id": "link_read", "label": "Extract readable content", "status": "done",
+                      "detail": "Stripped boilerplate; extracted title, description, headings, and main text."})
+        page_title = ""
+        page_desc = ""
+        thumbnail = ""
+        favicon = ""
+        page_text = ""
+        char_count = 0
+        try:
+            soup = BeautifulSoup(content, "html.parser")
+            # Remove boilerplate
+            for tag in soup(["script", "style", "nav", "footer", "svg", "header", "aside", "noscript", "iframe"]):
+                tag.decompose()
+            # Title + OpenGraph
+            og_title = soup.find("meta", property="og:title") or soup.find("meta", attrs={"name": "og:title"})
+            if og_title:
+                page_title = og_title.get("content", "").strip()
+            if not page_title and soup.title:
+                page_title = soup.title.get_text(strip=True) or ""
+            og_desc = soup.find("meta", property="og:description") or soup.find("meta", attrs={"name": "og:description"})
+            page_desc = og_desc.get("content", "").strip() if og_desc else ""
+            og_image = soup.find("meta", property="og:image") or soup.find("meta", attrs={"name": "og:image"})
+            thumbnail = og_image.get("content", "").strip() if og_image else ""
+            # Favicon
+            icon = soup.find("link", rel=lambda x: x and ("icon" in x or "shortcut icon" in x))
+            if icon and icon.get("href"):
+                favicon = icon["href"]
+            # Main readable text
+            main = soup.find("main") or soup.find("article") or soup.body or soup
+            text_parts = []
+            for elem in main.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "td", "th", "blockquote", "pre", "code"]):
+                t = elem.get_text(" ", strip=True)
+                if t:
+                    text_parts.append(t)
+            page_text = "\n".join(text_parts)
+            page_text = re.sub(r"\n{3,}", "\n\n", page_text).strip()
+            page_text = page_text[:14000]
+            char_count = len(page_text)
+        except Exception:
+            page_title = page_desc = thumbnail = favicon = page_text = ""
+            char_count = 0
+        meta = {
+            "url": final_url, "domain": p.hostname or "",
+            "title": page_title or "",
+            "description": page_desc or "",
+            "thumbnail": thumbnail or "",
+            "favicon": favicon or "",
+            "char_count": char_count,
+        }
+        analysis_context = (
+            "[Attached Link Analysis]\n"
+            "Link type: webpage (" + (p.hostname or "") + ")\n"
+            "Title: " + page_title + "\n"
+            "Description: " + page_desc + "\n"
+            "URL: " + final_url + "\n"
+            "\nPage content (extracted, up to ~14k chars):\n" + page_text + "\n"
+            "\nPlease answer directly from the opened link's contents above. "
+            "Do not launch a separate web search; rely on the extracted page content."
+        )
+    else:
+        # Blocked / paywall / non-HTML / error
+        steps.append({"id": "link_open", "label": "Open link", "status": "warn",
+                      "detail": "Could not read page (HTTP " + str(status_code) + "); using whatever metadata was available."})
+        meta = {"url": final_url, "domain": p.hostname or "", "title": "", "description": "", "thumbnail": "", "favicon": "", "char_count": 0}
+        analysis_context = (
+            "[Attached Link Analysis]\n"
+            "Link type: unknown (" + (p.hostname or "") + ")\n"
+            "URL: " + final_url + "\n"
+            "Note: The link could not be fully opened (HTTP " + str(status_code) + "). "
+            "Answer based on the URL and any context you have; do not launch a separate web search."
+        )
+
+    return jsonify({
+        "ok": True,
+        "link_kind": ("video" if (is_video_page or is_direct_video) else "webpage"),
+        "meta": meta,
+        "steps": steps,
+        "analysis_context": analysis_context,
+    })
+
+
+
+
 @app.route("/api/studio/job/<job_id>", methods=["GET"])
 def api_studio_job(job_id):
     """Poll a background video job. Also nudges a stalled job back to life so a

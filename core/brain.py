@@ -5068,6 +5068,20 @@ class MarcusBrain:
                     )
                 except Exception:
                     has_media = False
+            # Link attachments ([Attached Link Analysis] / type "link") also
+            # suppress automatic (contextual) web search so the Link tracker
+            # stays locked and answers come from the opened link's contents.
+            if not has_link and attachments:
+                try:
+                    has_link = any(
+                        str((a or {}).get("type") or "") == "link"
+                        for a in attachments
+                        if isinstance(a, dict)
+                    )
+                except Exception:
+                    has_link = False
+            if not has_link and "[Attached Link Analysis]" in message:
+                has_link = True
 
             cid = (chat_id or "").strip() or f"{self.profile.key}_main_chat"
             timestamp = datetime.now().isoformat()
@@ -5210,11 +5224,12 @@ class MarcusBrain:
             elif directed_site:
                 intent = "search"
                 research_domain = "general"
-            elif (contextual_route.get("needs_search") or contextual_route.get("search_query")) and not reply_mode and not has_media:
-                # Automatic (contextual) web search is suppressed when image or
-                # video media is attached, so the media-analysis tracker is not
-                # overwritten by unrelated search results. Explicit live-search
-                # directives and directed-site searches still run.
+            elif (contextual_route.get("needs_search") or contextual_route.get("search_query")) and not reply_mode and not has_media and not has_link:
+                # Automatic (contextual) web search is suppressed when image,
+                # video, or link media is attached, so the analysis tracker
+                # stays locked and answers come from the attached content.
+                # Explicit live-search directives and directed-site searches
+                # still run.
                 intent = "search"
                 if research_domain == "general":
                     research_domain = "tech" if _wants_entity_cards(message) else "media"

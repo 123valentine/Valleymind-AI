@@ -17156,6 +17156,89 @@ window.send = async function () {
         if (text.length > 16000) text = text.slice(0, 16000);
         _vmDisplayMessage = text;
     }
+    // ---- Link pipeline (4th analysis pipeline) ----
+    // Detect the first http(s) URL in the outgoing message (ignore ValleyMind's
+    // own /uploads/ and /static/ media URLs), analyze it on the backend, and
+    // inject the extracted context into /chat/stream so the AI answers from the
+    // link's actual contents without auto-triggering web search.
+    var _vmLinkUrl = null;
+    var _vmLinkAnalysis = null;
+    try {
+        var _urlMatch = String(text || "").match(/https?:\/\/[^\s<>"]+/);
+        if (_urlMatch) {
+            var _candidate = _urlMatch[0].replace(/[.,;:!?)]+$/, "");
+            if (!/^https?:\/\/[^/]*(?:\/uploads\/|\/static\/)/i.test(_candidate)) {
+                _vmLinkUrl = _candidate;
+            }
+        }
+    } catch (e) {}
+    if (_vmLinkUrl) {
+        try {
+            window.VMLockAnalysisTracker('link');
+            window.VMAnalysisTracker.begin('link', {
+                title: 'Link analysis',
+                steps: [
+                    { id: 'link_open', label: 'Opening link', status: 'active' },
+                    { id: 'link_read', label: 'Reading page content', status: 'pending' },
+                    { id: 'link_think', label: 'Thinking', status: 'pending' }
+                ]
+            });
+        } catch (e) {}
+        // Call the backend link analysis endpoint.
+        try {
+            var _lr = await apiFetch('/api/link/analyze', {
+                method: 'POST',
+                credentials: 'include',
+                headers: authHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ url: _vmLinkUrl }),
+                timeoutMs: 30000
+            });
+            if (_lr.ok) {
+                var _lj = await _lr.json().catch(function () { return {}; });
+                _vmLinkAnalysis = _lj;
+                try {
+                    if (window.VMAnalysisTracker) {
+                        var _mk = _lj.meta || {};
+                        var _lk = _lj.link_kind || 'webpage';
+                        var _steps = Array.isArray(_lj.steps) ? _lj.steps : [];
+                        _steps.forEach(function(s) {
+                            window.VMAnalysisTracker.step(s.id, { status: s.status || 'done', detail: s.detail || '' });
+                        });
+                        // Link preview card artifact (favicon, title, domain, badge, thumbnail).
+                        var _fav = _mk.favicon || '';
+                        var _thumb = _mk.thumbnail || '';
+                        var _title = _mk.title || '';
+                        var _domain = _mk.domain || '';
+                        var _badge = (_lk === 'video') ? 'Video Link' : 'Webpage';
+                        var _detail = [];
+                        if (_mk.duration) _detail.push(_mk.duration);
+                        if (_mk.char_count) _detail.push(String(_mk.char_count) + ' chars');
+                        if (_mk.author) _detail.push('by ' + _mk.author);
+                        window.VMAnalysisTracker.step('link_read', {
+                            status: 'done',
+                            detail: _detail.length ? _detail.join('  ') : 'Content extracted.',
+                            artifact: {
+                                type: 'links',
+                                items: [{ url: _vmLinkUrl, title: _title || _domain || 'Link', domain: _domain }]
+                            }
+                        });
+                        if (_thumb) {
+                            window.VMAnalysisTracker.step('link_open', {
+                                status: 'done',
+                                artifact: { type: 'image', src: _thumb, label: _title || 'Link preview' }
+                            });
+                        }
+                        window.VMAnalysisTracker.note('Opened ' + (_lk === 'video' ? 'video link' : 'page') + ' and extracted content.');
+                        window.VMAnalysisTracker.step('link_think', { status: 'active', detail: 'Preparing answer from link content...' });
+                    }
+                } catch (e) {}
+            } else {
+                try { if (window.VMAnalysisTracker) window.VMAnalysisTracker.fail('link_open', 'Could not open link.'); } catch (e) {}
+            }
+        } catch (e) {
+            try { if (window.VMAnalysisTracker) window.VMAnalysisTracker.fail('link_open', 'Link analysis failed.'); } catch (e2) {}
+        }
+    }
     // Stage 2: every attachment kind is gated here, not just documents. The
     // guards run AFTER the abort controller was created above. When a send is
     // refused they must release it and restore the send icon; otherwise the
@@ -17798,11 +17881,15 @@ window.send = async function () {
         if (_turnDocAtts.length && docContext) {
             _vmVisionBlocks.push("[Attached Document Context]\n" + docContext);
         }
+        if (_vmLinkAnalysis && _vmLinkAnalysis.analysis_context) {
+            _vmVisionBlocks.push(_vmLinkAnalysis.analysis_context);
+        }
         if (_vmVisionBlocks.length) {
             var _vmAttachedKinds = [];
             if (_turnDocAtts.length) _vmAttachedKinds.push("document");
             if (_turnImageAtts.length) _vmAttachedKinds.push("image");
             if (_turnVideoAtts.length) _vmAttachedKinds.push("video");
+            if (_vmLinkAnalysis) _vmAttachedKinds.push("link");
             textToSend += "\n\n" + _vmVisionBlocks.join("\n\n") +
                 "\n\nAddress every attached item above (" + _vmAttachedKinds.join(", ") + ") cohesively in your response. " +
                 "For multiple attached images/frames, report what is visually identified in each frame (Image 1, Image 2, etc.) first. " +
