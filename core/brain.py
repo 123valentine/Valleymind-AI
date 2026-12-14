@@ -5047,7 +5047,7 @@ class MarcusBrain:
                 pass
             return FALLBACK_RESPONSE
 
-    def stream_respond(self, message: str, chat_id: str = "", image_data: str = "", mongo_history: list = None, persist_image_data: bool = True, dedup_id: str = "", capability: str = "text", activity_session=None, route=None, display_message: str | None = None, attachments: list = None):
+    def stream_respond(self, message: str, chat_id: str = "", image_data: str = "", mongo_history: list = None, persist_image_data: bool = True, dedup_id: str = "", capability: str = "text", activity_session=None, route=None, display_message: str | None = None, attachments: list = None, has_media: bool = False):
         try:
             self.memory.reload()
             message = (message or "").strip()
@@ -5055,6 +5055,19 @@ class MarcusBrain:
                 return
             if not message:
                 message = "(image attached)"
+            # Derive has_media from the passed attachments when the caller did
+            # not set it explicitly. Image/video attachments suppress automatic
+            # (contextual) web search so the media-analysis tracker is not
+            # overwritten by unrelated search results.
+            if not has_media and attachments:
+                try:
+                    has_media = any(
+                        str((a or {}).get("type") or "") in ("image", "video")
+                        for a in attachments
+                        if isinstance(a, dict)
+                    )
+                except Exception:
+                    has_media = False
 
             cid = (chat_id or "").strip() or f"{self.profile.key}_main_chat"
             timestamp = datetime.now().isoformat()
@@ -5197,9 +5210,11 @@ class MarcusBrain:
             elif directed_site:
                 intent = "search"
                 research_domain = "general"
-            elif (contextual_route.get("needs_search") or contextual_route.get("search_query")) and not reply_mode:
-                # Resolve "who directed it?" / "compare them" into a standalone
-                # query before search runs, so plot/entity answers are grounded.
+            elif (contextual_route.get("needs_search") or contextual_route.get("search_query")) and not reply_mode and not has_media:
+                # Automatic (contextual) web search is suppressed when image or
+                # video media is attached, so the media-analysis tracker is not
+                # overwritten by unrelated search results. Explicit live-search
+                # directives and directed-site searches still run.
                 intent = "search"
                 if research_domain == "general":
                     research_domain = "tech" if _wants_entity_cards(message) else "media"

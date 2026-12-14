@@ -6292,29 +6292,119 @@ def api_video_analyze():
                       "will work from. Be concrete and visual. Under 150 words.")
         else:
             prompt = question or _vision_auto_question(request.form.get("chat_id") or "")
-            system = ("You describe videos clearly and specifically for the person who uploaded "
-                      "them. Say what actually happens. Ignore phone UI chrome (status bar icons, "
-                      "battery %, notifications) unless asked. Under 180 words.")
+            system = (
+                "You are a precise video analyst. Describe ONLY what is visually shown in the provided video frames/contact sheet. "
+                "Never guess from filename, chat history, or assumptions. "
+                "Give a chronological breakdown with timestamps (e.g., 0:00-0:05, 0:06-0:12). "
+                "For each segment state what is visible on screen, key UI/state changes, actions, text/errors, and notable observations. "
+                "If audio/transcript is unavailable, say so briefly. Ignore phone status-bar chrome unless asked."
+            )
 
-        # 1) Unified NVIDIA Nemotron native video (source of truth).
+        # Build a real frame contact sheet (source of truth for visual grounding).
+        contact_sheet_uri = ""
+        contact_sheet_url = ""
+        frame_uris = []
+        frame_count = 0
+        try:
+            import cv2 as _cv2
+            import base64 as _b64
+            cap = _cv2.VideoCapture(tmp_path)
+            if cap.isOpened():
+                fps = float(cap.get(_cv2.CAP_PROP_FPS) or 0) or 0
+                total = int(cap.get(_cv2.CAP_PROP_FRAME_COUNT) or 0)
+                dur = (total / fps) if fps and total else float(_vmeta.get("duration_s") or 0)
+                n = 6
+                times = [0.0] if dur <= 0 else [min(dur - 0.05, max(0.0, (dur * i) / max(1, n - 1))) for i in range(n)]
+                cols = 3
+                cell_w, cell_h = 360, 202
+                rows = (len(times) + cols - 1) // cols
+                sheet = None
+                for idx, t in enumerate(times):
+                    cap.set(_cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        continue
+                    frame_count += 1
+                    if len(frame_uris) < 4:
+                        okj, bufj = _cv2.imencode('.jpg', frame, [int(_cv2.IMWRITE_JPEG_QUALITY), 82])
+                        if okj:
+                            frame_uris.append('data:image/jpeg;base64,' + _b64.b64encode(bufj.tobytes()).decode('ascii'))
+                    h, w = frame.shape[:2]
+                    scale = max(cell_w / max(1, w), cell_h / max(1, h))
+                    nw, nh = int(w * scale), int(h * scale)
+                    resized = _cv2.resize(frame, (nw, nh))
+                    x0 = max(0, (nw - cell_w) // 2); y0 = max(0, (nh - cell_h) // 2)
+                    crop = resized[y0:y0+cell_h, x0:x0+cell_w]
+                    if sheet is None:
+                        import numpy as _np
+                        sheet = _np.zeros((rows * (cell_h + 34), cols * cell_w, 3), dtype=_np.uint8)
+                        sheet[:] = (15, 23, 42)
+                    r = idx // cols; c = idx % cols
+                    y = r * (cell_h + 34); x = c * cell_w
+                    sheet[y:y+cell_h, x:x+cell_w] = crop
+                    mm = int(t // 60); ss = int(t % 60)
+                    label = f"Frame {idx+1}  {mm:02d}:{ss:02d}"
+                    _cv2.rectangle(sheet, (x, y+cell_h), (x+cell_w, y+cell_h+34), (15,23,42), -1)
+                    _cv2.putText(sheet, label, (x+8, y+cell_h+22), _cv2.FONT_HERSHEY_SIMPLEX, 0.55, (226,232,240), 1, _cv2.LINE_AA)
+                cap.release()
+                if sheet is not None:
+                    ok2, buf2 = _cv2.imencode('.jpg', sheet, [int(_cv2.IMWRITE_JPEG_QUALITY), 84])
+                    if ok2:
+                        contact_sheet_uri = 'data:image/jpeg;base64,' + _b64.b64encode(buf2.tobytes()).decode('ascii')
+                        try:
+                            sheet_dir = os.path.join(app.static_folder, 'generated', 'video_sheets')
+                            os.makedirs(sheet_dir, exist_ok=True)
+                            sheet_name = f"sheet_{uuid.uuid4().hex[:10]}.jpg"
+                            with open(os.path.join(sheet_dir, sheet_name), 'wb') as sf:
+                                sf.write(buf2.tobytes())
+                            contact_sheet_url = f"/static/generated/video_sheets/{sheet_name}"
+                        except Exception:
+                            pass
+            else:
+                try: cap.release()
+                except Exception: pass
+        except Exception as _sheet_exc:
+            print(f"[ANALYZE] contact sheet extraction failed: {_sheet_exc}")
+
+        # 1) Vision analysis using actual extracted frames/contact sheet (source of truth).
         provider_used = ""
         description = ""
         tokens = 0
         nvidia_error = ""
-        if nvidia_ready:
-            data_uri, prep_error = vs.prepare_video_data_uri(
-                tmp_path, upload.filename, upload.mimetype
-            )
-            if not data_uri:
-                nvidia_error = prep_error or "This video could not be prepared for analysis."
+        analysis_images = [contact_sheet_uri] + frame_uris if contact_sheet_uri else list(frame_uris)
+        frame_prompt = (
+            prompt + "\n\n"
+            "You are given sampled frames/contact sheet from the uploaded video. "
+            "Use only what is visible in these frames. "
+            "Return:\n"
+            "1) Chronological breakdown by timestamp/range\n"
+            "2) Key on-screen text/errors/UI states\n"
+            "3) What the user is doing and what the app is doing\n"
+            "4) Concrete issues/observations and actionable next steps\n"
+            "If the frames are unclear, say exactly what is unclear."
+        )
+        if nvidia_ready and analysis_images:
+            vr = vs.analyze_images(analysis_images, question=frame_prompt, context=system)
+            if vr.success and (vr.description or "").strip():
+                description = vr.description.strip()
+                tokens = int(((vr.raw or {}).get("usage") or {}).get("total_tokens", 0) or 0)
+                provider_used = "nvidia+frames"
             else:
-                vid = vs.analyze_video(data_uri, question=prompt, context=system)
+                nvidia_error = (vr.error or "NVIDIA frame analysis failed").strip()
+                print(f"[ANALYZE] NVIDIA frame analysis failed: {nvidia_error[:200]}")
+        elif nvidia_ready:
+            data_uri, prep_error = vs.prepare_video_data_uri(tmp_path, upload.filename, upload.mimetype)
+            if not data_uri:
+                nvidia_error = prep_error or "Could not extract video frames for analysis."
+            else:
+                vid = vs.analyze_video(data_uri, question=frame_prompt, context=system)
                 if vid.success and (vid.description or "").strip():
                     description = vid.description.strip()
                     tokens = int(((vid.raw or {}).get("usage") or {}).get("total_tokens", 0) or 0)
-                    provider_used = "nvidia"
+                    provider_used = "nvidia+native_video"
                 else:
-                    nvidia_error = vid.error or "NVIDIA returned an empty description."
+                    nvidia_error = (vid.error or "NVIDIA video analysis failed").strip()
+                    print(f"[ANALYZE] NVIDIA video failed: {nvidia_error[:200]}")
 
         # 2) Existing Alibaba Qwen3-VL path, unchanged, as the fallback.
         if not provider_used and alibaba_ready:
@@ -6371,6 +6461,9 @@ def api_video_analyze():
             "remaining_budget_usd": sj.remaining_budget(),
             "meta": _vmeta,
             "steps": _steps,
+            "contact_sheet_url": contact_sheet_url,
+            "contact_sheet_uri": contact_sheet_uri,
+            "frame_count": frame_count,
         })
     finally:
         try:

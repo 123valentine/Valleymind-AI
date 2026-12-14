@@ -17531,6 +17531,7 @@ window.send = async function () {
                             _trkSteps.push({id:'video_frames', label:'Extract contact sheet of frames', status:'pending'});
                             _trkSteps.push({id:'video_read', label:'Read contact sheet & audio/transcript', status:'pending'});
                         }
+                        window.VMLockAnalysisTracker(_trkKind);
                         window.VMAnalysisTracker.begin(_trkKind, { title: _trkKind === 'video' ? 'Video analysis' : 'Image analysis', steps: _trkSteps });
                         if (_imgCount > 0) window.VMAnalysisTracker.note('Reviewing attached image details...');
                         if (_vidCount > 0) window.VMAnalysisTracker.note('Reviewing video flow frame by frame...');
@@ -17628,6 +17629,15 @@ window.send = async function () {
                                             if (_metaLine) window.VMAnalysisTracker.step('video_meta', {status:'done', detail:_metaLine});
                                             window.VMAnalysisTracker.step('video_read', {status:'done', detail:'Video analyzed' + (_vdj.provider?(' via '+_vdj.provider):'') + '.'});
                                             window.VMAnalysisTracker.note('Summarizing what happens in the video and key observations...');
+                                            // Always surface the backend contact sheet (tappable) in the drawer.
+                                            try {
+                                                if (window.VMAnalysisTracker) {
+                                                    var _cs = _vdj.contact_sheet_url || _vdj.contact_sheet_uri || '';
+                                                    if (_cs) {
+                                                        window.VMAnalysisTracker.step('video_frames', {status:'done', artifact:{type:'image', src:_cs, label:'Contact sheet (tap to enlarge)'}});
+                                                    }
+                                                }
+                                            } catch(e){}
                                         }
                                     } catch(e){}
                                 } else {
@@ -21295,7 +21305,19 @@ if ('serviceWorker' in navigator) {
 </div>
 <script>
 (function(){
-  var state = { kind:null, title:'Analysis', steps:[], notes:[], open:false, activeStepId:null, done:false };
+  var state = { kind:null, title:'Analysis', steps:[], notes:[], open:false, activeStepId:null, done:false, mediaLocked:null };
+  // Lock the tracker to a media kind (video|image) so SSE research events cannot
+  // overwrite the pill to "Researched • N sources >". Call once when media is
+  // attached, before any begin() for this turn.
+  window.VMLockAnalysisTracker = function(kind){
+    // Lock the tracker to a media kind (video|image) so SSE research events
+    // cannot overwrite the pill to "Researched • N sources >". Call once when
+    // media is attached, before any begin() for this turn.
+    if (kind === 'video' || kind === 'image') {
+      state.mediaLocked = kind;
+      if (!state.kind) state.kind = kind;
+    }
+  };
   var overlay = document.getElementById('vmAnalysisDrawer');
   var body = document.getElementById('vmAdBody');
   var titleEl = document.getElementById('vmAdTitle');
@@ -21303,9 +21325,12 @@ if ('serviceWorker' in navigator) {
   function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
   function icon(status){
     if(status==='active') return '<span class="vm-ad-spin" aria-label="In progress"></span>';
-    if(status==='done') return '<span class="vm-ad-check">✓</span>';
-    if(status==='warn') return '<span class="vm-ad-warn">!</span>';
+    if(status==='done') return '<span class="vm-ad-check">&#10003;</span>';
+    if(status==='warn') return '<span class="vm-ad-warn">&#x21;</span>';
     return '<span class="vm-ad-dot"></span>';
+  }
+  function kindTitle(kind){
+    return {video:'Video analysis',image:'Image analysis',research:'Research'}[kind] || 'Analysis';
   }
   function render(){
     if(!overlay) return;
@@ -21361,17 +21386,77 @@ if ('serviceWorker' in navigator) {
   }
   function syncPillLabel(activeLabel, doneLabel){
     try {
-      // Update the latest visible thinking/activity label if present.
       var labels = document.querySelectorAll('[data-vm-activity-label], .vm-activity-label, .thinking-label');
       var el = labels.length ? labels[labels.length-1] : null;
       if (el && activeLabel) el.textContent = activeLabel;
     } catch(e){}
   }
+  function researchAllowed(){
+    // When locked to media, research events must not take over the tracker.
+    return !state.mediaLocked;
+  }
   window.VMAnalysisTracker = {
-    begin: function(kind, opts){ opts=opts||{}; state.kind=kind; state.title=opts.title||({video:'Video analysis',image:'Image analysis',research:'Research'}[kind]||'Analysis'); state.steps=[]; state.notes=[]; state.done=false; state.activeStepId=null; if(Array.isArray(opts.steps)){ opts.steps.forEach(function(s){ ensureStep(s.id,s.label); if(s.status) ensureStep(s.id,s.label).status=s.status; if(s.detail) ensureStep(s.id,s.label).detail=s.detail; }); } render(); setPill(); return state; },
-    step: function(id, patch){ patch=patch||{}; var s=ensureStep(id, patch.label||id); if(patch.status) s.status=patch.status; if(patch.detail!==undefined) s.detail=patch.detail; if(patch.artifact!==undefined) s.artifact=patch.artifact; if(s.status==='active') { state.activeStepId=id; syncPillLabel((s.label||'Working') + ' >'); } render(); setPill(); },
+    begin: function(kind, opts){
+      opts=opts||{};
+      // Never let a research session displace an active media analysis.
+      if (state.mediaLocked && kind !== state.mediaLocked && kind !== 'research') {
+        // keep existing media kind/title; still merge steps if provided
+        kind = state.mediaLocked;
+      }
+      if (state.mediaLocked && kind === 'research') {
+        // research requested but media locked: ignore the reset
+        return state;
+      }
+      state.kind=kind;
+      state.title=opts.title||kindTitle(kind);
+      state.steps=[]; state.notes=[]; state.done=false; state.activeStepId=null;
+      if(Array.isArray(opts.steps)){
+        opts.steps.forEach(function(s){
+          ensureStep(s.id,s.label);
+          if(s.status) ensureStep(s.id,s.label).status=s.status;
+          if(s.detail) ensureStep(s.id,s.label).detail=s.detail;
+        });
+      }
+      render(); setPill();
+      // Suppress the legacy activity bar/bottom-sheet while a media analysis is
+      // tracked by VMAnalysisTracker, so only one step tracker is visible.
+      if (state.mediaLocked && kind === state.mediaLocked && !state.done) {
+        try {
+          document.querySelectorAll('[data-vm-activity], .vm-activity').forEach(function(el){
+            if (el && el.nodeType === 1) {
+              el.style.display = 'none';
+              el.setAttribute('aria-hidden', 'true');
+            }
+          });
+        } catch (e) {}
+      }
+      return state;
+    },
+    step: function(id, patch){
+      // Research steps must not overwrite a locked media (video/image) tracker.
+      if (state.mediaLocked && /^r_/.test(String(id||''))) return;
+      patch=patch||{}; var s=ensureStep(id, patch.label||id);
+      if(patch.status) s.status=patch.status;
+      if(patch.artifact!==undefined) s.artifact=patch.artifact;
+      // Never leak raw system/instruction text into a step detail; keep it a
+      // short, user-friendly phrase (queries are fine, full prompts are not).
+      if (patch.detail !== undefined) {
+        var _d = String(patch.detail);
+        if (/analyze and describe|address every attached|you are a|system prompt|ignore phone/i.test(_d)) {
+          _d = id === 'r_plan' ? ('Search: ' + String(patch.label || 'query')) : 'Working...';
+        }
+        s.detail = _d;
+      }
+      if(s.status==='active') { state.activeStepId=id; syncPillLabel((s.label||'Working') + ' >'); }
+      render(); setPill();
+    },
     note: function(text){ if(text){ state.notes.push(String(text)); render(); } },
-    complete: function(summary){ state.done=true; state.steps.forEach(function(s){ if(s.status==='active') s.status='done'; }); if(summary) state.title=summary; render(); setPill(); },
+    complete: function(summary){
+      state.done=true;
+      state.steps.forEach(function(s){ if(s.status==='active') s.status='done'; });
+      if(summary) state.title=summary;
+      render(); setPill();
+    },
     fail: function(id, detail){ var s=ensureStep(id,'Step'); s.status='warn'; if(detail) s.detail=detail; render(); },
     open: open, close: close, state: function(){ return state; }
   };
