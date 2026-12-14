@@ -16920,10 +16920,22 @@ window.send = async function () {
       }
     };
 
-    var _liveAtts = (typeof vmChatAttachments !== 'undefined') ? vmChatAttachments.filter(function(a){return a.status !== 'removed';}) : [];
-    var _fileAtts = _liveAtts.filter(function(a){return a.kind === 'image' || a.kind === 'document';});
-    var _videoAtts = _liveAtts.filter(function(a){return a.kind === 'video';});
-    var _audioAtts = _liveAtts.filter(function(a){return a.kind === 'audio';});
+    var _liveAtts = [];
+    var _fileAtts = [];
+    var _videoAtts = [];
+    var _audioAtts = [];
+    try {
+        _liveAtts = (typeof vmChatAttachments !== 'undefined' && Array.isArray(vmChatAttachments))
+            ? vmChatAttachments.filter(function(a){return a && a.status !== 'removed';})
+            : [];
+        _fileAtts = _liveAtts.filter(function(a){return a.kind === 'image' || a.kind === 'document';});
+        _videoAtts = _liveAtts.filter(function(a){return a.kind === 'video';});
+        _audioAtts = _liveAtts.filter(function(a){return a.kind === 'audio';});
+    } catch (e) {
+        // A missing/empty attachment list must never abort a plain-text send.
+        console.warn("[send] attachment snapshot failed, sending as text:", e && e.message);
+        _liveAtts = []; _fileAtts = []; _videoAtts = []; _audioAtts = [];
+    }
 
     // ── Send tapped while an attachment is still preparing ──
     // Show immediate feedback in the composer status pill and wait up to 12s
@@ -16932,7 +16944,7 @@ window.send = async function () {
         return !!a && (a.status === 'preparing' || a.status === 'uploading' ||
                        a.status === 'processing' || a.status === 'retrying');
     };
-    if (vmChatAttachments.some(_vmIsPendingAtt)) {
+    if (Array.isArray(vmChatAttachments) && vmChatAttachments.some(_vmIsPendingAtt)) {
         window._vmUploadWaitActive = true;
         var _vmPillEl = document.getElementById('vmComposerAttachStatus');
         if (_vmPillEl) {
@@ -16943,7 +16955,7 @@ window.send = async function () {
         var _vmWaitUntil = Date.now() + 12000;
         while (Date.now() < _vmWaitUntil) {
             await new Promise(function(r){ setTimeout(r, 150); });
-            if (!vmChatAttachments.some(_vmIsPendingAtt)) break;
+            if (!(Array.isArray(vmChatAttachments) && vmChatAttachments.some(_vmIsPendingAtt))) break;
         }
         if (_vmPillEl) _vmPillEl.style.display = 'none';
         window._vmUploadWaitActive = false;
@@ -17331,7 +17343,7 @@ window.send = async function () {
         }
     }
 
-    var _vmHasAnyAttachedMedia = !!((_turnImageAtts && _turnImageAtts.length) || (_turnVideoAtts && _turnVideoAtts.length) || (sentDocs && sentDocs.length) || hasVideo);
+    var _vmHasAnyAttachedMedia = !!((_turnImageAtts && _turnImageAtts.length) || (_turnVideoAtts && _turnVideoAtts.length) || (sentDocs && sentDocs.length) || _hasVideo);
     var _vmDefaultMediaPrompt = (!_regenCtx && _vmHasAnyAttachedMedia && !String(text || "").trim())
         ? "Analyze and describe the attached media."
         : "";
