@@ -4830,18 +4830,24 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
 </div>
 
 <script>
-// ─── Developer Mode (founder-only) — provider grid + diagnostics ───────────
+// ─── Developer Mode (founder-only) — provider grid + ECG lifeline ───────────
+var _devEcgRunning = false;
+var _devEcgRaf = null;
+var _devEcgCanvases = {};
+var _devEcgPhase = 0;
+
 function openDeveloperMode() {
-    // Developer Mode is founder-only (egbujievalentine@gmail.com).
     if (typeof _vmIsCreator === "undefined" || !_vmIsCreator) {
         return;
     }
     document.getElementById("devModeOverlay").style.display = "flex";
-    refreshDevMode();
+    runAllHealthChecks();
 }
 function closeDeveloperMode() {
     document.getElementById("devModeOverlay").style.display = "none";
     closeDevDiagnostic();
+    _devEcgRunning = false;
+    if (_devEcgRaf) { cancelAnimationFrame(_devEcgRaf); _devEcgRaf = null; }
 }
 function closeDevDiagnostic() {
     var p = document.getElementById("devDiagnosticPanel");
@@ -4852,7 +4858,6 @@ function devHealthColor(severity, latencyMs) {
     if (sev === "failing" || sev === "down" || sev === "red") return "#ef4444";
     if (sev === "warning" || sev === "degraded" || sev === "amber") return "#f59e0b";
     if (sev === "ok" || sev === "healthy" || sev === "green") return "#22c55e";
-    // Latency-based fallback
     if (latencyMs != null && latencyMs > 4000) return "#f59e0b";
     return "#94a3b8";
 }
@@ -4865,26 +4870,52 @@ function devGlowClass(severity) {
 }
 function providerRole(name) {
     var n = String(name || "").toLowerCase();
-    if (n.indexOf("cloudflare_vision") >= 0 || n.indexOf("cloudflare vision") >= 0) return "Vision";
-    if (n.indexOf("cloudflare_flux") >= 0 || n.indexOf("flux") >= 0) return "Image";
+    if (n.indexOf("cloudflare vision") >= 0 || n.indexOf("cloudflare_vision") >= 0) return "Vision / Chat";
+    if (n.indexOf("cloudflare flux") >= 0 || n.indexOf("flux") >= 0) return "Image";
+    if (n.indexOf("cloudflare r2") >= 0 || n.indexOf("r2") >= 0) return "Storage";
     if (n.indexOf("nvidia") >= 0) return "Vision / Chat";
     if (n.indexOf("groq") >= 0) return "Chat";
     if (n.indexOf("openrouter") >= 0) return "Chat";
     if (n.indexOf("gemini") >= 0) return "Chat / Vision";
+    if (n.indexOf("alibaba") >= 0 || n.indexOf("qwen") >= 0) return "Video / Image";
+    if (n.indexOf("huggingface") >= 0) return "Image / Video";
     if (n.indexOf("pollinations") >= 0) return "Image";
-    if (n.indexOf("huggingface") >= 0 || n.indexOf("qwen") >= 0 || n.indexOf("alibaba") >= 0) return "Image / Video";
-    if (n.indexOf("r2") >= 0) return "Storage";
-    if (n.indexOf("mongodb") >= 0 || n.indexOf("pinecone") >= 0) return "Search/DB";
-    if (n.indexOf("web_search") >= 0 || n.indexOf("search") >= 0) return "Search";
-    if (n.indexOf("video") >= 0) return "Video";
+    if (n.indexOf("tinyfish") >= 0) return "Web Crawl / Search";
+    if (n.indexOf("google search") >= 0 || n.indexOf("search") >= 0) return "Web Search";
+    if (n.indexOf("newscatcher") >= 0 || n.indexOf("currents") >= 0 || n.indexOf("news") >= 0) return "News Feed";
+    if (n.indexOf("api-sports") >= 0 || n.indexOf("sports") >= 0) return "Sports Data";
+    if (n.indexOf("mongodb") >= 0) return "Database";
+    if (n.indexOf("pinecone") >= 0) return "Vector DB";
+    if (n.indexOf("virustotal") >= 0) return "Link Security";
+    if (n.indexOf("resend") >= 0) return "Email";
+    if (n.indexOf("opencode") >= 0) return "Coding Agent";
     return "AI";
 }
 function providerPrimary(name) {
     var n = String(name || "").toLowerCase();
-    // Cloudflare Vision is primary; NVIDIA is fallback; others are fallbacks.
-    if (n.indexOf("cloudflare_vision") >= 0 || n.indexOf("cloudflare vision") >= 0) return "Primary";
-    if (n.indexOf("nvidia") >= 0) return "Fallback";
+    var primary = ["cloudflare vision", "cloudflare flux", "cloudflare r2", "groq", "alibaba", "qwen",
+                   "tinyfish", "google search", "newscatcher", "api-sports", "mongodb", "pinecone",
+                   "virustotal", "resend"];
+    for (var i = 0; i < primary.length; i++) {
+        if (n.indexOf(primary[i]) >= 0) return "Primary";
+    }
     return "Fallback";
+}
+function devPct(severity, okPct) {
+    if (severity === "failing" || severity === "down" || severity === "red") return 0;
+    if (severity === "warning" || severity === "degraded" || severity === "amber") return okPct > 0 ? okPct : 50;
+    if (severity === "ok" || severity === "healthy" || severity === "green") return okPct > 0 ? okPct : 100;
+    return okPct;
+}
+function normalizeId(name) {
+    return String(name || "").toLowerCase().replace(/[^a-z0-9]/g, "_");
+}
+function esc(s) {
+    return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function escJs(s) {
+    return String(s == null ? "" : s).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 }
 async function refreshDevMode() {
     var providers = [], telemetry = [], pings = {}, cfScan = null, log = [];
@@ -4915,6 +4946,8 @@ async function refreshDevMode() {
     } catch (_) {}
     renderProviderGrid(providers, telemetry, pings, cfScan);
     renderDevLog(log);
+    _devEcgRunning = true;
+    devEcgTick();
 }
 
 function renderProviderGrid(providers, telemetry, pings, cfScan) {
@@ -4923,12 +4956,11 @@ function renderProviderGrid(providers, telemetry, pings, cfScan) {
     grid.innerHTML = "";
     var seen = {};
     var list = providers;
-    // Fallback: if provider-status is empty, build from telemetry providers
     if (!list || list.length === 0) {
         var names = {};
         (telemetry || []).forEach(function (e) { names[e.provider] = true; });
         list = Object.keys(names).map(function (n) {
-            return { name: n, capability: "", health: "unknown", priority: 99, quota_remaining: null, avg_latency_ms: 0, total_requests: 0 };
+            return { name: n, capability: "", health: "unknown", priority: "Primary", quota_remaining: null, avg_latency_ms: 0, total_requests: 0 };
         });
     }
     list.forEach(function (p) {
@@ -4945,39 +4977,160 @@ function renderProviderGrid(providers, telemetry, pings, cfScan) {
         var reqs = ping.http_status != null ? 1 : (p.total_requests || 0);
         var color = devHealthColor(severity, latency);
         var glow = devGlowClass(severity);
+        var dispPct = devPct(severity, pct);
+        var hasChecks = ping.timestamp || recent.length > 0;
+        var statusText = !hasChecks ? "Probing…" :
+                         severity === "failing" || severity === "down" ? "Failing" :
+                         severity === "warning" || severity === "degraded" ? "Warning" : "Healthy";
         var card = document.createElement("div");
         card.className = "dev-provider-card " + glow;
-        card.style.cssText = "background:rgba(0,0,0,0.35);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:12px;cursor:pointer;transition:all .18s;";
+        card.style.cssText = "background:rgba(0,0,0,0.35);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:10px;cursor:pointer;transition:all .18s;display:flex;flex-direction:column;gap:6px;";
         card.onclick = function () { openDevDiagnostic(name, p, tel, ping, cfScan); };
         var lastErr = "";
-        var lastFailEntry = null;
-        for (var i = recent.length - 1; i >= 0; i--) { if (!recent[i].success) { lastFailEntry = recent[i]; break; } }
-        if (lastFailEntry) lastErr = (lastFailEntry.error || "").slice(0, 60);
+        for (var i = recent.length - 1; i >= 0; i--) { if (!recent[i].success) { lastErr = (recent[i].error || "").slice(0, 50); break; } }
+        // ECG strip canvas
+        var ecgId = "dev-ecg-" + normalizeId(name);
         card.innerHTML =
-            '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">' +
-            '<span style="color:#e2e8f0;font-size:12.5px;font-weight:700;font-family:\'Inter\',sans-serif;">' + esc(name) + '</span>' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;">' +
+            '<span style="color:#e2e8f0;font-size:12px;font-weight:700;font-family:\'Inter\',sans-serif;">' + esc(name) + '</span>' +
             '<span style="width:10px;height:10px;border-radius:50%;background:' + color + ';box-shadow:0 0 8px ' + color + ';"></span>' +
             '</div>' +
-            '<div style="font-size:9.5px;color:#94a3b8;font-family:\'Inter\',sans-serif;margin-bottom:8px;">' +
-            '<span style="border:1px solid rgba(255,255,255,0.12);border-radius:4px;padding:1px 6px;margin-right:6px;color:#94a3b8;">' + esc(providerRole(name)) + '</span>' +
+            '<div style="font-size:9px;color:#94a3b8;font-family:\'Inter\',sans-serif;display:flex;gap:8px;">' +
+            '<span style="border:1px solid rgba(255,255,255,0.12);border-radius:4px;padding:1px 6px;color:#94a3b8;">' + esc(providerRole(name)) + '</span>' +
             '<span style="border:1px solid rgba(255,255,255,0.12);border-radius:4px;padding:1px 6px;color:' + color + ';">' + esc(providerPrimary(name)) + '</span>' +
             '</div>' +
-            '<div style="display:flex;justify-content:space-between;font-size:10px;color:#64748b;font-family:\'Inter\',sans-serif;margin-bottom:4px;">' +
+            '<div style="height:16px;overflow:hidden;border-radius:4px;background:rgba(255,255,255,0.04);">' +
+            '<canvas id="' + ecgId + '" width="200" height="16" style="width:100%;height:16px;display:block;"></canvas>' +
+            '</div>' +
+            '<div style="display:flex;justify-content:space-between;font-size:9.5px;color:#64748b;font-family:\'Inter\',sans-serif;">' +
             '<span>Latency <b>' + latency + 'ms</b></span>' +
             '<span>Reqs <b>' + reqs + '</b></span>' +
+            '<span style="color:' + color + ';">' + esc(statusText) + '</span>' +
             '</div>' +
-            '<div style="font-size:9.5px;color:#94a3b8;">Success <b>' + pct + '%</b> • ' + (lastErr ? 'Last: ' + esc(lastErr) : 'Clean') + '</div>';
+            (lastErr ? '<div style="font-size:8.5px;color:#ef4444;font-family:\'Inter\',sans-serif;margin-top:2px;">' + esc(lastErr) + '</div>' : "");
         grid.appendChild(card);
+        // Register this canvas for the ECG loop
+        if (!_devEcgCanvases) _devEcgCanvases = {};
+        _devEcgCanvases[ecgId] = { color: color, severity: severity, okPct: dispPct, name: name };
     });
+    // Kick off the shared ECG animation loop once cards are rendered
+    _devEcgCanvases = _devEcgCanvases || {};
+    _devEcgRunning = true;
+    devEcgTick();
 }
 
-function normalizeId(name) {
-    return String(name || "").toLowerCase().replace(/[^a-z0-9]/g, "_");
+function devEcgTick() {
+    if (!_devEcgRunning) return;
+    _devEcgPhase += 0.05;
+    var t = _devEcgPhase;
+    for (var id in _devEcgCanvases) {
+        var c = document.getElementById(id);
+        if (!c) continue;
+        var ctx = c.getContext("2d");
+        var w = c.width, h = c.height;
+        var info = _devEcgCanvases[id] || {};
+        var color = info.color || "#94a3b8";
+        var severity = (info.severity || "unknown").toLowerCase();
+        var okPct = info.okPct || 0;
+        ctx.clearRect(0, 0, w, h);
+        ctx.lineWidth = 1.6;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        // Sweep trail (fading)
+        ctx.strokeStyle = "rgba(255,255,255,0.03)";
+        ctx.beginPath();
+        ctx.moveTo(0, h/2); ctx.lineTo(w, h/2);
+        ctx.stroke();
+        // Determine waveform shape by severity
+        var amp = h * 0.35;
+        var mid = h / 2;
+        var speed = severity === "failing" || severity === "down" ? 1.2 : (severity === "warning" ? 0.8 : 1.0);
+        ctx.beginPath();
+        ctx.strokeStyle = color;
+        ctx.shadowColor = color;
+        ctx.shadowBlur = severity === "failing" || severity === "down" ? 14 : (severity === "warning" ? 8 : 0);
+        var x = 0;
+        while (x < w) {
+            var phase = (x / w) * 4 + t * speed;
+            var y;
+            if (severity === "failing" || severity === "down") {
+                // Flatline with occasional jagged error spikes
+                y = mid + Math.random() * 2;
+                if (Math.sin(phase * 3) > 0.96) y = mid - amp * (0.4 + Math.random() * 0.6);
+            } else if (severity === "warning") {
+                // Slower irregular amber pulse
+                y = mid + Math.sin(phase) * amp * 0.5 + Math.sin(phase * 2.3) * amp * 0.25;
+            } else {
+                // Healthy green ECG: baseline + QRS spike + T wave
+                var beat = Math.sin(phase * 2.2);
+                y = mid;
+                if (beat > 0.88) y = mid - amp;                       // R spike up
+                else if (beat > 0.75) y = mid - amp * 0.35;          // Q
+                else if (beat > 0.62) y = mid + amp * 0.25;          // S
+                else if (beat > 0.45) y = mid + amp * 0.12;          // T
+                else y = mid;
+                if (okPct < 100 && Math.random() > 0.97) y += (Math.random() - 0.5) * amp * 0.5; // occasional skip
+            }
+            ctx.lineTo(x, y);
+            x += 1.5;
+        }
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+    }
+    _devEcgRaf = requestAnimationFrame(devEcgTick);
 }
 
-function esc(s) {
-    return String(s == null ? "" : s)
-        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+async function pingProvider(name) {
+    var btn = event ? event.target : null;
+    if (btn) { btn.disabled = true; btn.textContent = "Pinging…"; }
+    try {
+        var res = await apiFetch("/api/dev/ping", {
+            method: "POST",
+            credentials: "include",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ providers: [name] }),
+        });
+        var d = await res.json();
+        if (d && d.pings && d.pings[name]) {
+            refreshDevMode();
+        }
+    } catch (_) {}
+    if (btn) { btn.disabled = false; btn.textContent = "Ping Now"; }
+}
+
+async function runAllHealthChecks() {
+    var btn = document.getElementById("devBtnPingAll");
+    if (btn) { btn.disabled = true; btn.textContent = "Checking…"; }
+    try {
+        var res = await apiFetch("/api/dev/ping", {
+            method: "POST",
+            credentials: "include",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ providers: ["cloudflare_vision", "cloudflare_flux", "cloudflare_r2", "nvidia", "groq", "openrouter", "gemini", "alibaba", "huggingface", "pollinations", "tinyfish", "google_search", "newscatcher", "currents", "api_sports", "mongodb", "pinecone", "virustotal", "resend", "opencode"] }),
+        });
+        var d = await res.json();
+        if (d && d.status === "success") refreshDevMode();
+    } catch (_) {}
+    if (btn) { btn.disabled = false; btn.textContent = "Run All Health Checks"; }
+}
+
+function renderDevLog(log) {
+    var el = document.getElementById("devRoutingLog");
+    if (!log || log.length === 0) {
+        el.textContent = "[no routing entries yet]";
+        return;
+    }
+    el.innerHTML = log.slice().reverse().map(function (e) {
+        var color = e.success ? "#22c55e" : "#ef4444";
+        var time = e.timestamp ? new Date(e.timestamp * 1000).toLocaleTimeString() : "";
+        var fb = e.fallback_target ? ' <span style="color:#38bdf8;font-size:9px;">→' + esc(e.fallback_target) + '</span>' : "";
+        return '<div style="margin:2px 0;"><span style="color:' + color + ';">●</span> ' +
+            '<span style="color:#64748b;">[' + time + ']</span> ' +
+            '<span style="color:#e2e8f0;">' + esc(e.provider || '') + '</span> ' +
+            '<span style="color:#94a3b8;">' + esc(e.capability || '') + '</span> ' +
+            (e.latency_ms != null ? '<span style="color:#94a3b8;">(' + e.latency_ms + 'ms)</span>' : "") +
+            (e.error ? ' <span style="color:#ef4444;">' + esc(e.error).slice(0, 100) + '</span>' : "") + fb + '</div>';
+    }).join("");
 }
 
 function openDevDiagnostic(name, provider, telemetry, ping, cfScan) {
@@ -5037,13 +5190,19 @@ function openDevDiagnostic(name, provider, telemetry, ping, cfScan) {
         }
     }
 
-    content.innerHTML =
+    // Full-width live ECG monitor
+    var diagEcgId = "dev-ecg-diag-" + normalizeId(name);
+    var lifelinePanel =
         '<div style="color:#94a3b8;font-size:9.5px;text-transform:uppercase;letter-spacing:.15em;margin-bottom:6px;">Live Health &amp; Capacity</div>' +
         capacityBar +
         '<div style="display:flex;justify-content:space-between;font-size:10px;color:#94a3b8;margin-bottom:10px;">' +
         '<span>Success rate: <b style="color:' + color + ';">' + pct + '%</b></span>' +
         '<span>Avg latency: <b>' + avgLat + 'ms</b></span>' +
         '<span>Requests: <b>' + recent.length + '</b></span>' +
+        '</div>' +
+        '<div style="color:#94a3b8;font-size:9.5px;text-transform:uppercase;letter-spacing:.15em;margin-bottom:4px;">Live ECG Monitor</div>' +
+        '<div style="height:44px;overflow:hidden;border-radius:6px;background:#02040a;border:1px solid rgba(255,255,255,0.06);margin-bottom:8px;">' +
+        '<canvas id="' + diagEcgId + '" width="700" height="44" style="width:100%;height:44px;display:block;"></canvas>' +
         '</div>' +
         '<div style="color:#94a3b8;font-size:9.5px;text-transform:uppercase;letter-spacing:.15em;margin-bottom:4px;">Failure Lifeline (recent)</div>' +
         '<div style="font-size:9px;margin-bottom:8px;">' + lifeline + '</div>' +
@@ -5060,73 +5219,14 @@ function openDevDiagnostic(name, provider, telemetry, ping, cfScan) {
         '<button onclick="pingProvider(\'' + escJs(name) + '\')" style="flex:1;background:rgba(14,165,233,0.12);border:1px solid rgba(14,165,233,0.25);border-radius:8px;color:#38bdf8;font-size:10px;cursor:pointer;padding:6px 10px;font-family:\'Inter\',sans-serif;">Ping Now</button>' +
         '</div>';
 
+    content.innerHTML = lifelinePanel;
     panel.style.display = "block";
+    // Register the diagnostic ECG canvas for animation
+    if (!_devEcgCanvases) _devEcgCanvases = {};
+    _devEcgCanvases[diagEcgId] = { color: color, severity: (pingObj.severity || (provider && provider.health) || "unknown").toLowerCase(), okPct: devPct(color === "#ef4444" ? "failing" : color === "#f59e0b" ? "warning" : "ok", pct), name: name };
     // Scroll panel into view area
     setTimeout(function () { panel.scrollIntoView({ behavior: "smooth", block: "center" }); }, 50);
 }
-
-function escJs(s) {
-    return String(s == null ? "" : s).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-}
-
-async function pingProvider(name) {
-    var btn = event ? event.target : null;
-    if (btn) { btn.disabled = true; btn.textContent = "Pinging…"; }
-    try {
-        var res = await apiFetch("/api/dev/ping", {
-            method: "POST",
-            credentials: "include",
-            headers: authHeaders({ "Content-Type": "application/json" }),
-            body: JSON.stringify({ providers: [name] }),
-        });
-        var d = await res.json();
-        if (d && d.pings && d.pings[name]) {
-            refreshDevMode();
-        }
-    } catch (_) {}
-    if (btn) { btn.disabled = false; btn.textContent = "Ping Now"; }
-}
-
-async function runAllHealthChecks() {
-    var btn = document.getElementById("devBtnPingAll");
-    if (btn) { btn.disabled = true; btn.textContent = "Checking…"; }
-    try {
-        var res = await apiFetch("/api/dev/ping", {
-            method: "POST",
-            credentials: "include",
-            headers: authHeaders({ "Content-Type": "application/json" }),
-            body: JSON.stringify({ providers: ["cloudflare_vision", "nvidia", "groq", "openrouter", "gemini", "pollinations", "qwen", "r2", "mongodb", "web_search", "huggingface"] }),
-        });
-        var d = await res.json();
-        if (d && d.status === "success") refreshDevMode();
-    } catch (_) {}
-    if (btn) { btn.disabled = false; btn.textContent = "Run All Health Checks"; }
-}
-
-function renderDevLog(log) {
-    var el = document.getElementById("devRoutingLog");
-    if (!log || log.length === 0) {
-        el.textContent = "[no routing entries yet]";
-        return;
-    }
-    el.innerHTML = log.slice().reverse().map(function (e) {
-        var color = e.success ? "#22c55e" : "#ef4444";
-        var time = e.timestamp ? new Date(e.timestamp * 1000).toLocaleTimeString() : "";
-        var fb = e.fallback_target ? ' <span style="color:#38bdf8;font-size:9px;">→' + esc(e.fallback_target) + '</span>' : "";
-        return '<div style="margin:2px 0;"><span style="color:' + color + ';">●</span> ' +
-            '<span style="color:#64748b;">[' + time + ']</span> ' +
-            '<span style="color:#e2e8f0;">' + esc(e.provider || '') + '</span> ' +
-            '<span style="color:#94a3b8;">' + esc(e.capability || '') + '</span> ' +
-            (e.latency_ms != null ? '<span style="color:#94a3b8;">(' + e.latency_ms + 'ms)</span>' : "") +
-            (e.error ? ' <span style="color:#ef4444;">' + esc(e.error).slice(0, 100) + '</span>' : "") + fb + '</div>';
-    }).join("");
-}
-</script>
-
-
-<script>
-// Desktop webcam capture modal (getUserMedia). Android/WebView can fall back to file input.
-var _vmCameraStream = null;
 var _vmCameraCapturedDataUrl = null;
 
 function _vmIsLikelyMobileWebView() {

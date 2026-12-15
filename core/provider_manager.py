@@ -722,3 +722,108 @@ def get_manager() -> ProviderManager:
     if _manager is None:
         _manager = ProviderManager()
     return _manager
+
+
+# ──────────────────────────────────────────────────────────────
+# Per-key provider registry (Developer Mode cards)
+# Every key in .env / os.environ gets its own dedicated card —
+# never grouped.  Priority: Primary > Fallback > Auxiliary.
+# ──────────────────────────────────────────────────────────────
+
+# (display_name, role, priority_label, [env_var_names])
+KNOWN_PROVIDERS: list[tuple[str, str, str, list[str]]] = [
+    ("Cloudflare Vision",     "Vision / Chat",        "Primary",    ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"]),
+    ("Cloudflare Flux",       "Image",                "Primary",    ["CLOUDFLARE_IMAGE_MODEL"]),
+    ("Cloudflare R2",         "Storage",              "Primary",    ["R2_ACCOUNT_ID", "R2_BUCKET", "R2_ENDPOINT"]),
+    ("NVIDIA NIM",            "Vision / Chat",        "Fallback",   ["NVIDIA_API_KEY"]),
+    ("Groq",                  "Chat",                 "Primary",    ["GROQ_API_KEY"]),
+    ("OpenRouter",            "Chat",                 "Fallback",   ["OPENROUTER_API_KEY"]),
+    ("Google Gemini",         "Chat / Vision",        "Fallback",   ["GOOGLE_GENERATIVE_AI_API_KEY"]),
+    ("Alibaba / Qwen Studio", "Video / Image",        "Primary",    ["ALIBABA_MODEL_STUDIO_API_KEY"]),
+    ("HuggingFace",           "Image / Video",        "Fallback",   ["HF_TOKEN"]),
+    ("Pollinations",          "Image",                "Fallback",   ["IMAGE_PROVIDER_FREE"]),
+    ("TinyFish",              "Web Crawl / Search",   "Primary",    ["TINYFISH_API_KEY"]),
+    ("Google Search",         "Web Search",           "Primary",    ["GOOGLE_SEARCH_API_KEY"]),
+    ("NewsCatcher",           "News Feed",            "Primary",    ["NEWSCATCHER_API_KEY"]),
+    ("Currents",              "News Feed",            "Fallback",   ["CURRENTS_API_KEY"]),
+    ("API-Sports",            "Sports Data",          "Primary",    ["API_SPORTS_KEY"]),
+    ("MongoDB",               "Database",             "Primary",    ["MONGODB_URI"]),
+    ("Pinecone",              "Vector DB",            "Primary",    ["PINECONE_API_KEY"]),
+    ("VirusTotal",            "Link Security",        "Primary",    ["VIRUSTOTAL_API_KEY"]),
+    ("Resend",                "Email",                "Primary",    ["RESEND_API_KEY"]),
+    ("OpenCode",              "Coding Agent",         "Auxiliary",  ["OPENCODE_API_KEY"]),
+]
+
+
+def _env_has_any(vars_list: list[str]) -> bool:
+    """True if *any* of the given env vars is set and non-empty."""
+    return any(str(os.getenv(v) or "").strip() for v in vars_list)
+
+
+def get_configured_providers() -> list[dict[str, Any]]:
+    """Return every configured provider as its own card entry.
+
+    Scans os.environ (which load_dotenv() already populated from .env at
+    import time) and builds one entry per known provider whose key(s) are
+    present, plus auto-discovered entries for any additional *API_KEY /
+    *TOKEN / *URI variables not already covered.
+    """
+    entries: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    covered_env: set[str] = set()
+
+    for name, role, priority, env_vars in KNOWN_PROVIDERS:
+        covered_env.update(env_vars)
+        if not _env_has_any(env_vars):
+            continue
+        key = name.lower()
+        if key in seen_names:
+            continue
+        seen_names.add(key)
+        entries.append({
+            "name": name,
+            "capability": role,
+            "priority": priority,
+            "health": "unknown",
+            "quota_remaining": None,
+            "avg_latency_ms": 0.0,
+            "total_requests": 0,
+            "_env_vars": env_vars,
+        })
+
+    # Auto-discovery: any additional *API_KEY / *TOKEN / *URI not covered above.
+    for k, v in os.environ.items():
+        kl = k.lower()
+        is_secret = kl.endswith("_api_key") or kl.endswith("_token") or kl.endswith("_uri")
+        if not is_secret:
+            continue
+        if not str(v or "").strip():
+            continue
+        if k in covered_env:
+            continue
+        # Derive a human name from the env var name.
+        base = kl
+        for suffix in ("_api_key", "_token", "_uri"):
+            if base.endswith(suffix):
+                base = base[: -len(suffix)]
+                break
+        parts = [p for p in base.split("_") if p]
+        disp = " ".join(p.capitalize() for p in parts)
+        if disp.lower() in seen_names:
+            continue
+        seen_names.add(disp.lower())
+        entries.append({
+            "name": disp,
+            "capability": "AI",
+            "priority": "Primary",
+            "health": "unknown",
+            "quota_remaining": None,
+            "avg_latency_ms": 0.0,
+            "total_requests": 0,
+            "_env_vars": [k],
+        })
+
+    # Sort so Primary first, then Fallback, then Auxiliary.
+    pri_order = {"Primary": 0, "Fallback": 1, "Auxiliary": 2}
+    entries.sort(key=lambda e: (pri_order.get(e["priority"], 9), e["name"].lower()))
+    return entries

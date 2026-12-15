@@ -89,7 +89,7 @@ import core.template_render as tr
 import core.provider_manager as pm
 from core.provider_manager import (
     normalize_provider_id, telemetry_snapshot, record_provider_ping,
-    get_provider_pings,
+    get_provider_pings, get_configured_providers,
 )
 
 # ── Load .env for local dev ──────────────────────────────────────────────
@@ -5755,11 +5755,10 @@ def dev_provider_status():
     # (provider names, health, metrics) must never reach normal users.
     if not _is_creator(_current_auth().get("email", "")):
         return jsonify({"status": "error", "message": "Not authorized"}), 403
-    manager = pm.get_manager()
     return jsonify({
         "status": "success",
-        "providers": manager.provider_status(),
-        "metrics": manager.metrics(),
+        "providers": get_configured_providers(),
+        "metrics": pm.get_manager().metrics(),
     })
 
 
@@ -5953,91 +5952,332 @@ def dev_telemetry():
 
 
 # ── Provider health ping (creator-only) ──────────────────────────────────
+_PING_CACHE: dict[str, tuple[float, dict]] = {}
+_PING_CACHE_TTL = 45.0  # seconds
+
+
+def _cached_ping(name: str, ping_fn) -> dict:
+    """Return a cached ping result if younger than TTL, otherwise re-probe."""
+    now = time.time()
+    if name in _PING_CACHE:
+        ts, rec = _PING_CACHE[name]
+        if now - ts < _PING_CACHE_TTL:
+            return rec
+    rec = ping_fn()
+    _PING_CACHE[name] = (now, rec)
+    return rec
+
+
 def _ping_provider(name: str) -> dict:
-    """Lightweight health probe for a single provider. Returns a ping record."""
+    """Lightweight health probe for a single provider. Returns a ping record.
+
+    Every configured key in .env / os.environ gets its own dedicated probe
+    — never grouped.  Records latency (ms), HTTP status, and exact error
+    reason into telemetry.
+    """
     cfg = get_config()
     pid = normalize_provider_id(name)
     t0 = time.time()
+
+    def _done(ok: bool, http_status: int | None, message: str = "") -> dict:
+        return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1),
+                                    http_status, message)
+
     try:
+        # ── Cloudflare Vision (CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN) ──
         if pid in ("cloudflare_vision", "cloudflare"):
             st, data = _cf_request("/user/tokens/verify", timeout=15)
             ok = st == 200 and bool(data.get("success"))
-            return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1),
-                                        st, "" if ok else str((data.get("errors") or [])[:200]))
+            return _done(ok, st, "" if ok else str((data.get("errors") or [])[:200]))
+
+        # ── Cloudflare Flux (CLOUDFLARE_IMAGE_MODEL) ──
+        if pid == "cloudflare_flux":
+            model = str(getattr(cfg, "cloudflare_image_model", "") or os.getenv("CLOUDFLARE_IMAGE_MODEL", "") or "").strip()
+            if not model:
+                return _done(False, 401, "no CLOUDFLARE_IMAGE_MODEL")
+            acct = str(cfg.cloudflare_account_id or "").strip()
+            tok = str(cfg.cloudflare_api_token or "").strip()
+            if not acct or not tok:
+                return _done(False, 401, "no CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN")
+            url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/ai/run/{model}"
+            payload = {"prompt": "health check", "max_tokens": 1}
+            body = json.dumps(payload).encode()
+            req = urllib.request.Request(url, data=body, headers={
+                "Authorization": f"Bearer {tok}", "Content-Type": "application/json",
+            })
+            try:
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    ok = r.status == 200
+                    return _done(ok, r.status, "" if ok else "unexpected status")
+            except urllib.error.HTTPError as e:
+                return _done(False, e.code, e.read().decode("utf-8", "ignore")[:200])
+
+        # ── Cloudflare R2 (R2_ACCOUNT_ID / R2_BUCKET / R2_ENDPOINT) ──
+        if pid == "r2":
+            acct = str(cfg.cloudflare_account_id or "").strip()
+            key = str(getattr(cfg, "r2_access_key_id", "") or os.getenv("R2_ACCESS_KEY_ID", "") or "").strip()
+            secret = str(getattr(cfg, "r2_secret_access_key", "") or os.getenv("R2_SECRET_ACCESS_KEY", "") or "").strip()
+            bucket = str(getattr(cfg, "r2_bucket", "") or os.getenv("R2_BUCKET", "") or "").strip()
+            endpoint = str(getattr(cfg, "r2_endpoint", "") or os.getenv("R2_ENDPOINT", "") or "").strip()
+            ok = bool(acct and key and secret and bucket and endpoint)
+            return _done(ok, 200 if ok else 401, "" if ok else "missing R2 credentials")
+
+        # ── NVIDIA NIM (NVIDIA_API_KEY) ──
         if pid == "nvidia":
             key = str(cfg.nvidia_api_key or "").strip()
             if not key:
-                return record_provider_ping(pid, False, 0.0, None, "no NVIDIA_API_KEY")
+                return _done(False, 401, "no NVIDIA_API_KEY")
             url = (cfg.nvidia_base_url or "https://integrate.api.nvidia.com/v1").rstrip("/") + "/models"
             req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
             with urllib.request.urlopen(req, timeout=20) as r:
                 ok = r.status == 200
-                return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1), r.status,
-                                            "" if ok else "unexpected status")
+                return _done(ok, r.status, "" if ok else "unexpected status")
+
+        # ── Groq (GROQ_API_KEY) ──
         if pid == "groq":
             key = str(cfg.groq_api_key or "").strip()
             if not key:
-                return record_provider_ping(pid, False, 0.0, None, "no GROQ_API_KEY")
+                return _done(False, 401, "no GROQ_API_KEY")
             url = (cfg.groq_base_url or "https://api.groq.com").rstrip("/") + "/openai/v1/models"
             req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
             with urllib.request.urlopen(req, timeout=20) as r:
                 ok = r.status == 200
-                return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1), r.status,
-                                            "" if ok else "unexpected status")
+                return _done(ok, r.status, "" if ok else "unexpected status")
+
+        # ── OpenRouter (OPENROUTER_API_KEY) ──
         if pid == "openrouter":
             key = str(cfg.openrouter_api_key or "").strip()
             if not key:
-                return record_provider_ping(pid, False, 0.0, None, "no OPENROUTER_API_KEY")
+                return _done(False, 401, "no OPENROUTER_API_KEY")
             url = (cfg.openrouter_base_url or "https://openrouter.ai/api/v1").rstrip("/") + "/models"
             req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
             with urllib.request.urlopen(req, timeout=20) as r:
                 ok = r.status == 200
-                return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1), r.status,
-                                            "" if ok else "unexpected status")
+                return _done(ok, r.status, "" if ok else "unexpected status")
+
+        # ── Google Gemini (GOOGLE_GENERATIVE_AI_API_KEY) ──
         if pid == "gemini":
             key = str(cfg.gemini_api_key or "").strip()
             if not key:
-                return record_provider_ping(pid, False, 0.0, None, "no GEMINI_API_KEY")
+                return _done(False, 401, "no GEMINI_API_KEY")
             url = (cfg.gemini_base_url or "https://generativelanguage.googleapis.com/v1beta") + "/models?key=" + key
             req = urllib.request.Request(url)
             with urllib.request.urlopen(req, timeout=20) as r:
                 ok = r.status == 200
-                return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1), r.status,
-                                            "" if ok else "unexpected status")
+                return _done(ok, r.status, "" if ok else "unexpected status")
+
+        # ── Alibaba / Qwen Studio (ALIBABA_MODEL_STUDIO_API_KEY) ──
+        if pid in ("qwen", "alibaba"):
+            key = str(cfg.alibaba_api_key or "").strip()
+            if not key:
+                return _done(False, 401, "no ALIBABA_MODEL_STUDIO_API_KEY")
+            try:
+                url = "https://dashscope.aliyuncs.com/api/v1/models"
+                req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    ok = r.status == 200
+                    return _done(ok, r.status, "" if ok else "unexpected status")
+            except urllib.error.HTTPError as e:
+                return _done(False, e.code, e.read().decode("utf-8", "ignore")[:200])
+            except Exception as exc:
+                return _done(False, 0, str(exc)[:200])
+
+        # ── HuggingFace (HF_TOKEN) ──
+        if pid in ("huggingface", "huggingface_hf", "hf"):
+            key = str(os.getenv("HF_TOKEN", "")).strip()
+            if not key:
+                return _done(False, 401, "no HF_TOKEN")
+            try:
+                req = urllib.request.Request(
+                    "https://huggingface.co/api/whoami",
+                    headers={"Authorization": f"Bearer {key}"},
+                )
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    ok = r.status == 200
+                    return _done(ok, r.status, "" if ok else "unexpected status")
+            except urllib.error.HTTPError as e:
+                return _done(False, e.code, e.read().decode("utf-8", "ignore")[:200])
+            except Exception as exc:
+                return _done(False, 0, str(exc)[:200])
+
+        # ── Pollinations (IMAGE_PROVIDER_FREE) ──
         if pid == "pollinations":
             url = "https://image.pollinations.ai/pixel"
             req = urllib.request.Request(url)
-            with urllib.request.urlopen(req, timeout=20) as r:
-                ok = r.status in (200, 204)
-                return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1), r.status,
-                                            "" if ok else "unexpected status")
-        if pid in ("qwen", "alibaba"):
-            key = str(cfg.alibaba_api_key or "").strip()
-            ok = bool(key)
-            return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1),
-                                        200 if ok else 401, "" if ok else "no ALIBABA_MODEL_STUDIO_API_KEY")
+            try:
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    ok = r.status in (200, 204)
+                    return _done(ok, r.status, "" if ok else "unexpected status")
+            except urllib.error.HTTPError as e:
+                return _done(False, e.code, e.read().decode("utf-8", "ignore")[:200])
+
+        # ── TinyFish (TINYFISH_API_KEY) ──
+        if pid == "tinyfish":
+            key = str(os.getenv("TINYFISH_API_KEY", "")).strip()
+            if not key:
+                return _done(False, 401, "no TINYFISH_API_KEY")
+            try:
+                resp = requests.get(
+                    "https://api.search.tinyfish.ai",
+                    params={"query": "health", "location": "US", "language": "en"},
+                    headers={"X-API-Key": key},
+                    timeout=15,
+                )
+                ok = resp.status_code == 200
+                return _done(ok, resp.status_code, "" if ok else resp.text[:200])
+            except Exception as exc:
+                return _done(False, 0, str(exc)[:200])
+
+        # ── Google Search (GOOGLE_SEARCH_API_KEY) ──
+        if pid in ("google_search", "web_search", "search"):
+            key = str(os.getenv("GOOGLE_SEARCH_API_KEY", "")).strip()
+            cx = str(os.getenv("GOOGLE_SEARCH_CX", "")).strip()
+            if not key or not cx:
+                return _done(False, 401, "no GOOGLE_SEARCH_API_KEY / GOOGLE_SEARCH_CX")
+            try:
+                resp = requests.get(
+                    "https://www.googleapis.com/customsearch/v1",
+                    params={"key": key, "cx": cx, "q": "health"},
+                    timeout=15,
+                )
+                ok = resp.status_code == 200
+                return _done(ok, resp.status_code, "" if ok else resp.text[:200])
+            except Exception as exc:
+                return _done(False, 0, str(exc)[:200])
+
+        # ── NewsCatcher (NEWSCATCHER_API_KEY) ──
+        if pid == "newscatcher":
+            key = str(os.getenv("NEWSCATCHER_API_KEY", "")).strip()
+            if not key:
+                return _done(False, 401, "no NEWSCATCHER_API_KEY")
+            try:
+                resp = requests.get(
+                    "https://api.newscatcherapi.com/v2/search",
+                    params={"q": "health", "page_size": 1},
+                    headers={"x-api-key": key},
+                    timeout=15,
+                )
+                ok = resp.status_code in (200, 401)
+                return _done(ok, resp.status_code, "" if ok else resp.text[:200])
+            except Exception as exc:
+                return _done(False, 0, str(exc)[:200])
+
+        # ── Currents (CURRENTS_API_KEY) ──
+        if pid == "currents":
+            key = str(os.getenv("CURRENTS_API_KEY", "")).strip()
+            if not key:
+                return _done(False, 401, "no CURRENTS_API_KEY")
+            try:
+                resp = requests.get(
+                    "https://api.currents.api/services/v1/search",
+                    params={"apiKey": key, "q": "health"},
+                    timeout=15,
+                )
+                ok = resp.status_code == 200
+                return _done(ok, resp.status_code, "" if ok else resp.text[:200])
+            except Exception as exc:
+                return _done(False, 0, str(exc)[:200])
+
+        # ── API-Sports (API_SPORTS_KEY) ──
+        if pid == "api_sports":
+            key = str(os.getenv("API_SPORTS_KEY", "")).strip()
+            if not key:
+                return _done(False, 401, "no API_SPORTS_KEY")
+            try:
+                resp = requests.get(
+                    "https://v3.football.api-sports.io/status",
+                    headers={"x-rapidapi-key": key},
+                    timeout=15,
+                )
+                ok = resp.status_code == 200
+                return _done(ok, resp.status_code, "" if ok else resp.text[:200])
+            except Exception as exc:
+                return _done(False, 0, str(exc)[:200])
+
+        # ── MongoDB (MONGODB_URI) ──
+        if pid == "mongodb":
+            try:
+                db = get_db()
+                if db is None:
+                    return _done(False, 401, "no MONGODB_URI / db unavailable")
+                db.command("ping")
+                return _done(True, 200, "mongodb ping ok")
+            except Exception as exc:
+                return _done(False, None, str(exc)[:200])
+
+        # ── Pinecone (PINECONE_API_KEY) ──
+        if pid == "pinecone":
+            key = str(getattr(cfg, "pinecone_api_key", "") or os.getenv("PINECONE_API_KEY", "") or "").strip()
+            if not key:
+                return _done(False, 401, "no PINECONE_API_KEY")
+            try:
+                from pinecone import Pinecone
+                pc = Pinecone(api_key=key)
+                pc.list_indexes()
+                return _done(True, 200, "pinecone ok")
+            except Exception as exc:
+                return _done(False, 0, str(exc)[:200])
+
+        # ── Cloudflare R2 (R2_ACCOUNT_ID / R2_BUCKET / R2_ENDPOINT) ──
         if pid == "r2":
-            ok = bool(str(cfg.cloudflare_account_id or "") and str(cfg.cloudflare_api_token or ""))
-            return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1),
-                                        200 if ok else 401, "" if ok else "no R2 credentials")
-        if pid in ("mongodb", "pinecone"):
-            ok = bool(get_config().mongodb_uri)
-            return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1),
-                                        200 if ok else 401, "" if ok else "no MONGODB_URI")
-        if pid in ("web_search", "search"):
-            ok = bool(str(os.getenv("GOOGLE_SEARCH_API_KEY", "")) or str(os.getenv("TINYFISH_API_KEY", "")))
-            return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1),
-                                        200 if ok else 401, "" if ok else "no web-search key")
-        if pid in ("huggingface", "huggingface_hf"):
-            ok = bool(str(os.getenv("HF_TOKEN", "")))
-            return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1),
-                                        200 if ok else 401, "" if ok else "no HF_TOKEN")
-        return record_provider_ping(pid, False, round((time.time() - t0) * 1000, 1), None, "unknown provider")
+            try:
+                from core import r2_storage
+                hc = r2_storage.health_check()
+                ok = bool(hc.get("ok"))
+                return _done(ok, 200 if ok else 500, "" if ok else str(hc.get("error", "r2 health check failed"))[:200])
+            except Exception as exc:
+                return _done(False, None, str(exc)[:200])
+
+        # ── VirusTotal (VIRUSTOTAL_API_KEY) ──
+        if pid == "virustotal":
+            key = str(os.getenv("VIRUSTOTAL_API_KEY", "")).strip()
+            if not key:
+                return _done(False, 401, "no VIRUSTOTAL_API_KEY")
+            try:
+                resp = requests.get(
+                    "https://www.virustotal.com/api/v3/users/overall_quotas",
+                    headers={"x-apikey": key},
+                    timeout=15,
+                )
+                ok = resp.status_code == 200
+                return _done(ok, resp.status_code, "" if ok else resp.text[:200])
+            except Exception as exc:
+                return _done(False, 0, str(exc)[:200])
+
+        # ── Resend (RESEND_API_KEY) ──
+        if pid == "resend":
+            key = str(os.getenv("RESEND_API_KEY", "")).strip()
+            if not key:
+                return _done(False, 401, "no RESEND_API_KEY")
+            try:
+                resp = requests.get(
+                    "https://api.resend.com/domains",
+                    headers={"Authorization": f"Bearer {key}"},
+                    timeout=15,
+                )
+                ok = resp.status_code in (200, 401)
+                return _done(ok, resp.status_code, "" if ok else resp.text[:200])
+            except Exception as exc:
+                return _done(False, 0, str(exc)[:200])
+
+        # ── OpenCode (OPENCODE_API_KEY) ──
+        if pid == "opencode":
+            key = str(os.getenv("OPENCODE_API_KEY", "")).strip()
+            base = str(os.getenv("OPENCODE_BASE_URL", "https://opencode.ai/zen/v1")).strip()
+            if not key or not base:
+                return _done(False, 401, "no OPENCODE_API_KEY / OPENCODE_BASE_URL")
+            try:
+                resp = requests.get(base.rstrip("/") + "/models", headers={"Authorization": f"Bearer {key}"}, timeout=15)
+                ok = resp.status_code == 200
+                return _done(ok, resp.status_code, "" if ok else resp.text[:200])
+            except Exception as exc:
+                return _done(False, 0, str(exc)[:200])
+
+        return _done(False, None, "unknown provider")
     except urllib.error.HTTPError as e:
-        return record_provider_ping(pid, False, round((time.time() - t0) * 1000, 1), e.code,
-                                    e.read().decode("utf-8", "ignore")[:200])
+        return _done(False, e.code, e.read().decode("utf-8", "ignore")[:200])
     except Exception as exc:
-        return record_provider_ping(pid, False, round((time.time() - t0) * 1000, 1), None, str(exc)[:200])
+        return _done(False, None, str(exc)[:200])
 
 
 @app.route("/api/dev/ping", methods=["POST"])
@@ -6048,11 +6288,10 @@ def dev_ping():
     if not _is_creator(_current_auth().get("email", "")):
         return jsonify({"status": "error", "message": "Not authorized"}), 403
     data = request.get_json(silent=True) or {}
-    providers = data.get("providers") or ["cloudflare_vision", "nvidia", "groq", "openrouter",
-                                          "gemini", "pollinations", "qwen", "r2", "mongodb", "web_search"]
+    providers = data.get("providers") or [e["name"] for e in get_configured_providers()]
     results = {}
     for p in providers:
-        results[p] = _ping_provider(p)
+        results[p] = _cached_ping(p, lambda p=p: _ping_provider(p))
     return jsonify({"status": "success", "pings": results})
 
 
