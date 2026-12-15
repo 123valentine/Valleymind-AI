@@ -4835,6 +4835,7 @@ var _devEcgRunning = false;
 var _devEcgRaf = null;
 var _devEcgCanvases = {};
 var _devEcgPhase = 0;
+var _devAutoRefresh = null;
 
 function openDeveloperMode() {
     if (typeof _vmIsCreator === "undefined" || !_vmIsCreator) {
@@ -4842,12 +4843,18 @@ function openDeveloperMode() {
     }
     document.getElementById("devModeOverlay").style.display = "flex";
     runAllHealthChecks();
+    // Auto-refresh telemetry / routing log every 3s while Developer Mode is open.
+    if (_devAutoRefresh) clearInterval(_devAutoRefresh);
+    _devAutoRefresh = setInterval(function () {
+        try { refreshDevMode(); } catch (_) {}
+    }, 3000);
 }
 function closeDeveloperMode() {
     document.getElementById("devModeOverlay").style.display = "none";
     closeDevDiagnostic();
     _devEcgRunning = false;
     if (_devEcgRaf) { cancelAnimationFrame(_devEcgRaf); _devEcgRaf = null; }
+    if (_devAutoRefresh) { clearInterval(_devAutoRefresh); _devAutoRefresh = null; }
 }
 function closeDevDiagnostic() {
     var p = document.getElementById("devDiagnosticPanel");
@@ -4974,7 +4981,9 @@ function renderProviderGrid(providers, telemetry, pings, cfScan) {
         var pct = recent.length ? Math.round((okCount / recent.length) * 100) : 0;
         var severity = ping.severity || (p.health || "unknown");
         var latency = ping.latency_ms != null ? ping.latency_ms : (p.avg_latency_ms || 0);
-        var reqs = ping.http_status != null ? 1 : (p.total_requests || 0);
+        // Live request counter: counts every telemetry entry for this key so it
+        // increments whenever the key is actually called (chat / vision / probe).
+        var reqs = recent.length;
         var color = devHealthColor(severity, latency);
         var glow = devGlowClass(severity);
         var dispPct = devPct(severity, pct);
@@ -4984,12 +4993,23 @@ function renderProviderGrid(providers, telemetry, pings, cfScan) {
                          severity === "warning" || severity === "degraded" ? "Warning" : "Healthy";
         var card = document.createElement("div");
         card.className = "dev-provider-card " + glow;
-        card.style.cssText = "background:rgba(0,0,0,0.35);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:10px;cursor:pointer;transition:all .18s;display:flex;flex-direction:column;gap:6px;";
+        // Calm static card: fixed background color derived from status (never
+        // animated), inline computed dot/border colors so nothing is grey.
+        var cardBg = color === "#22c55e" ? "rgba(34,197,94,0.08)" :
+                     color === "#f59e0b" ? "rgba(245,158,11,0.08)" :
+                     color === "#ef4444" ? "rgba(239,68,68,0.08)" :
+                     "rgba(0,0,0,0.35)";
+        var cardBorder = color === "#94a3b8" ? "rgba(255,255,255,0.06)" : color;
+        card.style.cssText = "background:" + cardBg + ";border:1px solid " + cardBorder + ";border-radius:10px;padding:10px;cursor:pointer;transition:all .18s;display:flex;flex-direction:column;gap:6px;";
         card.onclick = function () { openDevDiagnostic(name, p, tel, ping, cfScan); };
         var lastErr = "";
         for (var i = recent.length - 1; i >= 0; i--) { if (!recent[i].success) { lastErr = (recent[i].error || "").slice(0, 50); break; } }
-        // ECG strip canvas
+        // ECG strip canvas: static baseline indicator on the main grid (no
+        // simultaneous fast waves across 20 cards — keeps the grid calm).
         var ecgId = "dev-ecg-" + normalizeId(name);
+        var ecgStyle = severity === "failing" || severity === "down" ? "rgba(239,68,68,0.35)" :
+                       severity === "warning" ? "rgba(245,158,11,0.35)" :
+                       color;
         card.innerHTML =
             '<div style="display:flex;align-items:center;justify-content:space-between;">' +
             '<span style="color:#e2e8f0;font-size:12px;font-weight:700;font-family:\'Inter\',sans-serif;">' + esc(name) + '</span>' +
@@ -5009,7 +5029,7 @@ function renderProviderGrid(providers, telemetry, pings, cfScan) {
             '</div>' +
             (lastErr ? '<div style="font-size:8.5px;color:#ef4444;font-family:\'Inter\',sans-serif;margin-top:2px;">' + esc(lastErr) + '</div>' : "");
         grid.appendChild(card);
-        // Register this canvas for the ECG loop
+        // Register this canvas for the ECG loop (slow, calm, one shared phase).
         if (!_devEcgCanvases) _devEcgCanvases = {};
         _devEcgCanvases[ecgId] = { color: color, severity: severity, okPct: dispPct, name: name };
     });
@@ -5021,7 +5041,7 @@ function renderProviderGrid(providers, telemetry, pings, cfScan) {
 
 function devEcgTick() {
     if (!_devEcgRunning) return;
-    _devEcgPhase += 0.05;
+    _devEcgPhase += 0.02;  // slow shared phase (~1 sweep every 4 seconds)
     var t = _devEcgPhase;
     for (var id in _devEcgCanvases) {
         var c = document.getElementById(id);
@@ -5032,44 +5052,46 @@ function devEcgTick() {
         var color = info.color || "#94a3b8";
         var severity = (info.severity || "unknown").toLowerCase();
         var okPct = info.okPct || 0;
+        var isDiagnostic = id.indexOf("-diag-") >= 0;
         ctx.clearRect(0, 0, w, h);
-        ctx.lineWidth = 1.6;
         ctx.lineCap = "round";
         ctx.lineJoin = "round";
-        // Sweep trail (fading)
+        // Fading sweep trail (always drawn, subtle)
         ctx.strokeStyle = "rgba(255,255,255,0.03)";
+        ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(0, h/2); ctx.lineTo(w, h/2);
         ctx.stroke();
-        // Determine waveform shape by severity
+        ctx.lineWidth = isDiagnostic ? 2.2 : 1.4;
         var amp = h * 0.35;
         var mid = h / 2;
-        var speed = severity === "failing" || severity === "down" ? 1.2 : (severity === "warning" ? 0.8 : 1.0);
+        var speed = severity === "failing" || severity === "down" ? 1.0 : (severity === "warning" ? 0.7 : 0.85);
         ctx.beginPath();
         ctx.strokeStyle = color;
         ctx.shadowColor = color;
-        ctx.shadowBlur = severity === "failing" || severity === "down" ? 14 : (severity === "warning" ? 8 : 0);
+        ctx.shadowBlur = isDiagnostic ? (severity === "failing" || severity === "down" ? 14 : (severity === "warning" ? 8 : 0)) : 0;
         var x = 0;
         while (x < w) {
-            var phase = (x / w) * 4 + t * speed;
+            var phase = (x / w) * 6 + t * speed;
             var y;
             if (severity === "failing" || severity === "down") {
-                // Flatline with occasional jagged error spikes
-                y = mid + Math.random() * 2;
-                if (Math.sin(phase * 3) > 0.96) y = mid - amp * (0.4 + Math.random() * 0.6);
-            } else if (severity === "warning") {
-                // Slower irregular amber pulse
-                y = mid + Math.sin(phase) * amp * 0.5 + Math.sin(phase * 2.3) * amp * 0.25;
-            } else {
-                // Healthy green ECG: baseline + QRS spike + T wave
-                var beat = Math.sin(phase * 2.2);
+                // Flatline with rare jagged error spikes + failure timestamp marker
                 y = mid;
-                if (beat > 0.88) y = mid - amp;                       // R spike up
-                else if (beat > 0.75) y = mid - amp * 0.35;          // Q
-                else if (beat > 0.62) y = mid + amp * 0.25;          // S
-                else if (beat > 0.45) y = mid + amp * 0.12;          // T
+                if (Math.sin(phase * 2) > 0.985) y = mid - amp * (0.5 + Math.random() * 0.5);
+            } else if (severity === "warning") {
+                y = mid + Math.sin(phase) * amp * 0.45 + Math.sin(phase * 2.1) * amp * 0.2;
+            } else if (isDiagnostic) {
+                // Healthy & Idle / Actively Called: smooth slow heartbeat sweep
+                var beat = Math.sin(phase * 2.0);
+                y = mid;
+                if (beat > 0.90) y = mid - amp * 0.9;            // R spike up
+                else if (beat > 0.80) y = mid - amp * 0.3;       // Q
+                else if (beat > 0.65) y = mid + amp * 0.25;      // S
+                else if (beat > 0.48) y = mid + amp * 0.1;       // T
                 else y = mid;
-                if (okPct < 100 && Math.random() > 0.97) y += (Math.random() - 0.5) * amp * 0.5; // occasional skip
+            } else {
+                // Grid card: static baseline indicator (calm, no animated waves)
+                y = mid;
             }
             ctx.lineTo(x, y);
             x += 1.5;
@@ -5123,13 +5145,15 @@ function renderDevLog(log) {
     el.innerHTML = log.slice().reverse().map(function (e) {
         var color = e.success ? "#22c55e" : "#ef4444";
         var time = e.timestamp ? new Date(e.timestamp * 1000).toLocaleTimeString() : "";
+        var pipeline = e.kind ? (' [' + esc(e.kind) + ']') : '';
         var fb = e.fallback_target ? ' <span style="color:#38bdf8;font-size:9px;">→' + esc(e.fallback_target) + '</span>' : "";
+        var detail = e.detail ? ' <span style="color:#94a3b8;font-size:9px;">' + esc(e.detail).slice(0, 80) + '</span>' : "";
         return '<div style="margin:2px 0;"><span style="color:' + color + ';">●</span> ' +
             '<span style="color:#64748b;">[' + time + ']</span> ' +
-            '<span style="color:#e2e8f0;">' + esc(e.provider || '') + '</span> ' +
+            '<span style="color:#e2e8f0;">' + esc(e.provider || '') + '</span>' + pipeline + ' ' +
             '<span style="color:#94a3b8;">' + esc(e.capability || '') + '</span> ' +
             (e.latency_ms != null ? '<span style="color:#94a3b8;">(' + e.latency_ms + 'ms)</span>' : "") +
-            (e.error ? ' <span style="color:#ef4444;">' + esc(e.error).slice(0, 100) + '</span>' : "") + fb + '</div>';
+            (e.error ? ' <span style="color:#ef4444;">' + esc(e.error).slice(0, 100) + '</span>' : "") + detail + fb + '</div>';
     }).join("");
 }
 
@@ -19982,6 +20006,38 @@ window.send = async function () {
         });
         if (typeof _vmSyncLegacyAttachments === 'function') _vmSyncLegacyAttachments();
         if (typeof renderComposerChips === 'function') renderComposerChips();
+    }
+
+    // If the stream/fallback produced no assistant bubble but video analysis
+    // succeeded, render the synthesized video breakdown so the user always gets
+    // the full video analysis instead of being left on "Sending...".
+    if (_vidCount > 0 && !bubbleEl && !fullReply &&
+        _vmVisionResults && _vmVisionResults.videoDesc) {
+        try {
+            var _vmVidReply = _vmVisionResults.videoDesc;
+            var _vmVidWrapper = _vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper)
+                ? _regenCtx.wrapper : null;
+            if (_vmVidWrapper) {
+                VMFinalizeStreamedAssistant(_vmVidWrapper, _vmVidReply);
+            } else {
+                addMessage(_vmVidReply, "ai");
+            }
+            // Attach the activity tracker above the bubble.
+            try {
+                var _vmVidMsgs = document.getElementById("messages");
+                var _vmVidTarget = _vmVidWrapper || (_vmVidMsgs ? _vmVidMsgs.lastElementChild : null);
+                var _vmVidBubble = _vmVidTarget ? _vmVidTarget.querySelector(".bubble") : null;
+                if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) {
+                    if (_vmVidBubble) _vmVidBubble.insertBefore(thinking._vmActivity.rootEl, _vmVidBubble.firstChild);
+                    thinking._vmActivity.finish(true);
+                }
+                VMCollapseThinkingIndicator(thinking);
+                removeThinkingIndicator(thinking);
+            } catch (e) {}
+            if (currentChatId) saveLastChatId(currentChatId);
+        } catch (e) {
+            console.warn("[stream] video analysis fallback render failed:", e);
+        }
     }
 
     // Cleanup abort state and restore send button icon.

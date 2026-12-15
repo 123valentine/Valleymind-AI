@@ -5779,7 +5779,7 @@ def dev_routing_log():
 
 
 # ── Cloudflare model scan + token verify (creator-only) ──────────────────
-def _cf_request(path: str, timeout: int = 20):
+def _cf_request(path: str, timeout: int = 5):
     """Make a bearer-authenticated GET to the Cloudflare API. Returns (status, json)."""
     cfg = get_config()
     token = str(cfg.cloudflare_api_token or "").strip()
@@ -5986,7 +5986,7 @@ def _ping_provider(name: str) -> dict:
     try:
         # ── Cloudflare Vision (CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN) ──
         if pid in ("cloudflare_vision", "cloudflare"):
-            st, data = _cf_request("/user/tokens/verify", timeout=15)
+            st, data = _cf_request("/user/tokens/verify", timeout=5)
             ok = st == 200 and bool(data.get("success"))
             return _done(ok, st, "" if ok else str((data.get("errors") or [])[:200]))
 
@@ -6006,7 +6006,7 @@ def _ping_provider(name: str) -> dict:
                 "Authorization": f"Bearer {tok}", "Content-Type": "application/json",
             })
             try:
-                with urllib.request.urlopen(req, timeout=20) as r:
+                with urllib.request.urlopen(req, timeout=5) as r:
                     ok = r.status == 200
                     return _done(ok, r.status, "" if ok else "unexpected status")
             except urllib.error.HTTPError as e:
@@ -6029,7 +6029,7 @@ def _ping_provider(name: str) -> dict:
                 return _done(False, 401, "no NVIDIA_API_KEY")
             url = (cfg.nvidia_base_url or "https://integrate.api.nvidia.com/v1").rstrip("/") + "/models"
             req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with urllib.request.urlopen(req, timeout=5) as r:
                 ok = r.status == 200
                 return _done(ok, r.status, "" if ok else "unexpected status")
 
@@ -6040,7 +6040,7 @@ def _ping_provider(name: str) -> dict:
                 return _done(False, 401, "no GROQ_API_KEY")
             url = (cfg.groq_base_url or "https://api.groq.com").rstrip("/") + "/openai/v1/models"
             req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with urllib.request.urlopen(req, timeout=5) as r:
                 ok = r.status == 200
                 return _done(ok, r.status, "" if ok else "unexpected status")
 
@@ -6051,7 +6051,7 @@ def _ping_provider(name: str) -> dict:
                 return _done(False, 401, "no OPENROUTER_API_KEY")
             url = (cfg.openrouter_base_url or "https://openrouter.ai/api/v1").rstrip("/") + "/models"
             req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with urllib.request.urlopen(req, timeout=5) as r:
                 ok = r.status == 200
                 return _done(ok, r.status, "" if ok else "unexpected status")
 
@@ -6062,7 +6062,7 @@ def _ping_provider(name: str) -> dict:
                 return _done(False, 401, "no GEMINI_API_KEY")
             url = (cfg.gemini_base_url or "https://generativelanguage.googleapis.com/v1beta") + "/models?key=" + key
             req = urllib.request.Request(url)
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with urllib.request.urlopen(req, timeout=5) as r:
                 ok = r.status == 200
                 return _done(ok, r.status, "" if ok else "unexpected status")
 
@@ -6074,7 +6074,7 @@ def _ping_provider(name: str) -> dict:
             try:
                 url = "https://dashscope.aliyuncs.com/api/v1/models"
                 req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
-                with urllib.request.urlopen(req, timeout=20) as r:
+                with urllib.request.urlopen(req, timeout=5) as r:
                     ok = r.status == 200
                     return _done(ok, r.status, "" if ok else "unexpected status")
             except urllib.error.HTTPError as e:
@@ -6092,7 +6092,7 @@ def _ping_provider(name: str) -> dict:
                     "https://huggingface.co/api/whoami",
                     headers={"Authorization": f"Bearer {key}"},
                 )
-                with urllib.request.urlopen(req, timeout=20) as r:
+                with urllib.request.urlopen(req, timeout=5) as r:
                     ok = r.status == 200
                     return _done(ok, r.status, "" if ok else "unexpected status")
             except urllib.error.HTTPError as e:
@@ -6105,7 +6105,7 @@ def _ping_provider(name: str) -> dict:
             url = "https://image.pollinations.ai/pixel"
             req = urllib.request.Request(url)
             try:
-                with urllib.request.urlopen(req, timeout=20) as r:
+                with urllib.request.urlopen(req, timeout=5) as r:
                     ok = r.status in (200, 204)
                     return _done(ok, r.status, "" if ok else "unexpected status")
             except urllib.error.HTTPError as e:
@@ -6121,7 +6121,7 @@ def _ping_provider(name: str) -> dict:
                     "https://api.search.tinyfish.ai",
                     params={"query": "health", "location": "US", "language": "en"},
                     headers={"X-API-Key": key},
-                    timeout=15,
+                    timeout=5,
                 )
                 ok = resp.status_code == 200
                 return _done(ok, resp.status_code, "" if ok else resp.text[:200])
@@ -6138,7 +6138,7 @@ def _ping_provider(name: str) -> dict:
                 resp = requests.get(
                     "https://www.googleapis.com/customsearch/v1",
                     params={"key": key, "cx": cx, "q": "health"},
-                    timeout=15,
+                    timeout=5,
                 )
                 ok = resp.status_code == 200
                 return _done(ok, resp.status_code, "" if ok else resp.text[:200])
@@ -6155,7 +6155,7 @@ def _ping_provider(name: str) -> dict:
                     "https://api.newscatcherapi.com/v2/search",
                     params={"q": "health", "page_size": 1},
                     headers={"x-api-key": key},
-                    timeout=15,
+                    timeout=5,
                 )
                 ok = resp.status_code in (200, 401)
                 return _done(ok, resp.status_code, "" if ok else resp.text[:200])
@@ -6171,7 +6171,7 @@ def _ping_provider(name: str) -> dict:
                 resp = requests.get(
                     "https://api.currents.api/services/v1/search",
                     params={"apiKey": key, "q": "health"},
-                    timeout=15,
+                    timeout=5,
                 )
                 ok = resp.status_code == 200
                 return _done(ok, resp.status_code, "" if ok else resp.text[:200])
@@ -6187,7 +6187,7 @@ def _ping_provider(name: str) -> dict:
                 resp = requests.get(
                     "https://v3.football.api-sports.io/status",
                     headers={"x-rapidapi-key": key},
-                    timeout=15,
+                    timeout=5,
                 )
                 ok = resp.status_code == 200
                 return _done(ok, resp.status_code, "" if ok else resp.text[:200])
@@ -6237,7 +6237,7 @@ def _ping_provider(name: str) -> dict:
                 resp = requests.get(
                     "https://www.virustotal.com/api/v3/users/overall_quotas",
                     headers={"x-apikey": key},
-                    timeout=15,
+                    timeout=5,
                 )
                 ok = resp.status_code == 200
                 return _done(ok, resp.status_code, "" if ok else resp.text[:200])
@@ -6253,7 +6253,7 @@ def _ping_provider(name: str) -> dict:
                 resp = requests.get(
                     "https://api.resend.com/domains",
                     headers={"Authorization": f"Bearer {key}"},
-                    timeout=15,
+                    timeout=5,
                 )
                 ok = resp.status_code in (200, 401)
                 return _done(ok, resp.status_code, "" if ok else resp.text[:200])
@@ -6267,7 +6267,7 @@ def _ping_provider(name: str) -> dict:
             if not key or not base:
                 return _done(False, 401, "no OPENCODE_API_KEY / OPENCODE_BASE_URL")
             try:
-                resp = requests.get(base.rstrip("/") + "/models", headers={"Authorization": f"Bearer {key}"}, timeout=15)
+                resp = requests.get(base.rstrip("/") + "/models", headers={"Authorization": f"Bearer {key}"}, timeout=5)
                 ok = resp.status_code == 200
                 return _done(ok, resp.status_code, "" if ok else resp.text[:200])
             except Exception as exc:
