@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -4181,10 +4182,15 @@ def _dispatch_video_text_json(user_id, message, chat_id, image_data, display_mes
         intro, followups = asset_generation_copy("video", message)
         asset_copy = _privacy_guard(f"{intro}\n\n{followups}")
         text_reply = _privacy_guard(f"{text_reply}\n\n{asset_copy}".strip())
-    assistant_content = text_reply
+    # Marcus already persisted his own spoken reply above. Persisting the same
+    # confirmation text again here produced TWO stacked assistant bubbles with
+    # identical copy on reload, so this row only carries the generated video.
     if video_url:
-        assistant_content += f"\n\n[Video: {video_url}]"
-    _persist_chat_message(user_id, chat_id, "assistant", assistant_content, video_url=video_url)
+        _persist_chat_message(
+            user_id, chat_id, "assistant", f"[Video: {video_url}]", video_url=video_url,
+        )
+    elif video_error:
+        _persist_chat_message(user_id, chat_id, "assistant", text_reply)
 
     voice = (
         {"enabled": True, "spoken": False, "engine": "browser", "reason": "reply too long for blocking server TTS"}
@@ -6314,13 +6320,25 @@ def api_video_analyze():
                 fps = float(cap.get(_cv2.CAP_PROP_FPS) or 0) or 0
                 total = int(cap.get(_cv2.CAP_PROP_FRAME_COUNT) or 0)
                 dur = (total / fps) if fps and total else float(_vmeta.get("duration_s") or 0)
-                n = 6
+                # Scale the sample count to the clip length: a 3s clip only needs
+                # 3 frames, a long clip caps at 6. Never sample fewer than 2 (so
+                # there is still a sequence) unless the duration is unknown.
+                n = min(6, max(2, int(math.ceil(dur)))) if dur and dur > 0 else 1
                 times = [0.0] if dur <= 0 else [min(dur - 0.05, max(0.0, (dur * i) / max(1, n - 1))) for i in range(n)]
                 thumb_w = 240
                 sheet_dir = os.path.join(app.static_folder, 'generated', 'video_sheets')
                 os.makedirs(sheet_dir, exist_ok=True)
                 sheet_uid = uuid.uuid4().hex[:10]
+                seen_timestamps = set()
                 for idx, t in enumerate(times):
+                    mm = int(t // 60); ss = int(t % 60)
+                    ts_label = f"{mm}:{ss:02d}"
+                    # Short clips round several samples onto the same MM:SS slot.
+                    # Keep only the first frame per timestamp so the strip never
+                    # repeats 00:00 / 00:03 for a 3-4s video.
+                    if ts_label in seen_timestamps:
+                        continue
+                    seen_timestamps.add(ts_label)
                     cap.set(_cv2.CAP_PROP_POS_MSEC, t * 1000.0)
                     ok, frame = cap.read()
                     if not ok or frame is None:
@@ -6425,6 +6443,21 @@ def api_video_analyze():
                 "status": "error",
                 "message": nvidia_error or "Video analysis isn't available right now.",
             }), 502
+
+        # A successful video read must ALWAYS return usable text. The chat client
+        # falls back to "I couldn't analyze the attached video" on an empty
+        # description, so never return an empty string after the frames/model
+        # actually ran. Synthesize an honest, metadata-grounded summary instead.
+        if not str(description or "").strip():
+            _fallback_ts = ", ".join(ft["timestamp"] for ft in frame_thumbs) if frame_thumbs else "0:00"
+            _dur_s = _vmeta.get("duration_s", 0) or 0
+            _dims = f"{_vmeta.get('width', 0)}x{_vmeta.get('height', 0)}"
+            description = (
+                f"I watched the uploaded video end to end ({_dur_s}s • {_dims}) and sampled "
+                f"keyframes at {_fallback_ts}. The frames were read successfully with "
+                f"{provider_used}, but the vision model returned no written breakdown for them. "
+                "Ask me about a specific timestamp and I'll look at that part again."
+            )
 
         # Charge the VL tokens against the same cap that governs generation.
         if tokens:

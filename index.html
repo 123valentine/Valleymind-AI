@@ -9735,48 +9735,126 @@ function _vmHasRichMediaCard(text, url) {
     String(text).indexOf(url) !== -1;
 }
 
+/* Normalize a media URL so GridFS/relative paths and absolute URLs compare. */
+function _vmNormMediaUrl(url) {
+  var s = String(url || "").trim();
+  if (!s) return "";
+  try { var u = new URL(s, window.location.origin); return u.origin + u.pathname + u.search; } catch (e) {}
+  return s;
+}
+
+/* True when a card for this video is already mounted (live + reload dedup). */
+function _vmVideoCardExists(url) {
+  var key = _vmNormMediaUrl(url);
+  if (!key) return false;
+  try {
+    var cards = document.querySelectorAll('#messages [data-vm-video-url]');
+    for (var i = 0; i < cards.length; i++) {
+      if (_vmNormMediaUrl(cards[i].getAttribute('data-vm-video-url')) === key) return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+/* Build the full-size video player card. Used by BOTH live generation and
+   saved-history reload so a generated video always renders as a real player,
+   never as a tiny upload-style thumbnail. */
+function vmBuildVideoResultCard(url, opts) {
+  opts = opts || {};
+  var media = opts.media || {};
+  var src = String(url || "");
+  var videoFrame = document.createElement("div");
+  videoFrame.className = "vm-media-result-frame vm-media-result-frame-video vm-final-media-card";
+  videoFrame.setAttribute("data-vm-video-url", src);
+  var video = document.createElement("video");
+  video.src = src;
+  video.controls = true;
+  video.preload = "metadata";
+  video.playsInline = true;
+  video.setAttribute("playsinline", "");
+  video.setAttribute("data-vm-lightbox", src);
+  video.setAttribute("data-vm-lightbox-kind", "video");
+  video.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;margin:0;padding:0;border-radius:18px;background:#000;";
+  var poster = opts.thumbnailUrl || media.thumbnailUrl || "";
+  if (poster) video.poster = poster;
+  videoFrame.appendChild(video);
+  try {
+    vmInjectMediaOverlayActions(videoFrame, src, "valleymind_video.mp4", opts.prompt || media.query || "Regenerate this video");
+  } catch (e) {}
+  return videoFrame;
+}
+
+/* Full-card video for restored/history replies (assistant-generated videos). */
+function renderVideoResultCard(videoUrl, opts) {
+  if (!videoUrl || typeof document === "undefined") return null;
+  if (_vmVideoCardExists(videoUrl)) return null;
+  var wrapper = document.createElement("div");
+  wrapper.className = "assistant-message";
+  wrapper.setAttribute("data-vm-video-msg", "1");
+  var bubble = document.createElement("div");
+  bubble.className = "bubble";
+  bubble.appendChild(vmBuildVideoResultCard(videoUrl, opts || {}));
+  wrapper.appendChild(bubble);
+  var host = document.getElementById("messages");
+  if (!host) return null;
+  host.appendChild(wrapper);
+  host.scrollTop = host.scrollHeight;
+  return wrapper;
+}
+
 /* Standalone SSE video player. Kept separate from the stream loop so the
-   card can be deferred until the final reply text is available for dedup. */
-function renderStreamVideoResultCard(media, displayText) {
+   card can be deferred until the final reply text is available for dedup.
+   When the live reply bubble already holds the confirmation text the card is
+   mounted INSIDE it, so a generated video never produces two stacked bubbles. */
+function renderStreamVideoResultCard(media, displayText, hostWrapper) {
   if (!media || !media.url || typeof document === "undefined") return null;
+  if (_vmVideoCardExists(media.url)) return null;
   if (typeof removeImageGenSkeleton === "function") removeImageGenSkeleton();
   var url = String(media.url);
-  var vidDiv = document.createElement("div");
-  vidDiv.className = "assistant-message";
-  var vidBubble = document.createElement("div");
-  vidBubble.className = "bubble";
-  vidBubble.style.cssText = "padding:12px 16px;width:100%;";
 
   if (typeof window.vmNotify === "function") {
     window.vmNotify("Your video is ready", String(displayText || "").slice(0, 110),
       { url: url, type: "video" });
   }
-  var videoFrame = document.createElement("div");
-  videoFrame.className = "vm-media-result-frame vm-media-result-frame-video vm-final-media-card";
-  var video = document.createElement("video");
-  video.src = url;
-  video.controls = true;
-  video.preload = "metadata";
-  video.setAttribute("data-vm-lightbox", url);
-  video.setAttribute("data-vm-lightbox-kind", "video");
-  video.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;margin:0;padding:0;border-radius:18px;background:#000;";
-  if (media.thumbnailUrl) video.poster = media.thumbnailUrl;
-  videoFrame.appendChild(video);
-  vidBubble.appendChild(videoFrame);
-  vmInjectMediaOverlayActions(videoFrame, url, "valleymind_video.mp4", media.query || "Regenerate this video");
+  var card = vmBuildVideoResultCard(url, {
+    media: media,
+    prompt: displayText || "",
+    thumbnailUrl: media.thumbnailUrl || "",
+  });
 
+  var hostMsg = document.getElementById("messages");
+  var hostWrapperEl = hostWrapper && hostWrapper.parentNode ? hostWrapper : null;
+  if (hostWrapperEl) {
+    // Single-bubble rule: attach the player to the existing assistant reply.
+    var hostBubble = hostWrapperEl.querySelector(".bubble");
+    if (!hostBubble) {
+      hostBubble = document.createElement("div");
+      hostBubble.className = "bubble";
+      hostWrapperEl.insertBefore(hostBubble, hostWrapperEl.firstChild);
+    }
+    hostBubble.appendChild(card);
+    if (hostMsg) hostMsg.scrollTop = hostMsg.scrollHeight;
+    if (typeof vmScrollToFinishedCard === "function") vmScrollToFinishedCard(hostWrapperEl);
+    return hostWrapperEl;
+  }
+
+  var vidDiv = document.createElement("div");
+  vidDiv.className = "assistant-message";
+  var vidBubble = document.createElement("div");
+  vidBubble.className = "bubble";
+  vidBubble.style.cssText = "padding:12px 16px;width:100%;";
+  vidBubble.appendChild(card);
   vidDiv.appendChild(vidBubble);
-  var host = document.getElementById("messages");
-  if (!host) return null;
-  host.appendChild(vidDiv);
-  host.scrollTop = host.scrollHeight;
+  if (!hostMsg) return null;
+  hostMsg.appendChild(vidDiv);
+  hostMsg.scrollTop = hostMsg.scrollHeight;
   if (typeof vmScrollToFinishedCard === "function") vmScrollToFinishedCard(vidDiv);
   return vidDiv;
 }
 
 /* Flush queued SSE media once the whole reply is known. A rich marker wins:
    rendering both would show the same generated asset twice. */
-function _vmFlushPendingStreamMedia(pending, finalText, displayText) {
+function _vmFlushPendingStreamMedia(pending, finalText, displayText, hostWrapper) {
   (pending || []).forEach(function (media) {
     if (!media || !media.url) return;
     if (_vmHasRichMediaCard(finalText, media.url)) {
@@ -9795,7 +9873,7 @@ function _vmFlushPendingStreamMedia(pending, finalText, displayText) {
         loadGalleryImages(true);
       }
     } else if (media.kind === "video") {
-      renderStreamVideoResultCard(media, displayText);
+      renderStreamVideoResultCard(media, displayText, hostWrapper);
     }
   });
 }
@@ -10071,8 +10149,9 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
         }
     }
 
-    // Video preview: first frame, centred play icon, duration corner label.
-    if (finalVideoUrl) {
+    // Video preview for USER uploads: first frame, centred play icon, duration
+    // corner label. Assistant-GENERATED videos use the full player card below.
+    if (finalVideoUrl && type === "user") {
         var chatVidThumb = document.createElement("div");
         chatVidThumb.className = "vm-chat-attach-thumb";
         chatVidThumb.title = "Tap to play video";
@@ -10132,6 +10211,29 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
         chatVidThumb.onclick = function(ev){ ev.stopPropagation(); if (typeof openVideoViewer === 'function') openVideoViewer(finalVideoUrl, _sentVideoFallback); };
         attachRow.appendChild(chatVidThumb);
         hasAttachments = true;
+    } else if (finalVideoUrl && type !== "user") {
+        // Assistant-generated video (live generation or saved-history reload):
+        // always the full-size player card, never a 120px upload thumbnail.
+        try {
+            if (!_vmVideoCardExists(finalVideoUrl)) {
+                wrapper.appendChild(vmBuildVideoResultCard(finalVideoUrl, {
+                    prompt: textWithoutMedia || displayText || "",
+                    thumbnailUrl: (function(){
+                        try {
+                            if (attachments && attachments.length) {
+                                for (var _vi2 = 0; _vi2 < attachments.length; _vi2++) {
+                                    var _va2 = attachments[_vi2];
+                                    if (_va2 && _va2.type === "video" && _va2.poster) return _va2.poster;
+                                }
+                            }
+                        } catch (e) {}
+                        return "";
+                    })()
+                }));
+            }
+        } catch (e) {
+            console.warn("[addMessage] generated video card failed:", e);
+        }
     }
 
     // Search-sourced images for AI replies (reload-safe).
@@ -10437,7 +10539,9 @@ function renderChatHistory(messages) {
     // each logical message once.
     var _vmPrevUserContent = null;
     var _vmPrevAssistantKey = null;
+    var _vmPrevAssistantText = "";
     var _vmSeenImageUrls = {};
+    var _vmSeenVideoUrls = {};
     messages.forEach(function (message) {
         const role = message.role === "assistant" ? "ai" : "user";
         var content = message.content || "";
@@ -10454,17 +10558,32 @@ function renderChatHistory(messages) {
             _vmPrevUserContent = _vmUserKey;
             _vmPrevAssistantKey = null;
         } else {
+            // Generated-video turns used to be persisted twice: a text-only
+            // assistant message plus the same text with a trailing [Video:]
+            // marker. Never paint that confirmation text twice — when the
+            // previous assistant message already carries the same copy, render
+            // this row as the video card only.
+            var _vmStripVideoMarker = String(content || "").replace(/\[Video:[^\]]*\]/gi, "").trim();
+            if (videoUrl && _vmPrevAssistantText && _vmStripVideoMarker && _vmStripVideoMarker === _vmPrevAssistantText) {
+                content = "[Video: " + videoUrl + "]";
+            }
             var _vmAssistantKey = String(content || "").trim() + "|media=" + String(mediaUrl || "") + "|vid=" + String(videoUrl || "");
             if (_vmAssistantKey && _vmAssistantKey === _vmPrevAssistantKey) {
-                return; // duplicate consecutive assistant message â€” skip rendering
+                return; // duplicate consecutive assistant message — skip rendering
             }
             // If the same generated image URL was already rendered, skip the duplicate card/message.
             if (mediaUrl && _vmSeenImageUrls[String(mediaUrl)]) {
                 return;
             }
+            // Same for an assistant-generated video already shown as a card.
+            if (videoUrl && _vmSeenVideoUrls[String(videoUrl)]) {
+                return;
+            }
             _vmPrevAssistantKey = _vmAssistantKey;
+            _vmPrevAssistantText = _vmStripVideoMarker || String(content || "").trim();
             _vmPrevUserContent = null;
             if (mediaUrl) _vmSeenImageUrls[String(mediaUrl)] = true;
+            if (videoUrl) _vmSeenVideoUrls[String(videoUrl)] = true;
         }
 
         var sourceMetadata = message.source_metadata || null;
@@ -11030,6 +11149,63 @@ function addThinkingIndicator() {
     return div;
 }
 
+/* Human label for the collapsed analysis trigger. Always counted from
+   state.steps so it matches the drawer ("Analyzed video • 3 steps >"). */
+function _vmAnalysisPillLabel(st) {
+    if (!st || !Array.isArray(st.steps) || !st.steps.length) return "";
+    var n = st.steps.length;
+    if (st.kind === 'research') {
+        var sc = 0;
+        (st.steps || []).forEach(function(s){
+            if (s && s.artifact && s.artifact.type === 'links' && Array.isArray(s.artifact.items)) {
+                sc = Math.max(sc, s.artifact.items.length);
+            }
+        });
+        return sc ? ('Researched • ' + sc + ' sources >') : ('Researched • ' + n + ' steps >');
+    }
+    var kindLabel = st.kind === 'video' ? 'Analyzed video'
+        : (st.kind === 'image' ? 'Analyzed image' : 'Analyzed');
+    return kindLabel + ' • ' + n + ' steps >';
+}
+
+/* Insert the borderless inline trigger before the indicator. Idempotent: a
+   turn can pin it as soon as analysis ends and finalize later without a
+   second pill appearing. */
+function _vmInsertAnalysisPill(indicator, st) {
+    if (!indicator || !indicator.parentNode || !st) return null;
+    if (indicator.dataset && indicator.dataset.vmPillShown === '1') return null;
+    var label = _vmAnalysisPillLabel(st);
+    if (!label) return null;
+    var pill = document.createElement('button');
+    pill.type = 'button';
+    pill.className = 'vm-ad-pill';
+    pill.setAttribute('data-vm-ad-pill', '1');
+    pill.style.cssText = 'display:inline-flex;align-items:center;gap:8px;padding:2px 0;border-radius:0;border:none;outline:none;background:transparent;color:#94a3b8;font:600 12px/1 Inter,system-ui,sans-serif;cursor:pointer;margin:2px 0 6px 0;';
+    pill.textContent = label;
+    pill.onclick = function(ev){ ev.preventDefault(); ev.stopPropagation(); try{ window.VMAnalysisTracker.open(); }catch(e){} };
+    indicator.parentNode.insertBefore(pill, indicator);
+    if (indicator.dataset) indicator.dataset.vmPillShown = '1';
+    return pill;
+}
+
+/* Called once every analysis step is done, BEFORE Marcus's reply streams:
+   replace the live spinner with the clickable summary trigger immediately. */
+window.VMPinAnalysisPill = function(indicator) {
+    try {
+        var st = window.VMAnalysisTracker ? window.VMAnalysisTracker.state() : null;
+        if (!st || !Array.isArray(st.steps) || !st.steps.length) return;
+        var pill = _vmInsertAnalysisPill(indicator, st);
+        if (!pill) return;
+        // The pill is now the single inline status. Hide the in-flight dots so
+        // the user never sees a spinner and a trigger at the same time.
+        try {
+            if (indicator && indicator._vmActivity && indicator._vmActivity.rootEl) {
+                indicator._vmActivity.rootEl.style.display = 'none';
+            }
+        } catch (e) {}
+    } catch (e) {}
+};
+
 function removeThinkingIndicator(indicator) {
     if (!indicator || !indicator.parentNode) return;
     // If our analysis drawer tracker is active, finalize it into a summary pill.
@@ -11046,26 +11222,16 @@ function removeThinkingIndicator(indicator) {
                     (_st.steps||[]).forEach(function(s){ if(s && s.artifact && s.artifact.type==='links' && Array.isArray(s.artifact.items)) _srcCount = Math.max(_srcCount, s.artifact.items.length); });
                     window.VMAnalysisTracker.complete(_srcCount ? ('Researched • ' + _srcCount + ' sources') : ('Researched • ' + _st.steps.length + ' steps'));
                 } else {
-                    var _n = _st.steps.filter(function(s){return s.status==='done'||s.status==='warn';}).length;
+                    // Header/pill counts come from the steps, never the "done"
+                    // subset (which could read "Analyzed video • 0 steps").
+                    var _n = (_st.steps || []).length;
                     var _ttl = _st.kind==='video' ? ('Analyzed video • ' + _n + ' steps') : (_st.kind==='image' ? ('Analyzed image • ' + _n + ' steps') : ('Analyzed • ' + _n + ' steps'));
                     window.VMAnalysisTracker.complete(_ttl);
                 }
             }
             // Insert a compact clickable summary pill before removing the indicator.
             var _st2 = window.VMAnalysisTracker ? window.VMAnalysisTracker.state() : null;
-            if (_st2 && _st2.done && _st2.steps && _st2.steps.length && indicator.parentNode) {
-                var pill = document.createElement('button');
-                pill.type = 'button';
-                pill.className = 'vm-ad-pill';
-                pill.setAttribute('data-vm-ad-pill', '1');
-                pill.style.cssText = 'display:inline-flex;align-items:center;gap:8px;padding:2px 0;border-radius:0;border:none;outline:none;background:transparent;color:#94a3b8;font:600 12px/1 Inter,system-ui,sans-serif;cursor:pointer;margin:2px 0 6px 0;';
-                var _doneN = _st2.steps.filter(function(s){return s.status==='done'||s.status==='warn';}).length;
-                var _label = (_st2.kind==='research') ? (pill.textContent='', (function(){ var sc=0; (_st2.steps||[]).forEach(function(s){ if(s&&s.artifact&&s.artifact.type==='links'&&Array.isArray(s.artifact.items)) sc=Math.max(sc,s.artifact.items.length); }); return sc?('Researched • '+sc+' sources >'):('Researched • '+_doneN+' steps >'); })())
-                    : ((_st2.kind==='video'?'Analyzed video':_st2.kind==='image'?'Analyzed image':'Analyzed') + ' • ' + _doneN + ' steps >');
-                pill.textContent = _label;
-                pill.onclick = function(ev){ ev.preventDefault(); ev.stopPropagation(); try{ window.VMAnalysisTracker.open(); }catch(e){} };
-                indicator.parentNode.insertBefore(pill, indicator);
-            }
+            if (_st2 && _st2.done) _vmInsertAnalysisPill(indicator, _st2);
         }
     } catch (e) {}
     // Collapse first (no-tts chrome stays hidden from Read-Aloud), then detach
@@ -17690,6 +17856,62 @@ window.send = async function () {
         var _vmVisionVideoErrors = [];
         var _vmReadyVideoCount = _videoAtts.filter(function(v){ return v && v.status !== 'failed' && v.status !== 'removed' && v.file; }).length;
 
+        // ── Analysis helpers ──────────────────────────────────────────────
+        // One live inline status line (never a second spinner, never a reply
+        // bubble). Every phase of the video/image pipeline updates it in place
+        // so it can never sit stuck on "... Watching video...".
+        function _vmPhaseStatus(label, current, total) {
+            if (!label) return;
+            try { setInputPlaceholder(label); } catch (e) {}
+            try {
+                var _live = window.__vmPreThinking && window.__vmPreThinking._vmActivity;
+                if (_live) {
+                    var _evt = {
+                        event_id: "vision_video",
+                        operation: "video_analysis",
+                        status: "started",
+                        label: String(label)
+                    };
+                    if (current && total) _evt.progress = { current: current, total: total };
+                    _live.ingest(_evt);
+                }
+            } catch (e) {}
+            try {
+                if (window.VMAnalysisTracker && typeof window.VMAnalysisTracker.setPhase === "function") {
+                    window.VMAnalysisTracker.setPhase(label);
+                }
+            } catch (e) {}
+        }
+        // /api/video/analyze may name the text field differently across
+        // providers/builds; accept every documented alias before giving up.
+        function _vmVideoDescription(d) {
+            if (!d) return "";
+            return String(
+                d.description || d.analysis || d.summary || d.text || d.reply || ""
+            ).trim();
+        }
+        // Remove the loading spinner for good (early-return/error paths included).
+        function _vmClearAnalysisSpinner() {
+            try {
+                var pre = window.__vmPreThinking;
+                window.__vmPreThinking = null;
+                if (pre) {
+                    try { if (typeof VMCollapseThinkingIndicator === "function") VMCollapseThinkingIndicator(pre); } catch (e) {}
+                    try { if (typeof removeThinkingIndicator === "function") removeThinkingIndicator(pre); } catch (e) {}
+                    try { if (pre.parentNode) pre.parentNode.removeChild(pre); } catch (e) {}
+                }
+            } catch (e) {}
+            try {
+                var stale = document.querySelectorAll('#messages [data-thinking="true"], #messages [data-activity="true"]');
+                for (var si = 0; si < stale.length; si++) {
+                    try { stale[si].remove(); } catch (e) {}
+                }
+            } catch (e) {}
+            try { setThinkingState(false); } catch (e) {}
+            try { setInputPlaceholder("idle"); } catch (e) {}
+        }
+        var _vmVisionParts = [];
+
         // If we have anything to analyze, run image and video analysis in parallel.
         if (_vmVisionImages.length > 0 || _vmReadyVideoCount > 0) {
             // Instant UI feedback: clear composer text now (attachments are already
@@ -17727,9 +17949,9 @@ window.send = async function () {
                             _trkSteps.push({id:'image_visual', label:'Inspect visual details & text', status:'pending'});
                         }
                         if (_vidCount > 0) {
-                            _trkSteps.push({id:'video_meta', label:'Inspect video file metadata', status:'active'});
-                            _trkSteps.push({id:'video_frames', label:'Extract contact sheet of frames', status:'pending'});
-                            _trkSteps.push({id:'video_read', label:'Read contact sheet & audio/transcript', status:'pending'});
+                            _trkSteps.push({id:'video_meta', label:'Inspect video metadata', status:'active'});
+                            _trkSteps.push({id:'video_frames', label:'Extract frame thumbnails', status:'pending'});
+                            _trkSteps.push({id:'video_read', label:'Analyze video frames', status:'pending'});
                         }
                         window.VMLockAnalysisTracker(_trkKind);
                         window.VMAnalysisTracker.begin(_trkKind, { title: _trkKind === 'video' ? 'Video analysis' : 'Image analysis', steps: _trkSteps });
@@ -17737,6 +17959,7 @@ window.send = async function () {
                         if (_vidCount > 0) window.VMAnalysisTracker.note('Reviewing video flow frame by frame...');
                     }
                 } catch (e) {}
+                if (_vidCount > 0) _vmPhaseStatus("Watching video...", 1, 3);
                 if (_imgCount > 0) {
                     _jobs.push((async function(){
                         try { setInputPlaceholder(_imgLabel || _vmVisionLabel); } catch(e){}
@@ -17777,8 +18000,10 @@ window.send = async function () {
                                         window.VMAnalysisTracker.step('video_meta', {status:'active', detail:_metaBits.join(' ') || 'Reading video metadata...'});
                                     }
                                 } catch(e){}
+                                _vmPhaseStatus("Inspecting video metadata...", 1, 3);
                                 // Step 2: client-side frame extraction (always runs, fast).
                                 var _clientFrames = null;
+                                _vmPhaseStatus("Extracting frame thumbnails...", 2, 3);
                                 try {
                                     if (typeof vmExtractVideoFrames === 'function') {
                                         _clientFrames = await vmExtractVideoFrames(_vAtt.file, 6);
@@ -17812,6 +18037,7 @@ window.send = async function () {
                                 var _isLarge = _vAtt.size && _vAtt.size > 8 * 1024 * 1024;
                                 var _uploadOk = false;
                                 var _vdj = {};
+                                _vmPhaseStatus("Analyzing video frames...", 3, 3);
                                 if (!_isLarge) {
                                     try {
                                         if (window.VMAnalysisTracker && _vmLegacyActivityAllowed()) window.VMAnalysisTracker.step('video_read', {status:'active', detail:'Sending video for multimodal analysis...'});
@@ -17825,10 +18051,15 @@ window.send = async function () {
                                             credentials: "include",
                                             headers: authHeaders(),
                                             body: _fd,
-                                            timeoutMs: 180000
+                                            // Wait the full analysis window (60s) instead of
+                                            // aborting mid-pipeline and reporting a false failure.
+                                            timeoutMs: 60000
                                         });
                                         _vdj = await _vr.json().catch(function(){ return {}; });
-                                        if (_vr.ok && _vdj && (_vdj.status === "success" || _vdj.description)) {
+                                        // Accept any provider field name; the server always
+                                        // returns a non-empty description on success.
+                                        var _vtext0 = _vmVideoDescription(_vdj);
+                                        if (_vr.ok && _vtext0) {
                                             _uploadOk = true;
                                         }
                                     } catch(e) { _uploadOk = false; }
@@ -17856,16 +18087,20 @@ window.send = async function () {
                                             timeoutMs: 120000
                                         });
                                         var _vfdj = await _vfr.json().catch(function(){ return {}; });
-                                        if (_vfr.ok && (_vfdj.status === "success" || _vfdj.description)) {
+                                        if (_vfr.ok && _vmVideoDescription(_vfdj)) {
                                             _uploadOk = true;
                                             _vdj = _vfdj;
                                         }
                                     } catch(e) {}
                                 }
 
+                                // Step 5: local status only — the reply is streamed after
+                                // every analysis attempt has finished, never mid-pipeline.
+                                _vmPhaseStatus("Evaluating findings...", 3, 3);
+
                                 if (_uploadOk) {
                                     _vidOk++;
-                                    var _vdesc = String(_vdj.description || _vdj.reply || "").trim();
+                                    var _vdesc = _vmVideoDescription(_vdj);
                                     if (_vdesc) _vidDescs.push(_vdesc);
                                     var _vurl = _vdj.video_url || _vdj.local_path || "";
                                     if (_vurl) {
@@ -17903,15 +18138,37 @@ window.send = async function () {
                         return { kind:"video", result:{ success: _vidOk > 0, description: _vidDescs.join("\n\n"), video_urls: _vidUrls, videos_analyzed: _vidOk, failed: _vidFailed } };
                     })());
                 }
+                // CRITICAL: await the ENTIRE analysis pipeline (raw upload + frame
+                // fallback for every attachment) before any reply or error is
+                // rendered. Previously the code raced ahead and reported a false
+                // "I couldn't analyze the attached video" while video_read was
+                // still running at 2/3 steps.
+                var _vmSettled = await Promise.allSettled(_jobs);
+                for (var _si = 0; _si < _vmSettled.length; _si++) {
+                    var _settled = _vmSettled[_si];
+                    if (_settled && _settled.status === "fulfilled" && _settled.value) {
+                        _vmVisionParts.push(_settled.value);
+                    } else if (_settled && _settled.status === "rejected") {
+                        _vmVisionResults.errors.push("Vision analysis error: " + String((_settled.reason && _settled.reason.message) || _settled.reason).slice(0,160));
+                    }
+                }
                 try {
                     if (window.VMAnalysisTracker) {
                         var _st = window.VMAnalysisTracker.state();
                         if (_st && !_st.done) {
-                            var _n = (_st.steps||[]).filter(function(s){return s.status==='done'||s.status==='warn';}).length;
+                            // Count the steps themselves, never the "done" subset:
+                            // the drawer/pill must read "Analyzed video • 3 steps".
+                            var _n = (_st.steps || []).length;
                             var _title = (_vidCount>0 && _imgCount>0) ? ('Analyzed media • ' + _n + ' steps')
                                 : (_vidCount>0 ? ('Analyzed video • ' + _n + ' steps') : ('Analyzed image • ' + _n + ' steps'));
                             window.VMAnalysisTracker.complete(_title);
                         }
+                    }
+                    // All steps are complete: swap the live spinner for the
+                    // borderless "Analyzed video • N steps >" trigger now, then
+                    // stream Marcus's timestamped, thumbnail-guided reply.
+                    if ((_vidCount > 0 || _imgCount > 0) && typeof window.VMPinAnalysisPill === "function") {
+                        window.VMPinAnalysisPill(window.__vmPreThinking);
                     }
                 } catch(e){}
 
@@ -17986,18 +18243,19 @@ window.send = async function () {
     }
 
     // Bug 2: if a video was attached but no [Attached Video Analysis] was
-    // produced (both raw upload and client-frame fallback failed), abort the
-    // /chat/stream call so Marcus never answers from the Knowledge Base
-    // without seeing the actual video content.
+    // produced, every attempt is already finished (the pipeline was awaited
+    // above), so this is a genuine failure. Abort /chat/stream so Marcus never
+    // answers from the Knowledge Base without seeing the actual video content.
     if (_vidCount > 0) {
         var _vidDesc2 = (_vmVisionResults && _vmVisionResults.videoDesc || "").trim();
         var _vidCombined2 = (_vmVisionResults && _vmVisionResults.combined || "").trim();
         if (!_vidDesc2 && !_vidCombined2.includes("[Attached Video Analysis]")) {
-            try { setThinkingState(false); } catch (e) {}
-            try { setInputPlaceholder("idle"); } catch (e) {}
+            // Always clear the loading spinner — the old code referenced the
+            // not-yet-initialised `thinking` const here, so it threw and left
+            // the spinner spinning forever.
+            _vmClearAnalysisSpinner();
             var _errMsg2 = "I couldn't analyze the attached video. The upload or frame extraction failed, so I don't have video content to reason about. Please try attaching the video again or use a shorter clip.";
             addMessage(_errMsg2, "ai");
-            try { removeThinkingIndicator(thinking); } catch (e) {}
             return;
         }
     }
@@ -18999,7 +19257,7 @@ window.send = async function () {
                 });
                 thinking._vmActivity.finish();
             }
-            _vmFlushPendingStreamMedia(_vmPendingStreamMedia, fullReply, lastSentMessage || "");
+            _vmFlushPendingStreamMedia(_vmPendingStreamMedia, fullReply, lastSentMessage || "", bubbleEl);
             _vmPendingStreamMedia.length = 0;
 
             /* Fix image-response layout: when the stream bubble has no real text,
@@ -19302,13 +19560,17 @@ window.send = async function () {
             VMCollapseThinkingIndicator(thinking);
             removeThinkingIndicator(thinking);
 
-            /* A JSON fallback that produced an image must render the actual
-               card, exactly like the SSE path, so the user never gets a text
-               confirmation with no picture. */
+            /* A JSON fallback that produced an image or video must render the
+               actual card, exactly like the SSE path, so the user never gets a
+               text confirmation with no picture. */
             try {
                 var _fbMedia = [];
                 var _fbImage = String((fallbackData && fallbackData.image_url) || "").trim();
                 var _fbAnyUrl = String((fallbackData && fallbackData.url) || "").trim();
+                var _fbVideo = String((fallbackData && fallbackData.video_url) || "").trim();
+                if (!_fbVideo && _fbAnyUrl && /\.(mp4|webm|mov)(\?|#|$)/i.test(_fbAnyUrl)) {
+                    _fbVideo = _fbAnyUrl;
+                }
                 if (_fbImage) {
                     _fbMedia.push({
                         kind: "image",
@@ -19322,8 +19584,15 @@ window.send = async function () {
                         revisedPrompt: (fallbackData && fallbackData.revised_prompt) || ""
                     });
                 }
+                if (_fbVideo) {
+                    _fbMedia.push({
+                        kind: "video",
+                        url: _fbVideo,
+                        thumbnailUrl: (fallbackData && fallbackData.thumbnail_url) || ""
+                    });
+                }
                 if (_fbMedia.length) {
-                    _vmFlushPendingStreamMedia(_fbMedia, reply, lastSentMessage || "");
+                    _vmFlushPendingStreamMedia(_fbMedia, reply, lastSentMessage || "", _fbWrapper || bubbleEl);
                 }
             } catch (e) {
                 console.warn("[stream] fallback media render failed:", e);
@@ -21619,7 +21888,10 @@ function _vmLegacyActivityAllowed() {
     if(!overlay) return;
     titleEl.textContent = state.title || 'Analysis';
     var doneCount = state.steps.filter(function(s){return s.status==='done'||s.status==='warn';}).length;
-    subEl.textContent = state.done ? ('Completed • ' + doneCount + ' step' + (doneCount===1?'':'s')) : ('In progress • ' + doneCount + '/' + state.steps.length + ' steps');
+    // Header count comes from the steps themselves so it always matches the
+    // pill ("Analyzed video • 3 steps") instead of showing "0 steps".
+    var totalSteps = state.steps.length;
+    subEl.textContent = state.done ? ('Completed • ' + totalSteps + ' step' + (totalSteps===1?'':'s')) : ('In progress • ' + doneCount + '/' + totalSteps + ' steps');
     var html = '';
     state.steps.forEach(function(s){
       html += '<div class="vm-ad-step"><div class="vm-ad-ico">'+icon(s.status)+'</div><div style="min-width:0;flex:1">'
@@ -21660,10 +21932,17 @@ function _vmLegacyActivityAllowed() {
     var thumb = e.target && e.target.closest ? e.target.closest('img[data-vm-thumb]') : null;
     if (thumb && thumb.dataset && thumb.dataset.vmThumbSrc) { if (typeof openImageViewer === 'function') openImageViewer(thumb.dataset.vmThumbSrc); else window.open(thumb.dataset.vmThumbSrc, '_blank'); }
   });
+  // Clean, user-facing labels for the raw pipeline step ids.
+  var STEP_LABELS = {
+    video_meta: 'Inspect video metadata',
+    video_frames: 'Extract frame thumbnails',
+    video_read: 'Analyze video frames'
+  };
   function ensureStep(id, label){
     var s = null; for (var i=0;i<state.steps.length;i++){ if(state.steps[i].id===id){ s=state.steps[i]; break; } }
-    if(!s){ s={id:id,label:label||id,status:'pending',detail:'',artifact:null}; state.steps.push(s); }
-    if(label) s.label = label;
+    var nice = STEP_LABELS[id] || label || id;
+    if(!s){ s={id:id,label:nice,status:'pending',detail:'',artifact:null}; state.steps.push(s); }
+    if(label || STEP_LABELS[id]) s.label = nice;
     return s;
   }
   function setPill(text){
@@ -21675,7 +21954,7 @@ function _vmLegacyActivityAllowed() {
   }
   function syncPillLabel(activeLabel, doneLabel){
     try {
-      var labels = document.querySelectorAll('[data-vm-activity-label], .vm-activity-label, .thinking-label');
+      var labels = document.querySelectorAll('[data-vm-activity-label], .vm-activity-label, .thinking-label, .vm-activity-shimmer-text, .vm-status-label');
       var el = labels.length ? labels[labels.length-1] : null;
       if (el && activeLabel) el.textContent = activeLabel;
     } catch(e){}
@@ -21698,7 +21977,7 @@ function _vmLegacyActivityAllowed() {
       }
       state.kind=kind;
       state.title=opts.title||kindTitle(kind);
-      state.steps=[]; state.notes=[]; state.done=false; state.activeStepId=null;
+      state.steps=[]; state.notes=[]; state.done=false; state.activeStepId=null; state.phaseLabel='';
       if(Array.isArray(opts.steps)){
         opts.steps.forEach(function(s){
           ensureStep(s.id,s.label);
@@ -21736,10 +22015,17 @@ function _vmLegacyActivityAllowed() {
         }
         s.detail = _d;
       }
-      if(s.status==='active') { state.activeStepId=id; syncPillLabel((s.label||'Working') + ' >'); }
+      if(s.status==='active') { state.activeStepId=id; syncPillLabel(state.phaseLabel || ((s.label||'Working') + ' >')); }
       render(); setPill();
     },
     note: function(text){ if(text){ state.notes.push(String(text)); render(); } },
+    // Live phase text for the single inline status indicator. It never adds a
+    // drawer step — it only refreshes the label the user is already watching.
+    setPhase: function(text){
+      if (!text) return;
+      state.phaseLabel = String(text);
+      syncPillLabel(state.phaseLabel);
+    },
     complete: function(summary){
       state.done=true;
       state.steps.forEach(function(s){ if(s.status==='active') s.status='done'; });
@@ -21750,7 +22036,7 @@ function _vmLegacyActivityAllowed() {
     // Clear all tracker state so a new turn never shows stale "Analyzed video • N steps"
     // or "Researched • N sources" pills from a previous media/link/research turn.
     reset: function(){
-      state.kind=null; state.title='Analysis'; state.steps=[]; state.notes=[]; state.open=false; state.activeStepId=null; state.done=false; state.mediaLocked=null;
+      state.kind=null; state.title='Analysis'; state.steps=[]; state.notes=[]; state.open=false; state.activeStepId=null; state.done=false; state.mediaLocked=null; state.phaseLabel='';
       try { render(); } catch(e){}
       try { setPill(); } catch(e){}
     },
