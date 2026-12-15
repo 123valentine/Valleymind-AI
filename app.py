@@ -6029,9 +6029,25 @@ def _ping_provider(name: str) -> dict:
                 return _done(False, 401, "no NVIDIA_API_KEY")
             url = (cfg.nvidia_base_url or "https://integrate.api.nvidia.com/v1").rstrip("/") + "/models"
             req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
-            with urllib.request.urlopen(req, timeout=5) as r:
+            with urllib.request.urlopen(req, timeout=4.5) as r:
                 ok = r.status == 200
                 return _done(ok, r.status, "" if ok else "unexpected status")
+
+        # ── Baseten (BASETEN_API_KEY) ──
+        if pid == "baseten":
+            key = str(os.getenv("BASETEN_API_KEY", "")).strip()
+            if not key:
+                return _done(False, 401, "no BASETEN_API_KEY")
+            try:
+                resp = requests.get(
+                    "https://api.baseten.co/v1/models",
+                    headers={"Authorization": f"Api-Key {key}"},
+                    timeout=4.5,
+                )
+                ok = resp.status_code == 200
+                return _done(ok, resp.status_code, "" if ok else resp.text[:200])
+            except Exception as exc:
+                return _done(False, 0, str(exc)[:200])
 
         # ── Groq (GROQ_API_KEY) ──
         if pid == "groq":
@@ -6062,7 +6078,7 @@ def _ping_provider(name: str) -> dict:
                 return _done(False, 401, "no GEMINI_API_KEY")
             url = (cfg.gemini_base_url or "https://generativelanguage.googleapis.com/v1beta") + "/models?key=" + key
             req = urllib.request.Request(url)
-            with urllib.request.urlopen(req, timeout=5) as r:
+            with urllib.request.urlopen(req, timeout=4.5) as r:
                 ok = r.status == 200
                 return _done(ok, r.status, "" if ok else "unexpected status")
 
@@ -6074,7 +6090,7 @@ def _ping_provider(name: str) -> dict:
             try:
                 url = "https://dashscope.aliyuncs.com/api/v1/models"
                 req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
-                with urllib.request.urlopen(req, timeout=5) as r:
+                with urllib.request.urlopen(req, timeout=4.5) as r:
                     ok = r.status == 200
                     return _done(ok, r.status, "" if ok else "unexpected status")
             except urllib.error.HTTPError as e:
@@ -6273,6 +6289,22 @@ def _ping_provider(name: str) -> dict:
             except Exception as exc:
                 return _done(False, 0, str(exc)[:200])
 
+        # ── Generic fallback probe for any auto-discovered *_API_KEY / *_TOKEN /
+        # ── *_URI provider not explicitly listed above.
+        key = str(os.getenv(pid.upper() + "_API_KEY", "") or os.getenv(pid.upper() + "_TOKEN", "") or os.getenv(pid.upper() + "_URI", "") or "").strip()
+        if key:
+            # Best-effort: try a GET to a common models/health endpoint derived
+            # from the provider name. If we cannot reach it, record failing.
+            try:
+                host = {
+                    "baseten": "https://api.baseten.co/v1/models",
+                }.get(pid)
+                if host:
+                    resp = requests.get(host, headers={"Authorization": f"Bearer {key}"}, timeout=4.5)
+                    ok = resp.status_code == 200
+                    return _done(ok, resp.status_code, "" if ok else resp.text[:200])
+            except Exception:
+                pass
         return _done(False, None, "unknown provider")
     except urllib.error.HTTPError as e:
         return _done(False, e.code, e.read().decode("utf-8", "ignore")[:200])

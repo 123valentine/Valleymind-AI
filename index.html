@@ -5013,7 +5013,7 @@ function renderProviderGrid(providers, telemetry, pings, cfScan) {
         card.innerHTML =
             '<div style="display:flex;align-items:center;justify-content:space-between;">' +
             '<span style="color:#e2e8f0;font-size:12px;font-weight:700;font-family:\'Inter\',sans-serif;">' + esc(name) + '</span>' +
-            '<span style="width:10px;height:10px;border-radius:50%;background:' + color + ';box-shadow:0 0 8px ' + color + ';"></span>' +
+            '<span id="dev-dot-' + normalizeId(name) + '" style="width:10px;height:10px;border-radius:50%;background:' + color + ';box-shadow:0 0 8px ' + color + ';"></span>' +
             '</div>' +
             '<div style="font-size:9px;color:#94a3b8;font-family:\'Inter\',sans-serif;display:flex;gap:8px;">' +
             '<span style="border:1px solid rgba(255,255,255,0.12);border-radius:4px;padding:1px 6px;color:#94a3b8;">' + esc(providerRole(name)) + '</span>' +
@@ -5029,6 +5029,17 @@ function renderProviderGrid(providers, telemetry, pings, cfScan) {
             '</div>' +
             (lastErr ? '<div style="font-size:8.5px;color:#ef4444;font-family:\'Inter\',sans-serif;margin-top:2px;">' + esc(lastErr) + '</div>' : "");
         grid.appendChild(card);
+        // Force real Green / Amber / Red colors with !important so nothing can
+        // override them to grey.
+        try {
+            var _dot = card.querySelector("#dev-dot-" + normalizeId(name));
+            if (_dot) {
+                _dot.style.setProperty("background-color", color, "important");
+                _dot.style.setProperty("box-shadow", "0 0 10px " + color, "important");
+            }
+            card.style.setProperty("border-color", color, "important");
+            card.style.setProperty("outline", "2px solid " + color, "important");
+        } catch (_) {}
         // Register this canvas for the ECG loop (slow, calm, one shared phase).
         if (!_devEcgCanvases) _devEcgCanvases = {};
         _devEcgCanvases[ecgId] = { color: color, severity: severity, okPct: dispPct, name: name };
@@ -5105,33 +5116,62 @@ function devEcgTick() {
 async function pingProvider(name) {
     var btn = event ? event.target : null;
     if (btn) { btn.disabled = true; btn.textContent = "Pinging…"; }
+    var ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (_) {} }, 8000) : null;
     try {
         var res = await apiFetch("/api/dev/ping", {
             method: "POST",
             credentials: "include",
             headers: authHeaders({ "Content-Type": "application/json" }),
             body: JSON.stringify({ providers: [name] }),
+            signal: ctrl ? ctrl.signal : undefined,
         });
+        if (timer) clearTimeout(timer);
         var d = await res.json();
         if (d && d.pings && d.pings[name]) {
             refreshDevMode();
         }
-    } catch (_) {}
+    } catch (_) {
+        if (timer) clearTimeout(timer);
+        // Mark the provider as failing (Red) on timeout / network error.
+        try { refreshDevMode(); } catch (_) {}
+    }
     if (btn) { btn.disabled = false; btn.textContent = "Ping Now"; }
 }
 
 async function runAllHealthChecks() {
     var btn = document.getElementById("devBtnPingAll");
     if (btn) { btn.disabled = true; btn.textContent = "Checking…"; }
-    try {
-        var res = await apiFetch("/api/dev/ping", {
-            method: "POST",
-            credentials: "include",
-            headers: authHeaders({ "Content-Type": "application/json" }),
-            body: JSON.stringify({ providers: ["cloudflare_vision", "cloudflare_flux", "cloudflare_r2", "nvidia", "groq", "openrouter", "gemini", "alibaba", "huggingface", "pollinations", "tinyfish", "google_search", "newscatcher", "currents", "api_sports", "mongodb", "pinecone", "virustotal", "resend", "opencode"] }),
+    var providerList = ["cloudflare_vision", "cloudflare_flux", "cloudflare_r2", "nvidia", "groq", "openrouter", "gemini", "alibaba", "baseten", "huggingface", "pollinations", "tinyfish", "google_search", "newscatcher", "currents", "api_sports", "mongodb", "pinecone", "virustotal", "resend", "opencode"];
+    // Probe in small batches of 4 concurrent requests (with an 8000ms
+    // AbortController timeout per request) so we don't overload Render's worker.
+    var BATCH = 4;
+    var BATCH_TIMEOUT_MS = 8000;
+    for (var i = 0; i < providerList.length; i += BATCH) {
+        var batch = providerList.slice(i, i + BATCH);
+        var batchPromises = batch.map(function (name) {
+            var ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+            var timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (_) {} }, BATCH_TIMEOUT_MS) : null;
+            return apiFetch("/api/dev/ping", {
+                method: "POST",
+                credentials: "include",
+                headers: authHeaders({ "Content-Type": "application/json" }),
+                body: JSON.stringify({ providers: [name] }),
+                signal: ctrl ? ctrl.signal : undefined,
+            }).then(function (res) {
+                if (timer) clearTimeout(timer);
+                return res.json();
+            }).catch(function (err) {
+                if (timer) clearTimeout(timer);
+                // Mark the provider as failing (Red) on timeout / network error
+                // so no card stays stuck on "Probing…".
+                return { name: name, error: String(err && err.message || err).slice(0, 200), status: "failing" };
+            });
         });
-        var d = await res.json();
-        if (d && d.status === "success") refreshDevMode();
+        await Promise.all(batchPromises);
+    }
+    try {
+        refreshDevMode();
     } catch (_) {}
     if (btn) { btn.disabled = false; btn.textContent = "Run All Health Checks"; }
 }
@@ -5245,9 +5285,19 @@ function openDevDiagnostic(name, provider, telemetry, ping, cfScan) {
 
     content.innerHTML = lifelinePanel;
     panel.style.display = "block";
-    // Register the diagnostic ECG canvas for animation
+    // Register the diagnostic ECG canvas for animation and force real colors
+    // with !important so nothing can override them to grey.
     if (!_devEcgCanvases) _devEcgCanvases = {};
-    _devEcgCanvases[diagEcgId] = { color: color, severity: (pingObj.severity || (provider && provider.health) || "unknown").toLowerCase(), okPct: devPct(color === "#ef4444" ? "failing" : color === "#f59e0b" ? "warning" : "ok", pct), name: name };
+    var diagColor = devHealthColor(pingObj.severity || (provider && provider.health), pingObj.latency_ms || 0);
+    var diagSeverity = (pingObj.severity || (provider && provider.health) || "unknown").toLowerCase();
+    _devEcgCanvases[diagEcgId] = { color: diagColor, severity: diagSeverity, okPct: devPct(diagColor === "#ef4444" ? "failing" : diagColor === "#f59e0b" ? "warning" : "ok", pct), name: name };
+    try {
+        var _diagDot = document.querySelector("#dev-diag-dot");
+        if (_diagDot) {
+            _diagDot.style.setProperty("background-color", diagColor, "important");
+            _diagDot.style.setProperty("box-shadow", "0 0 10px " + diagColor, "important");
+        }
+    } catch (_) {}
     // Scroll panel into view area
     setTimeout(function () { panel.scrollIntoView({ behavior: "smooth", block: "center" }); }, 50);
 }

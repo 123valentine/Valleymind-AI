@@ -150,6 +150,38 @@ def record_provider_ping(
     }
     with _TELEMETRY_LOCK:
         _PROVIDER_PINGS[pid] = rec
+        # Also record a live entry in the rolling telemetry / routing log so
+        # every ping increments the provider's reqs (total_calls) counter and
+        # appears in GET /api/dev/telemetry.
+        tel_entry = {
+            "id": 0,
+            "provider": pid,
+            "provider_raw": str(provider or ""),
+            "capability": str((extra or {}).get("capability", "health")),
+            "model": str((extra or {}).get("model", "")),
+            "kind": str((extra or {}).get("kind", "ping")),
+            "success": bool(ok),
+            "latency_ms": round(float(latency_ms or 0.0), 1),
+            "http_status": int(http_status) if http_status is not None else None,
+            "error": str(message or "")[:500] if not ok else None,
+            "fallback_target": None,
+            "fallback_from": None,
+            "started_at": time.time(),
+            "ended_at": time.time(),
+            "timestamp": time.time(),
+            "detail": str(message or "")[:300] if not ok else None,
+            "severity": "ok"
+            if ok
+            else (
+                "failing"
+                if http_status in (401, 403, 429) or (http_status or 0) >= 500
+                else "warning"
+            ),
+        }
+        global _TELEMETRY_SEQ
+        _TELEMETRY_SEQ += 1
+        tel_entry["id"] = _TELEMETRY_SEQ
+        _TELEMETRY.append(tel_entry)
     return rec
 
 
@@ -736,6 +768,7 @@ KNOWN_PROVIDERS: list[tuple[str, str, str, list[str]]] = [
     ("Cloudflare Flux",       "Image",                "Primary",    ["CLOUDFLARE_IMAGE_MODEL"]),
     ("Cloudflare R2",         "Storage",              "Primary",    ["R2_ACCOUNT_ID", "R2_BUCKET", "R2_ENDPOINT"]),
     ("NVIDIA NIM",            "Vision / Chat",        "Fallback",   ["NVIDIA_API_KEY"]),
+    ("Baseten",               "Model Inference",        "Fallback",   ["BASETEN_API_KEY"]),
     ("Groq",                  "Chat",                 "Primary",    ["GROQ_API_KEY"]),
     ("OpenRouter",            "Chat",                 "Fallback",   ["OPENROUTER_API_KEY"]),
     ("Google Gemini",         "Chat / Vision",        "Fallback",   ["GOOGLE_GENERATIVE_AI_API_KEY"]),
