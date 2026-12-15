@@ -7,13 +7,175 @@ failover logic, and quota information must NEVER appear in the user-facing UI.
 from __future__ import annotations
 
 import os
+import threading
 import time
 from abc import ABC, abstractmethod
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
 from core.activity_adapters import ProviderAdapter
+
+
+# ──────────────────────────────────────────────────────────────
+# In-memory rolling provider telemetry + ping store
+# (creator-only Developer Mode; never exposed to normal users)
+# ──────────────────────────────────────────────────────────────
+
+_TELEMETRY_MAX = 2500
+_TELEMETRY_LOCK = threading.Lock()
+_TELEMETRY: deque = deque(maxlen=_TELEMETRY_MAX)
+_TELEMETRY_SEQ = 0
+_PROVIDER_PINGS: dict[str, dict[str, Any]] = {}
+
+_PROVIDER_ID_ALIASES = {
+    "hf": "huggingface",
+    "hugging face": "huggingface",
+    "huggingface": "huggingface",
+    "alistudio": "qwen",
+    "qwenimage": "qwen",
+    "qwen": "qwen",
+    "gemini": "gemini",
+    "nvidia": "nvidia",
+    "nvidia vision": "nvidia",
+    "groq": "groq",
+    "openrouter": "openrouter",
+    "pollinations": "pollinations",
+    "cloudflare_flux": "cloudflare_flux",
+    "cloudflare vision": "cloudflare_vision",
+    "cloudflare_vision": "cloudflare_vision",
+    "cloudflare": "cloudflare_vision",
+}
+
+
+def normalize_provider_id(name: str) -> str:
+    raw = str(name or "").strip()
+    return _PROVIDER_ID_ALIASES.get(raw.lower(), raw.lower().replace(" ", "_"))
+
+
+def _entry_severity(success: bool, http_status: int | None, error: str | None) -> str:
+    if success:
+        return "ok"
+    err = str(error or "").lower()
+    try:
+        code = int(http_status) if http_status is not None else 0
+    except Exception:
+        code = 0
+    if code in (401, 403, 429) or code >= 500:
+        return "failing"
+    if any(tok in err for tok in ("timed out", "timeout", "rate limit", "unauthorized", "forbidden", "quota", "payment required", " 429", " 401", " 403", " 5")):
+        return "failing"
+    return "warning"
+
+
+def record_provider_call(
+    provider: str,
+    capability: str = "",
+    model: str = "",
+    success: bool = True,
+    latency_ms: float = 0.0,
+    http_status: int | None = None,
+    error: str | None = None,
+    fallback_target: str | None = None,
+    fallback_from: str | None = None,
+    kind: str = "primary",
+    started_at: float | None = None,
+    ended_at: float | None = None,
+    detail: str | None = None,
+    status: str | None = None,
+) -> int:
+    """Record one provider call (start/end, latency, HTTP status, error, fallback)."""
+    global _TELEMETRY_SEQ
+    now = time.time()
+    started = float(started_at) if started_at else now
+    ended = float(ended_at) if ended_at else now
+    pid = normalize_provider_id(provider)
+    entry: dict[str, Any] = {
+        "id": 0,
+        "provider": pid,
+        "provider_raw": str(provider or ""),
+        "capability": str(capability or ""),
+        "model": str(model or ""),
+        "kind": str(kind or "primary"),
+        "success": bool(success),
+        "latency_ms": round(float(latency_ms or 0.0), 1),
+        "http_status": int(http_status) if http_status is not None else None,
+        "error": str(error)[:500] if error else None,
+        "fallback_target": normalize_provider_id(fallback_target) if fallback_target else None,
+        "fallback_from": normalize_provider_id(fallback_from) if fallback_from else None,
+        "started_at": started,
+        "ended_at": ended,
+        "timestamp": started,
+        "detail": str(detail)[:300] if detail else None,
+        "severity": status or _entry_severity(bool(success), http_status, error),
+    }
+    with _TELEMETRY_LOCK:
+        _TELEMETRY_SEQ += 1
+        entry["id"] = _TELEMETRY_SEQ
+        _TELEMETRY.append(entry)
+    return entry["id"]
+
+
+def mark_last_failure_fallback(provider: str, target: str) -> None:
+    """Annotate the most recent failed call for *provider* with its fallback target."""
+    pid = normalize_provider_id(provider)
+    tid = normalize_provider_id(target)
+    if not pid or not tid:
+        return
+    with _TELEMETRY_LOCK:
+        for entry in reversed(_TELEMETRY):
+            if entry.get("provider") == pid and not entry.get("success") and not entry.get("fallback_target"):
+                entry["fallback_target"] = tid
+                return
+
+
+def record_provider_ping(
+    provider: str,
+    ok: bool,
+    latency_ms: float = 0.0,
+    http_status: int | None = None,
+    message: str = "",
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    pid = normalize_provider_id(provider)
+    rec = {
+        "provider": pid,
+        "ok": bool(ok),
+        "latency_ms": round(float(latency_ms or 0.0), 1),
+        "http_status": int(http_status) if http_status is not None else None,
+        "message": str(message or "")[:400],
+        "timestamp": time.time(),
+        "extra": extra or {},
+    }
+    with _TELEMETRY_LOCK:
+        _PROVIDER_PINGS[pid] = rec
+    return rec
+
+
+def get_provider_pings() -> dict[str, dict[str, Any]]:
+    with _TELEMETRY_LOCK:
+        return {k: dict(v) for k, v in _PROVIDER_PINGS.items()}
+
+
+def telemetry_snapshot(provider: str | None = None, limit: int = 2500) -> list[dict[str, Any]]:
+    with _TELEMETRY_LOCK:
+        entries = [dict(e) for e in _TELEMETRY]
+    if provider:
+        pid = normalize_provider_id(provider)
+        entries = [e for e in entries if e.get("provider") == pid]
+    if limit and limit > 0:
+        entries = entries[-limit:]
+    return entries
+
+
+def clear_provider_telemetry() -> None:
+    """Test/debug helper; not exposed through a public route."""
+    global _TELEMETRY_SEQ
+    with _TELEMETRY_LOCK:
+        _TELEMETRY.clear()
+        _PROVIDER_PINGS.clear()
+        _TELEMETRY_SEQ = 0
 
 
 class Capability(str, Enum):
@@ -142,6 +304,7 @@ class CloudflareImageProvider(BaseProvider):
     name = "cloudflare_flux"
     capability = Capability.IMAGE
     priority = 2
+    health = "healthy"
     required_keys: List[str] = ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"]
 
     def execute(self, **kwargs: Any) -> ProviderResult:
@@ -423,6 +586,10 @@ class ProviderManager:
             if i + 1 < len(provider_list):
                 next_provider = provider_list[i + 1]
                 if next_provider.health != "down":
+                    try:
+                        mark_last_failure_fallback(provider.name, next_provider.name)
+                    except Exception:
+                        pass
                     ProviderAdapter.notify_fallback(
                         provider.name,
                         next_provider.name,
@@ -513,6 +680,21 @@ class ProviderManager:
         self.routing_log.append(entry)
         if len(self.routing_log) > self._max_log_entries:
             self.routing_log = self.routing_log[-self._max_log_entries:]
+        try:
+            record_provider_call(
+                provider=provider.name,
+                capability=(provider.capability.value if provider.capability else ""),
+                model="",
+                success=success,
+                latency_ms=latency_ms,
+                http_status=None,
+                error=error,
+                kind="primary",
+                started_at=entry.timestamp,
+                ended_at=time.time(),
+            )
+        except Exception:
+            pass
 
 
 # ── Tier -> image provider mapping (env-controlled) ───────────────

@@ -286,7 +286,11 @@ function buildSettingsNav() {
       '<span>' + s.label + '</span>' +
       '</div>';
   }).join("");
-  nav.innerHTML += '<div onclick="openDeveloperMode();closeSettings()" style="display:flex;align-items:center;gap:10px;padding:10px 14px;cursor:pointer;color:rgba(100,116,139,0.4);font-size:11px;font-family:\'Inter\',sans-serif;margin-top:12px;transition:color 0.2s;border-left:3px solid transparent;" onmouseover="this.style.color=\'rgba(100,116,139,0.7)\'" onmouseout="this.style.color=\'rgba(100,116,139,0.4)\'"><span>Advanced</span></div>';
+  // Advanced / Developer Mode is founder-only (egbujievalentine@gmail.com).
+  // Hidden for every other account — server-side enforces the same 403.
+  if (typeof _vmIsCreator !== "undefined" && _vmIsCreator) {
+    nav.innerHTML += '<div onclick="openDeveloperMode();closeSettings()" style="display:flex;align-items:center;gap:10px;padding:10px 14px;cursor:pointer;color:rgba(100,116,139,0.4);font-size:11px;font-family:\'Inter\',sans-serif;margin-top:12px;transition:color 0.2s;border-left:3px solid transparent;" onmouseover="this.style.color=\'rgba(100,116,139,0.7)\'" onmouseout="this.style.color=\'rgba(100,116,139,0.4)\'"><span>Advanced</span></div>';
+  }
 }
 
 var _settingsCurrentSection = "account";

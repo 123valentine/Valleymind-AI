@@ -4792,93 +4792,317 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
   </div>
 </div>
 
-<!-- DEVELOPER MODE OVERLAY (hidden from normal users) -->
-<div id="devModeOverlay" style="position:fixed;top:0;left:0;width:100vw;height:100vh;background:rgba(2,6,23,0.92);backdrop-filter:blur(14px);z-index:99999 !important;display:none;flex-direction:column;padding:24px;overflow-y:auto;">
-  <div style="max-width:960px;margin:0 auto;width:100%;">
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:24px;">
-      <h2 style="color:#64748b;font-size:11px;text-transform:uppercase;letter-spacing:0.2em;font-family:'Space Grotesk',sans-serif;font-weight:600;">Developer Mode</h2>
-      <button onclick="closeDeveloperMode()" style="background:rgba(0,0,0,0.5);border:none;color:#f8fafc;font-size:22px;cursor:pointer;width:36px;height:36px;border-radius:50%;display:flex;align-items:center;justify-content:center;">&times;</button>
+<!-- DEVELOPER MODE OVERLAY (founder-only) -->
+<div id="devModeOverlay" style="position:fixed;top:0;left:0;width:100vw;height:100vh;background:rgba(2,6,23,0.92);backdrop-filter:blur(14px);z-index:99999 !important;display:none;flex-direction:column;padding:20px;overflow-y:auto;">
+  <div style="max-width:1100px;margin:0 auto;width:100%;">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;">
+      <h2 style="color:#64748b;font-size:11px;text-transform:uppercase;letter-spacing:0.2em;font-family:'Space Grotesk',sans-serif;font-weight:600;margin:0;">Developer Mode</h2>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <button onclick="runAllHealthChecks()" id="devBtnPingAll" style="background:rgba(14,165,233,0.12);border:1px solid rgba(14,165,233,0.25);border-radius:8px;color:#38bdf8;font-size:11px;cursor:pointer;padding:6px 12px;font-family:'Inter',sans-serif;">Run All Health Checks</button>
+        <button onclick="closeDeveloperMode()" style="background:rgba(0,0,0,0.5);border:none;color:#f8fafc;font-size:20px;cursor:pointer;width:32px;height:32px;border-radius:50%;display:flex;align-items:center;justify-content:center;">&times;</button>
+      </div>
     </div>
 
-    <!-- Provider Status -->
-    <div style="margin-bottom:12px;">
-      <p style="color:#94a3b8;font-size:10px;text-transform:uppercase;letter-spacing:0.15em;font-family:'Space Grotesk',sans-serif;margin-bottom:8px;">Provider Status</p>
-      <div id="devProviderList" style="display:flex;flex-wrap:wrap;gap:8px;"></div>
+    <!-- Provider Grid -->
+    <div style="margin-bottom:16px;">
+      <p style="color:#94a3b8;font-size:10px;text-transform:uppercase;letter-spacing:0.15em;font-family:'Space Grotesk',sans-serif;margin:0 0 10px;">Provider Grid</p>
+      <div id="devProviderGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px;"></div>
     </div>
 
-    <!-- Metrics -->
-    <div style="margin-bottom:12px;">
-      <p style="color:#94a3b8;font-size:10px;text-transform:uppercase;letter-spacing:0.15em;font-family:'Space Grotesk',sans-serif;margin-bottom:8px;">Metrics</p>
-      <div id="devMetrics" style="display:flex;flex-wrap:wrap;gap:8px;"></div>
+    <!-- Tap-to-Inspect Diagnostic Panel -->
+    <div id="devDiagnosticPanel" style="display:none;margin-top:16px;background:rgba(0,0,0,0.35);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:14px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+        <h3 id="devDiagTitle" style="color:#e2e8f0;font-size:13px;margin:0;font-family:'Inter',sans-serif;">Provider Diagnostics</h3>
+        <button onclick="closeDevDiagnostic()" style="background:rgba(0,0,0,0.5);border:none;color:#94a3b8;font-size:18px;cursor:pointer;width:28px;height:28px;border-radius:6px;display:flex;align-items:center;justify-content:center;">&times;</button>
+      </div>
+      <div id="devDiagContent" style="font-family:'Inter',sans-serif;color:#cbd5e1;font-size:12px;line-height:1.5;"></div>
     </div>
 
-    <!-- Routing Log -->
-    <div style="margin-bottom:12px;">
+    <!-- Live Routing Log -->
+    <div style="margin-top:16px;">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
         <p style="color:#94a3b8;font-size:10px;text-transform:uppercase;letter-spacing:0.15em;font-family:'Space Grotesk',sans-serif;margin:0;">Routing Log</p>
-        <button onclick="refreshDevMode()" style="background:rgba(14,165,233,0.15);border:1px solid rgba(14,165,233,0.3);border-radius:6px;color:#38bdf8;font-size:10px;cursor:pointer;padding:4px 10px;font-family:'Inter',sans-serif;">Refresh</button>
+        <button onclick="refreshDevMode()" style="background:rgba(14,165,233,0.12);border:1px solid rgba(14,165,233,0.25);border-radius:6px;color:#38bdf8;font-size:10px;cursor:pointer;padding:4px 10px;font-family:'Inter',sans-serif;">Refresh</button>
       </div>
-      <div id="devRoutingLog" style="background:rgba(0,0,0,0.4);border-radius:8px;padding:12px;max-height:320px;overflow-y:auto;font-family:'Courier New',monospace;font-size:11px;line-height:1.6;color:#64748b;"></div>
+      <div id="devRoutingLog" style="background:rgba(0,0,0,0.4);border-radius:8px;padding:10px;max-height:300px;overflow-y:auto;font-family:'Courier New',monospace;font-size:10px;line-height:1.5;color:#64748b;"></div>
     </div>
   </div>
 </div>
 
 <script>
+// ─── Developer Mode (founder-only) — provider grid + diagnostics ───────────
 function openDeveloperMode() {
+    // Developer Mode is founder-only (egbujievalentine@gmail.com).
+    if (typeof _vmIsCreator === "undefined" || !_vmIsCreator) {
+        return;
+    }
     document.getElementById("devModeOverlay").style.display = "flex";
     refreshDevMode();
 }
 function closeDeveloperMode() {
     document.getElementById("devModeOverlay").style.display = "none";
+    closeDevDiagnostic();
+}
+function closeDevDiagnostic() {
+    var p = document.getElementById("devDiagnosticPanel");
+    if (p) p.style.display = "none";
+}
+function devHealthColor(severity, latencyMs) {
+    var sev = (severity || "unknown").toLowerCase();
+    if (sev === "failing" || sev === "down" || sev === "red") return "#ef4444";
+    if (sev === "warning" || sev === "degraded" || sev === "amber") return "#f59e0b";
+    if (sev === "ok" || sev === "healthy" || sev === "green") return "#22c55e";
+    // Latency-based fallback
+    if (latencyMs != null && latencyMs > 4000) return "#f59e0b";
+    return "#94a3b8";
+}
+function devGlowClass(severity) {
+    var sev = (severity || "unknown").toLowerCase();
+    if (sev === "failing" || sev === "down" || sev === "red") return "dev-glow-red";
+    if (sev === "warning" || sev === "degraded" || sev === "amber") return "dev-glow-amber";
+    if (sev === "ok" || sev === "healthy" || sev === "green") return "dev-glow-green";
+    return "dev-glow-gray";
+}
+function providerRole(name) {
+    var n = String(name || "").toLowerCase();
+    if (n.indexOf("cloudflare_vision") >= 0 || n.indexOf("cloudflare vision") >= 0) return "Vision";
+    if (n.indexOf("cloudflare_flux") >= 0 || n.indexOf("flux") >= 0) return "Image";
+    if (n.indexOf("nvidia") >= 0) return "Vision / Chat";
+    if (n.indexOf("groq") >= 0) return "Chat";
+    if (n.indexOf("openrouter") >= 0) return "Chat";
+    if (n.indexOf("gemini") >= 0) return "Chat / Vision";
+    if (n.indexOf("pollinations") >= 0) return "Image";
+    if (n.indexOf("huggingface") >= 0 || n.indexOf("qwen") >= 0 || n.indexOf("alibaba") >= 0) return "Image / Video";
+    if (n.indexOf("r2") >= 0) return "Storage";
+    if (n.indexOf("mongodb") >= 0 || n.indexOf("pinecone") >= 0) return "Search/DB";
+    if (n.indexOf("web_search") >= 0 || n.indexOf("search") >= 0) return "Search";
+    if (n.indexOf("video") >= 0) return "Video";
+    return "AI";
+}
+function providerPrimary(name) {
+    var n = String(name || "").toLowerCase();
+    // Cloudflare Vision is primary; NVIDIA is fallback; others are fallbacks.
+    if (n.indexOf("cloudflare_vision") >= 0 || n.indexOf("cloudflare vision") >= 0) return "Primary";
+    if (n.indexOf("nvidia") >= 0) return "Fallback";
+    return "Fallback";
 }
 async function refreshDevMode() {
+    var providers = [], telemetry = [], pings = {}, cfScan = null, log = [];
     try {
-        var res = await apiFetch("/api/dev/provider-status", {
-            credentials: "include",
-            headers: authHeaders(),
-        });
-        var data = await res.json();
-        if (data.status === "success") renderDevProviders(data);
+        var res = await apiFetch("/api/dev/provider-status", { credentials: "include", headers: authHeaders() });
+        var d = await res.json();
+        if (d.status === "success") providers = d.providers || [];
     } catch (_) {}
     try {
-        var res2 = await apiFetch("/api/dev/routing-log?limit=50", {
-            credentials: "include",
-            headers: authHeaders(),
-        });
-        var data2 = await res2.json();
-        if (data2.status === "success") renderDevLog(data2.log);
+        var res2 = await apiFetch("/api/dev/telemetry?limit=200", { credentials: "include", headers: authHeaders() });
+        var d2 = await res2.json();
+        if (d2.status === "success") telemetry = d2.entries || [];
     } catch (_) {}
+    try {
+        var res3 = await apiFetch("/api/dev/pings", { credentials: "include", headers: authHeaders() });
+        var d3 = await res3.json();
+        if (d3.status === "success") pings = d3.pings || {};
+    } catch (_) {}
+    try {
+        var res4 = await apiFetch("/api/dev/cloudflare-scan", { credentials: "include", headers: authHeaders() });
+        var d4 = await res4.json();
+        if (d4.status === "success") cfScan = d4;
+    } catch (_) {}
+    try {
+        var res5 = await apiFetch("/api/dev/routing-log?limit=60", { credentials: "include", headers: authHeaders() });
+        var d5 = await res5.json();
+        if (d5.status === "success") log = d5.log || [];
+    } catch (_) {}
+    renderProviderGrid(providers, telemetry, pings, cfScan);
+    renderDevLog(log);
 }
-function renderDevProviders(data) {
-    var list = document.getElementById("devProviderList");
-    list.innerHTML = "";
-    (data.providers || []).forEach(function (p) {
-        var healthColor = p.health === "healthy" ? "#22c55e" : p.health === "degraded" ? "#eab308" : "#ef4444";
-        var card = document.createElement("div");
-        card.style.cssText = "background:rgba(0,0,0,0.4);border:1px solid rgba(255,255,255,0.06);border-radius:8px;padding:12px;min-width:160px;flex:1;";
-        card.innerHTML = '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">' +
-            '<span style="width:8px;height:8px;border-radius:50%;background:' + healthColor + ';"></span>' +
-            '<span style="color:#e2e8f0;font-size:12px;font-weight:600;font-family:\'Inter\',sans-serif;">' + p.name + '</span>' +
-            '</div>' +
-            '<div style="font-size:10px;color:#64748b;font-family:\'Inter\',sans-serif;">' +
-            'Capability: ' + p.capability + '<br>' +
-            'Priority: ' + p.priority + '<br>' +
-            'Avg Latency: ' + p.avg_latency_ms + 'ms<br>' +
-            'Requests: ' + p.total_requests +
-            (p.quota_remaining !== null ? '<br>Quota: ' + p.quota_remaining : '') +
-            '</div>';
-        list.appendChild(card);
-    });
-    var metrics = document.getElementById("devMetrics");
-    if (data.metrics) {
-        var m = data.metrics;
-        metrics.innerHTML = ['<span style="background:rgba(34,197,94,0.12);color:#22c55e;padding:4px 10px;border-radius:6px;font-size:10px;font-family:\'Inter\',sans-serif;">Healthy: ' + m.providers_healthy + '</span>',
-            '<span style="background:rgba(234,179,8,0.12);color:#eab308;padding:4px 10px;border-radius:6px;font-size:10px;font-family:\'Inter\',sans-serif;">Degraded: ' + m.providers_degraded + '</span>',
-            '<span style="background:rgba(239,68,68,0.12);color:#ef4444;padding:4px 10px;border-radius:6px;font-size:10px;font-family:\'Inter\',sans-serif;">Down: ' + m.providers_down + '</span>',
-            '<span style="background:rgba(148,163,184,0.12);color:#94a3b8;padding:4px 10px;border-radius:6px;font-size:10px;font-family:\'Inter\',sans-serif;">Total: ' + m.total_requests + '</span>',
-        ].join("");
+
+function renderProviderGrid(providers, telemetry, pings, cfScan) {
+    var grid = document.getElementById("devProviderGrid");
+    if (!grid) return;
+    grid.innerHTML = "";
+    var seen = {};
+    var list = providers;
+    // Fallback: if provider-status is empty, build from telemetry providers
+    if (!list || list.length === 0) {
+        var names = {};
+        (telemetry || []).forEach(function (e) { names[e.provider] = true; });
+        list = Object.keys(names).map(function (n) {
+            return { name: n, capability: "", health: "unknown", priority: 99, quota_remaining: null, avg_latency_ms: 0, total_requests: 0 };
+        });
     }
+    list.forEach(function (p) {
+        var name = p.name || "Unknown";
+        if (seen[name]) return;
+        seen[name] = true;
+        var ping = pings[name] || pings[normalizeId(name)] || {};
+        var tel = (telemetry || []).filter(function (e) { return e.provider === name || e.provider_raw === name; });
+        var recent = tel.slice(-10);
+        var okCount = recent.filter(function (e) { return e.success; }).length;
+        var pct = recent.length ? Math.round((okCount / recent.length) * 100) : 0;
+        var severity = ping.severity || (p.health || "unknown");
+        var latency = ping.latency_ms != null ? ping.latency_ms : (p.avg_latency_ms || 0);
+        var reqs = ping.http_status != null ? 1 : (p.total_requests || 0);
+        var color = devHealthColor(severity, latency);
+        var glow = devGlowClass(severity);
+        var card = document.createElement("div");
+        card.className = "dev-provider-card " + glow;
+        card.style.cssText = "background:rgba(0,0,0,0.35);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:12px;cursor:pointer;transition:all .18s;";
+        card.onclick = function () { openDevDiagnostic(name, p, tel, ping, cfScan); };
+        var lastErr = "";
+        var lastFailEntry = null;
+        for (var i = recent.length - 1; i >= 0; i--) { if (!recent[i].success) { lastFailEntry = recent[i]; break; } }
+        if (lastFailEntry) lastErr = (lastFailEntry.error || "").slice(0, 60);
+        card.innerHTML =
+            '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">' +
+            '<span style="color:#e2e8f0;font-size:12.5px;font-weight:700;font-family:\'Inter\',sans-serif;">' + esc(name) + '</span>' +
+            '<span style="width:10px;height:10px;border-radius:50%;background:' + color + ';box-shadow:0 0 8px ' + color + ';"></span>' +
+            '</div>' +
+            '<div style="font-size:9.5px;color:#94a3b8;font-family:\'Inter\',sans-serif;margin-bottom:8px;">' +
+            '<span style="border:1px solid rgba(255,255,255,0.12);border-radius:4px;padding:1px 6px;margin-right:6px;color:#94a3b8;">' + esc(providerRole(name)) + '</span>' +
+            '<span style="border:1px solid rgba(255,255,255,0.12);border-radius:4px;padding:1px 6px;color:' + color + ';">' + esc(providerPrimary(name)) + '</span>' +
+            '</div>' +
+            '<div style="display:flex;justify-content:space-between;font-size:10px;color:#64748b;font-family:\'Inter\',sans-serif;margin-bottom:4px;">' +
+            '<span>Latency <b>' + latency + 'ms</b></span>' +
+            '<span>Reqs <b>' + reqs + '</b></span>' +
+            '</div>' +
+            '<div style="font-size:9.5px;color:#94a3b8;">Success <b>' + pct + '%</b> • ' + (lastErr ? 'Last: ' + esc(lastErr) : 'Clean') + '</div>';
+        grid.appendChild(card);
+    });
 }
+
+function normalizeId(name) {
+    return String(name || "").toLowerCase().replace(/[^a-z0-9]/g, "_");
+}
+
+function esc(s) {
+    return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function openDevDiagnostic(name, provider, telemetry, ping, cfScan) {
+    var panel = document.getElementById("devDiagnosticPanel");
+    var title = document.getElementById("devDiagTitle");
+    var content = document.getElementById("devDiagContent");
+    if (!panel || !content) return;
+    title.textContent = esc(name) + " • Diagnostics";
+
+    var pingObj = ping || {};
+    var recent = (telemetry || []).slice(-12);
+    var okCount = recent.filter(function (e) { return e.success; }).length;
+    var pct = recent.length ? Math.round((okCount / recent.length) * 100) : 0;
+    var avgLat = recent.length ? Math.round(recent.reduce(function (s, e) { return s + (e.latency_ms || 0); }, 0) / recent.length) : 0;
+    var color = devHealthColor(pingObj.severity || (provider && provider.health), pingObj.latency_ms || 0);
+
+    // Failure lifeline + incident pinpoint
+    var failStart = "—", consecFail = 0, lastStatus = "", lastReason = "", fallbackTo = "—";
+    for (var i = recent.length - 1; i >= 0; i--) {
+        if (!recent[i].success) {
+            consecFail++;
+            if (failStart === "—") failStart = recent[i].timestamp ? new Date(recent[i].timestamp * 1000).toLocaleString() : "—";
+            lastStatus = recent[i].http_status != null ? "HTTP " + recent[i].http_status : "—";
+            lastReason = (recent[i].error || "").slice(0, 120);
+            if (recent[i].fallback_target) fallbackTo = recent[i].fallback_target;
+        } else {
+            if (consecFail > 0) break;
+        }
+    }
+
+    var capacityBar = '<div style="height:8px;background:rgba(255,255,255,0.08);border-radius:4px;overflow:hidden;margin:6px 0;">' +
+        '<div style="height:100%;width:' + Math.min(100, Math.max(0, 100 - consecFail * 20)) + '%;background:' + color + ';transition:width .3s;"></div></div>';
+
+    var lifeline = recent.map(function (e, idx) {
+        var c = e.success ? "#22c55e" : (e.severity === "warning" ? "#f59e0b" : "#ef4444");
+        return '<span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:' + c + ';margin:1px 2px;' +
+            'opacity:' + ((idx + 1) / recent.length) + ';" title="' + (e.success ? "ok" : "fail") + ' ' + (e.latency_ms || 0) + 'ms"></span>';
+    }).join("");
+
+    var cfModels = "";
+    if (cfScan && (String(name).toLowerCase().indexOf("cloudflare") >= 0)) {
+        cfModels = '<div style="margin-top:10px;"><div style="color:#94a3b8;font-size:9.5px;text-transform:uppercase;letter-spacing:.1em;margin-bottom:4px;">Cloudflare Unlocked Models</div>' +
+            '<div style="font-size:10px;color:#cbd5e1;">' +
+            '<div style="margin:2px 0;"><b>Vision:</b> ' + (cfScan.vision_models || []).map(function (m) { return m.name; }).join(", ") || "none" + '</div>' +
+            '<div style="margin:2px 0;"><b>Image:</b> ' + (cfScan.image_models || []).map(function (m) { return m.name; }).join(", ") || "none" + '</div>' +
+            '<div style="margin:2px 0;"><b>Chat:</b> ' + (cfScan.chat_models || []).map(function (m) { return m.name; }).join(", ") || "none" + '</div>' +
+            (cfScan.errors && cfScan.errors.length ? '<div style="color:#ef4444;font-size:10px;margin-top:4px;">Errors: ' + esc(JSON.stringify(cfScan.errors)) + '</div>' : "") +
+            '</div></div>';
+        if (cfScan.vision_probes) {
+            cfModels += '<div style="margin-top:6px;"><div style="color:#94a3b8;font-size:9.5px;text-transform:uppercase;letter-spacing:.1em;margin-bottom:4px;">Vision Model Probes</div>' +
+                cfScan.vision_probes.map(function (pr) {
+                    var pc = pr.ok ? "#22c55e" : "#ef4444";
+                    return '<div style="font-size:9.5px;display:flex;justify-content:space-between;margin:2px 0;">' +
+                        '<span style="color:#cbd5e1;">' + esc(pr.model) + '</span>' +
+                        '<span style="color:' + pc + ';">' + (pr.ok ? "ok" : "fail") + ' ' + pr.status + ' ' + pr.latency_ms + 'ms</span></div>';
+                }).join("") + '</div>';
+        }
+    }
+
+    content.innerHTML =
+        '<div style="color:#94a3b8;font-size:9.5px;text-transform:uppercase;letter-spacing:.15em;margin-bottom:6px;">Live Health &amp; Capacity</div>' +
+        capacityBar +
+        '<div style="display:flex;justify-content:space-between;font-size:10px;color:#94a3b8;margin-bottom:10px;">' +
+        '<span>Success rate: <b style="color:' + color + ';">' + pct + '%</b></span>' +
+        '<span>Avg latency: <b>' + avgLat + 'ms</b></span>' +
+        '<span>Requests: <b>' + recent.length + '</b></span>' +
+        '</div>' +
+        '<div style="color:#94a3b8;font-size:9.5px;text-transform:uppercase;letter-spacing:.15em;margin-bottom:4px;">Failure Lifeline (recent)</div>' +
+        '<div style="font-size:9px;margin-bottom:8px;">' + lifeline + '</div>' +
+        '<div style="color:#94a3b8;font-size:9.5px;text-transform:uppercase;letter-spacing:.15em;margin-bottom:4px;">Incident Pinpoint</div>' +
+        '<div style="font-size:10px;color:#cbd5e1;line-height:1.5;margin-bottom:10px;">' +
+        '<div>Failures began: <b>' + esc(failStart) + '</b></div>' +
+        '<div>Consecutive failures: <b style="color:' + (consecFail ? "#ef4444" : "#22c55e") + ';">' + consecFail + '</b></div>' +
+        '<div>Last status: <b>' + esc(lastStatus) + '</b></div>' +
+        '<div>Reason: <b>' + (lastReason || "none") + '</b></div>' +
+        '<div>Fallback caught by: <b>' + esc(fallbackTo) + '</b></div>' +
+        '</div>' +
+        cfModels +
+        '<div style="margin-top:12px;display:flex;gap:8px;">' +
+        '<button onclick="pingProvider(\'' + escJs(name) + '\')" style="flex:1;background:rgba(14,165,233,0.12);border:1px solid rgba(14,165,233,0.25);border-radius:8px;color:#38bdf8;font-size:10px;cursor:pointer;padding:6px 10px;font-family:\'Inter\',sans-serif;">Ping Now</button>' +
+        '</div>';
+
+    panel.style.display = "block";
+    // Scroll panel into view area
+    setTimeout(function () { panel.scrollIntoView({ behavior: "smooth", block: "center" }); }, 50);
+}
+
+function escJs(s) {
+    return String(s == null ? "" : s).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+}
+
+async function pingProvider(name) {
+    var btn = event ? event.target : null;
+    if (btn) { btn.disabled = true; btn.textContent = "Pinging…"; }
+    try {
+        var res = await apiFetch("/api/dev/ping", {
+            method: "POST",
+            credentials: "include",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ providers: [name] }),
+        });
+        var d = await res.json();
+        if (d && d.pings && d.pings[name]) {
+            refreshDevMode();
+        }
+    } catch (_) {}
+    if (btn) { btn.disabled = false; btn.textContent = "Ping Now"; }
+}
+
+async function runAllHealthChecks() {
+    var btn = document.getElementById("devBtnPingAll");
+    if (btn) { btn.disabled = true; btn.textContent = "Checking…"; }
+    try {
+        var res = await apiFetch("/api/dev/ping", {
+            method: "POST",
+            credentials: "include",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ providers: ["cloudflare_vision", "nvidia", "groq", "openrouter", "gemini", "pollinations", "qwen", "r2", "mongodb", "web_search", "huggingface"] }),
+        });
+        var d = await res.json();
+        if (d && d.status === "success") refreshDevMode();
+    } catch (_) {}
+    if (btn) { btn.disabled = false; btn.textContent = "Run All Health Checks"; }
+}
+
 function renderDevLog(log) {
     var el = document.getElementById("devRoutingLog");
     if (!log || log.length === 0) {
@@ -4886,16 +5110,16 @@ function renderDevLog(log) {
         return;
     }
     el.innerHTML = log.slice().reverse().map(function (e) {
-        var icon = e.success ? "Ã¢Å“â€œ" : "Ã¢Å“â€”";
         var color = e.success ? "#22c55e" : "#ef4444";
         var time = e.timestamp ? new Date(e.timestamp * 1000).toLocaleTimeString() : "";
-        return '<span style="color:' + color + ';">' + icon + '</span> ' +
+        var fb = e.fallback_target ? ' <span style="color:#38bdf8;font-size:9px;">→' + esc(e.fallback_target) + '</span>' : "";
+        return '<div style="margin:2px 0;"><span style="color:' + color + ';">●</span> ' +
             '<span style="color:#64748b;">[' + time + ']</span> ' +
-            '<span style="color:#e2e8f0;">' + e.provider + '</span> ' +
-            '<span style="color:#64748b;">' + e.capability + '</span> ' +
-            (e.latency_ms ? '<span style="color:#94a3b8;">(' + e.latency_ms + 'ms)</span>' : "") +
-            (e.error ? ' <span style="color:#ef4444;">' + e.error.slice(0, 80) + '</span>' : "");
-    }).join("<br>");
+            '<span style="color:#e2e8f0;">' + esc(e.provider || '') + '</span> ' +
+            '<span style="color:#94a3b8;">' + esc(e.capability || '') + '</span> ' +
+            (e.latency_ms != null ? '<span style="color:#94a3b8;">(' + e.latency_ms + 'ms)</span>' : "") +
+            (e.error ? ' <span style="color:#ef4444;">' + esc(e.error).slice(0, 100) + '</span>' : "") + fb + '</div>';
+    }).join("");
 }
 </script>
 
@@ -22048,6 +22272,14 @@ function _vmLegacyActivityAllowed() {
   }, true);
 })();
 </script>
+
+<style>
+.dev-provider-card.dev-glow-green { box-shadow: 0 0 14px rgba(34,197,94,0.25); border-color: rgba(34,197,94,0.35); }
+.dev-provider-card.dev-glow-amber { box-shadow: 0 0 14px rgba(245,158,11,0.25); border-color: rgba(245,158,11,0.35); }
+.dev-provider-card.dev-glow-red { box-shadow: 0 0 16px rgba(239,68,68,0.3); border-color: rgba(239,68,68,0.4); }
+.dev-provider-card.dev-glow-gray { box-shadow: 0 0 10px rgba(148,163,184,0.15); border-color: rgba(148,163,184,0.2); }
+.dev-provider-card:hover { border-color: rgba(14,165,233,0.45); background: rgba(0,0,0,0.5); }
+</style>
 
 </body>
 </html>

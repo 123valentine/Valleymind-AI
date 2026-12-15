@@ -21,6 +21,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock, Thread
 from urllib.parse import quote
+import requests
+import urllib.request
+import urllib.error
 
 from dotenv import load_dotenv
 
@@ -84,6 +87,10 @@ from core import file_gen
 from core import template_library as tpllib
 import core.template_render as tr
 import core.provider_manager as pm
+from core.provider_manager import (
+    normalize_provider_id, telemetry_snapshot, record_provider_ping,
+    get_provider_pings,
+)
 
 # ── Load .env for local dev ──────────────────────────────────────────────
 _env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
@@ -5770,6 +5777,294 @@ def dev_routing_log():
         "status": "success",
         "log": manager.recent_routing_log(limit=limit),
     })
+
+
+# ── Cloudflare model scan + token verify (creator-only) ──────────────────
+def _cf_request(path: str, timeout: int = 20):
+    """Make a bearer-authenticated GET to the Cloudflare API. Returns (status, json)."""
+    cfg = get_config()
+    token = str(cfg.cloudflare_api_token or "").strip()
+    if not token:
+        return 401, {"success": False, "errors": [{"message": "CLOUDFLARE_API_TOKEN not configured"}]}
+    url = "https://api.cloudflare.com/client/v4" + path
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode("utf-8"))
+        except Exception:
+            return e.code, {"success": False, "errors": [{"message": str(e)}], "result": None}
+    except Exception as exc:
+        return 0, {"success": False, "errors": [{"message": str(exc)}], "result": None}
+
+
+@app.route("/api/dev/cloudflare-scan", methods=["GET"])
+def dev_cloudflare_scan():
+    user_id, error = _require_login()
+    if error:
+        return jsonify({"status": "error", "message": "Authentication required"}), 401
+    if not _is_creator(_current_auth().get("email", "")):
+        return jsonify({"status": "error", "message": "Not authorized"}), 403
+
+    cfg = get_config()
+    account_id = str(cfg.cloudflare_account_id or "").strip()
+    token = str(cfg.cloudflare_api_token or "").strip()
+
+    out = {
+        "status": "success",
+        "configured": bool(account_id and token),
+        "token": None,
+        "models": [],
+        "vision_models": [],
+        "image_models": [],
+        "chat_models": [],
+        "errors": [],
+    }
+    if not account_id or not token:
+        out["status"] = "error"
+        out["message"] = "Cloudflare credentials not configured."
+        return jsonify(out), 200
+
+    st, data = _cf_request("/user/tokens/verify")
+    out["token"] = {
+        "status_code": st,
+        "success": bool(data.get("success")),
+        "token_status": (data.get("result") or {}).get("status"),
+        "errors": [(e.get("code"), e.get("message")) for e in (data.get("errors") or [])][:5],
+    }
+
+    vision_candidates = [
+        "@cf/meta/llama-3.2-11b-vision-instruct",
+        "@cf/meta/llama-4-scout-17b-16e-instruct",
+        "@cf/google/gemma-4-26b-a4b-it",
+        "@cf/mistralai/mistral-small-3.1-24b-instruct",
+        "@cf/cloudflare/clef-flash",
+        "@cf/cloudflare/clef",
+    ]
+    image_candidates = [
+        "@cf/black-forest-labs/flux-1-schnell",
+        "@cf/black-forest-labs/flux-2-dev",
+        "@cf/black-forest-labs/flux-2-klein-4b",
+        "@cf/black-forest-labs/flux-2-klein-9b",
+        "@cf/deepgram/flux",
+        "@cf/leonardo/lucid-origin",
+        "@cf/leonardo/phoenix-1.0",
+    ]
+    all_models = []
+    for page in (1, 2, 3):
+        q = urllib.parse.urlencode({"page": page, "per_page": 100})
+        st2, data2 = _cf_request(f"/accounts/{account_id}/ai/models/search?{q}")
+        if page == 1 and not data2.get("success"):
+            out["errors"].append({
+                "code": "models_search_failed",
+                "message": "; ".join(e.get("message", "") for e in (data2.get("errors") or [])) or "unknown",
+            })
+            break
+        result = data2.get("result") or []
+        if not result:
+            break
+        for m in result:
+            name = m.get("name") or m.get("id") or ""
+            task = (m.get("task") or {})
+            task_name = task.get("name") if isinstance(task, dict) else str(task)
+            desc = (m.get("description") or "")
+            entry = {"name": name, "task": task_name, "description": desc[:160]}
+            all_models.append(entry)
+            low = name.lower()
+            if any(k in low for k in ("vision", "vl", "llava", "gemma", "scout", "pixtral", "clef", "kimi", "qwen")):
+                out["vision_models"].append(entry)
+            if any(k in low for k in ("flux", "stable-diffusion", "sdxl", "phoenix", "dreamshaper", "leonardo", "lucid")):
+                out["image_models"].append(entry)
+            if task_name == "Text Generation" or any(k in low for k in ("llama", "mistral", "gemma", "instruct")):
+                out["chat_models"].append(entry)
+        info = data2.get("result_info") or {}
+        if page >= (info.get("total_pages") or 1):
+            break
+    out["models"] = all_models
+
+    # Probe each vision candidate with a tiny image to confirm it actually runs.
+    try:
+        from PIL import Image
+        import io as _io
+        _im = Image.new("RGB", (64, 64), (220, 30, 30))
+        _buf = _io.BytesIO(); _im.save(_buf, format="JPEG", quality=60)
+        _b64 = base64.b64encode(_buf.getvalue()).decode()
+        _uri = f"data:image/jpeg;base64,{_b64}"
+    except Exception:
+        _uri = None
+
+    if _uri:
+        for m in vision_candidates:
+            url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{m}"
+            payload = {
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": _uri}},
+                    {"type": "text", "text": "What color is this image? One word."},
+                ]}],
+                "max_tokens": 16,
+                "temperature": 0.2,
+            }
+            body = json.dumps(payload).encode()
+            req = urllib.request.Request(url, data=body, headers={
+                "Authorization": f"Bearer {token}", "Content-Type": "application/json",
+            })
+            t0 = time.time()
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    d = json.loads(r.read().decode())
+                    res = d.get("result") if isinstance(d, dict) else None
+                    txt = ""
+                    if isinstance(res, dict):
+                        txt = res.get("response") or res.get("description") or res.get("text") or ""
+                        if not txt and res.get("choices"):
+                            txt = (res["choices"][0].get("message") or {}).get("content") or ""
+                    out.setdefault("vision_probes", []).append({
+                        "model": m, "status": r.status, "latency_ms": round((time.time() - t0) * 1000, 1),
+                        "ok": bool(d.get("success")), "sample": str(txt)[:80],
+                    })
+            except urllib.error.HTTPError as e:
+                out.setdefault("vision_probes", []).append({
+                    "model": m, "status": e.code, "latency_ms": round((time.time() - t0) * 1000, 1),
+                    "ok": False, "sample": e.read().decode("utf-8", "ignore")[:200],
+                })
+            except Exception as exc:
+                out.setdefault("vision_probes", []).append({
+                    "model": m, "status": 0, "latency_ms": round((time.time() - t0) * 1000, 1),
+                    "ok": False, "sample": str(exc)[:200],
+                })
+
+    return jsonify(out)
+
+
+# ── Provider telemetry (creator-only) ────────────────────────────────────
+@app.route("/api/dev/telemetry", methods=["GET"])
+def dev_telemetry():
+    user_id, error = _require_login()
+    if error:
+        return jsonify({"status": "error", "message": "Authentication required"}), 401
+    if not _is_creator(_current_auth().get("email", "")):
+        return jsonify({"status": "error", "message": "Not authorized"}), 403
+    provider = request.args.get("provider")
+    limit = request.args.get("limit", 500, type=int)
+    entries = telemetry_snapshot(provider=provider, limit=limit)
+    return jsonify({"status": "success", "entries": entries, "count": len(entries)})
+
+
+# ── Provider health ping (creator-only) ──────────────────────────────────
+def _ping_provider(name: str) -> dict:
+    """Lightweight health probe for a single provider. Returns a ping record."""
+    cfg = get_config()
+    pid = normalize_provider_id(name)
+    t0 = time.time()
+    try:
+        if pid in ("cloudflare_vision", "cloudflare"):
+            st, data = _cf_request("/user/tokens/verify", timeout=15)
+            ok = st == 200 and bool(data.get("success"))
+            return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1),
+                                        st, "" if ok else str((data.get("errors") or [])[:200]))
+        if pid == "nvidia":
+            key = str(cfg.nvidia_api_key or "").strip()
+            if not key:
+                return record_provider_ping(pid, False, 0.0, None, "no NVIDIA_API_KEY")
+            url = (cfg.nvidia_base_url or "https://integrate.api.nvidia.com/v1").rstrip("/") + "/models"
+            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                ok = r.status == 200
+                return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1), r.status,
+                                            "" if ok else "unexpected status")
+        if pid == "groq":
+            key = str(cfg.groq_api_key or "").strip()
+            if not key:
+                return record_provider_ping(pid, False, 0.0, None, "no GROQ_API_KEY")
+            url = (cfg.groq_base_url or "https://api.groq.com").rstrip("/") + "/openai/v1/models"
+            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                ok = r.status == 200
+                return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1), r.status,
+                                            "" if ok else "unexpected status")
+        if pid == "openrouter":
+            key = str(cfg.openrouter_api_key or "").strip()
+            if not key:
+                return record_provider_ping(pid, False, 0.0, None, "no OPENROUTER_API_KEY")
+            url = (cfg.openrouter_base_url or "https://openrouter.ai/api/v1").rstrip("/") + "/models"
+            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                ok = r.status == 200
+                return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1), r.status,
+                                            "" if ok else "unexpected status")
+        if pid == "gemini":
+            key = str(cfg.gemini_api_key or "").strip()
+            if not key:
+                return record_provider_ping(pid, False, 0.0, None, "no GEMINI_API_KEY")
+            url = (cfg.gemini_base_url or "https://generativelanguage.googleapis.com/v1beta") + "/models?key=" + key
+            req = urllib.request.Request(url)
+            with urllib.request.urlopen(req, timeout=20) as r:
+                ok = r.status == 200
+                return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1), r.status,
+                                            "" if ok else "unexpected status")
+        if pid == "pollinations":
+            url = "https://image.pollinations.ai/pixel"
+            req = urllib.request.Request(url)
+            with urllib.request.urlopen(req, timeout=20) as r:
+                ok = r.status in (200, 204)
+                return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1), r.status,
+                                            "" if ok else "unexpected status")
+        if pid in ("qwen", "alibaba"):
+            key = str(cfg.alibaba_api_key or "").strip()
+            ok = bool(key)
+            return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1),
+                                        200 if ok else 401, "" if ok else "no ALIBABA_MODEL_STUDIO_API_KEY")
+        if pid == "r2":
+            ok = bool(str(cfg.cloudflare_account_id or "") and str(cfg.cloudflare_api_token or ""))
+            return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1),
+                                        200 if ok else 401, "" if ok else "no R2 credentials")
+        if pid in ("mongodb", "pinecone"):
+            ok = bool(get_config().mongodb_uri)
+            return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1),
+                                        200 if ok else 401, "" if ok else "no MONGODB_URI")
+        if pid in ("web_search", "search"):
+            ok = bool(str(os.getenv("GOOGLE_SEARCH_API_KEY", "")) or str(os.getenv("TINYFISH_API_KEY", "")))
+            return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1),
+                                        200 if ok else 401, "" if ok else "no web-search key")
+        if pid in ("huggingface", "huggingface_hf"):
+            ok = bool(str(os.getenv("HF_TOKEN", "")))
+            return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1),
+                                        200 if ok else 401, "" if ok else "no HF_TOKEN")
+        return record_provider_ping(pid, False, round((time.time() - t0) * 1000, 1), None, "unknown provider")
+    except urllib.error.HTTPError as e:
+        return record_provider_ping(pid, False, round((time.time() - t0) * 1000, 1), e.code,
+                                    e.read().decode("utf-8", "ignore")[:200])
+    except Exception as exc:
+        return record_provider_ping(pid, False, round((time.time() - t0) * 1000, 1), None, str(exc)[:200])
+
+
+@app.route("/api/dev/ping", methods=["POST"])
+def dev_ping():
+    user_id, error = _require_login()
+    if error:
+        return jsonify({"status": "error", "message": "Authentication required"}), 401
+    if not _is_creator(_current_auth().get("email", "")):
+        return jsonify({"status": "error", "message": "Not authorized"}), 403
+    data = request.get_json(silent=True) or {}
+    providers = data.get("providers") or ["cloudflare_vision", "nvidia", "groq", "openrouter",
+                                          "gemini", "pollinations", "qwen", "r2", "mongodb", "web_search"]
+    results = {}
+    for p in providers:
+        results[p] = _ping_provider(p)
+    return jsonify({"status": "success", "pings": results})
+
+
+@app.route("/api/dev/pings", methods=["GET"])
+def dev_pings():
+    """Return the most recent cached ping result per provider."""
+    user_id, error = _require_login()
+    if error:
+        return jsonify({"status": "error", "message": "Authentication required"}), 401
+    if not _is_creator(_current_auth().get("email", "")):
+        return jsonify({"status": "error", "message": "Not authorized"}), 403
+    return jsonify({"status": "success", "pings": get_provider_pings()})
 
 
 def _vision_auto_question(chat_id: str) -> str:

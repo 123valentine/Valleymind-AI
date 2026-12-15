@@ -27,6 +27,7 @@ import requests
 
 from core.config import get_config
 from core.activity_adapters import MediaAnalysisAdapter
+from core.provider_manager import record_provider_call, normalize_provider_id
 
 
 # Vision failures are internal. A provider mismatch or a remote outage must
@@ -34,6 +35,32 @@ from core.activity_adapters import MediaAnalysisAdapter
 VISION_UNAVAILABLE_MESSAGE = (
     "Visual analysis is unavailable right now. Please try again."
 )
+
+
+def _vision_telemetry(provider: str, started_at: float, model: str,
+                      result=None, exc: Exception | None = None,
+                      http_status: int | None = None) -> None:
+    """Record one vision provider call into the rolling telemetry store."""
+    try:
+        error = None
+        if exc is not None:
+            error = str(exc)[:500]
+        elif result is not None and not result.success:
+            error = str(result.error or "")[:500]
+        record_provider_call(
+            provider=provider,
+            capability="vision",
+            model=model,
+            success=bool(result.success if result is not None else exc is None),
+            latency_ms=round((time.time() - started_at) * 1000.0, 1),
+            http_status=http_status,
+            error=error,
+            kind="primary",
+            started_at=started_at,
+            ended_at=time.time(),
+        )
+    except Exception:
+        pass
 
 
 @dataclass
@@ -182,28 +209,33 @@ class VisionService:
             return image_data if valid else None
     
     def _get_vision_provider(self) -> Tuple[Optional[str], Optional[Dict]]:
-        """Find a configured vision-capable provider. Returns (provider_name, config)."""
+        """Find a configured vision-capable provider. Returns (provider_name, config).
+
+        Cloudflare Workers AI is the **primary** vision provider whenever its
+        credentials are configured (it runs first, per founder routing policy).
+        NVIDIA Nemotron is the fallback. OpenRouter/Gemini/Groq remain available
+        as additional fallbacks behind them.
+        """
+        cf = self._get_cloudflare_config()
+        if cf:
+            return ("cloudflare", cf)
+
         # Prefer providers with likely working free vision models
         # OpenRouter often has free vision models
         if self.config.openrouter_api_key:
             return ("openrouter", {"api_key": self.config.openrouter_api_key, "base_url": self.config.openrouter_base_url or "https://openrouter.ai/api/v1"})
-        
+
         # Gemini has good free tier
         if self.config.gemini_api_key:
             return ("gemini", {"api_key": self.config.gemini_api_key, "base_url": self.config.gemini_base_url or "https://generativelanguage.googleapis.com/v1beta"})
-        
+
         # NVIDIA
         if self.config.nvidia_api_key:
             return ("nvidia", {"api_key": self.config.nvidia_api_key, "base_url": self.config.nvidia_base_url or "https://integrate.api.nvidia.com/v1"})
-        
+
         # Groq last (vision models may be deprecated)
         if self.config.groq_api_key:
             return ("groq", {"api_key": self.config.groq_api_key, "base_url": self.config.groq_base_url})
-
-        # Cloudflare Workers AI (multimodal vision)
-        cf = self._get_cloudflare_config()
-        if cf:
-            return ("cloudflare", cf)
 
         return (None, None)
 
@@ -469,24 +501,29 @@ class VisionService:
 
     # ── Provider fallback helpers for multi-image batch resilience ─────────
     def _vision_provider_candidates(self) -> List[Tuple[str, Dict]]:
-        """Ordered list of (provider_name, config) candidates for vision."""
+        """Ordered list of (provider_name, config) candidates for vision.
+
+        Cloudflare Workers AI is first (primary) whenever configured, then
+        NVIDIA, OpenRouter, Gemini, Groq as fallbacks.
+        """
         cands: List[Tuple[str, Dict]] = []
         seen = set()
-        if self.config.openrouter_api_key:
-            cands.append(("openrouter", {"api_key": self.config.openrouter_api_key, "base_url": self.config.openrouter_base_url or "https://openrouter.ai/api/v1"}))
-            seen.add("openrouter")
-        if self.config.gemini_api_key:
-            cands.append(("gemini", {"api_key": self.config.gemini_api_key, "base_url": self.config.gemini_base_url or "https://generativelanguage.googleapis.com/v1beta"}))
-            seen.add("gemini")
-        if self.config.nvidia_api_key:
-            cands.append(("nvidia", {"api_key": self.config.nvidia_api_key, "base_url": self.config.nvidia_base_url or "https://integrate.api.nvidia.com/v1"}))
-            seen.add("nvidia")
-        if self.config.groq_api_key:
-            cands.append(("groq", {"api_key": self.config.groq_api_key, "base_url": self.config.groq_base_url}))
-            seen.add("groq")
         cf = self._get_cloudflare_config()
         if cf and "cloudflare" not in seen:
             cands.append(("cloudflare", cf))
+            seen.add("cloudflare")
+        if self.config.nvidia_api_key and "nvidia" not in seen:
+            cands.append(("nvidia", {"api_key": self.config.nvidia_api_key, "base_url": self.config.nvidia_base_url or "https://integrate.api.nvidia.com/v1"}))
+            seen.add("nvidia")
+        if self.config.openrouter_api_key and "openrouter" not in seen:
+            cands.append(("openrouter", {"api_key": self.config.openrouter_api_key, "base_url": self.config.openrouter_base_url or "https://openrouter.ai/api/v1"}))
+            seen.add("openrouter")
+        if self.config.gemini_api_key and "gemini" not in seen:
+            cands.append(("gemini", {"api_key": self.config.gemini_api_key, "base_url": self.config.gemini_base_url or "https://generativelanguage.googleapis.com/v1beta"}))
+            seen.add("gemini")
+        if self.config.groq_api_key and "groq" not in seen:
+            cands.append(("groq", {"api_key": self.config.groq_api_key, "base_url": self.config.groq_base_url}))
+            seen.add("groq")
         return cands
 
     @staticmethod
@@ -703,16 +740,26 @@ class VisionService:
         question: str = "",
         context: str = "",
     ) -> VisionResult:
-        """Analyze a video using Nemotron's native video input.
+        """Analyze a video using the best available vision provider.
 
-        Nemotron 3.5 Super VL accepts video natively via video_url — no
-        frame extraction is required.
+        Cloudflare Workers AI is the **primary** vision provider whenever its
+        credentials are configured (frame-based analysis). NVIDIA Nemotron
+        native-video input is the fallback (runs when Cloudflare is unavailable
+        or fails). This honors the founder routing policy: Cloudflare first,
+        NVIDIA fallback.
         """
-        provider_config = self._get_nvidia_config()
         cf_config = self._get_cloudflare_config()
+        provider_config = self._get_nvidia_config()
+
+        # ── 1. Cloudflare Vision (primary) ────────────────────────────────
+        if cf_config:
+            cf_result = self._analyze_video_cloudflare(video_data_uri, question, context, cf_config)
+            if cf_result.success:
+                return cf_result
+            # Cloudflare failed — fall through to NVIDIA below.
+
+        # ── 2. NVIDIA Nemotron native video (fallback) ────────────────────
         if not provider_config:
-            if cf_config:
-                return self._analyze_video_cloudflare(video_data_uri, question, context, cf_config)
             return VisionResult(
                 success=False,
                 error="No vision-capable provider configured. Please configure NVIDIA_API_KEY or Cloudflare Workers AI.",
@@ -793,24 +840,17 @@ class VisionService:
     ) -> VisionResult:
         """Analyze multiple videos through controlled sequential processing.
 
-        Nemotron 3.5 Super VL accepts one ``video_url`` per request, so each
-        video is processed individually and the findings are consolidated into
-        a single structured result. Order is preserved and each observation is
-        attributed to its source video so the conversational model can compare
-        and cross-reference them.
-
-        Partial failures are handled gracefully: one failed video does not
-        invalidate successful analyses of the others.
+        Cloudflare Workers AI is the **primary** vision provider whenever its
+        credentials are configured (frame-based analysis). NVIDIA Nemotron
+        native-video input is the fallback. Results are consolidated into a
+        single structured result. Order is preserved and each observation is
+        attributed to its source video.
         """
-        provider_config = self._get_nvidia_config()
         cf_config = self._get_cloudflare_config()
-        if not provider_config:
-            if not cf_config:
-                return VisionResult(
-                    success=False,
-                    error="No vision-capable provider configured. Please configure NVIDIA_API_KEY or Cloudflare Workers AI.",
-                )
-            # Cloudflare fallback: analyze videos concurrently via frame/image analysis.
+        provider_config = self._get_nvidia_config()
+
+        # ── 1. Cloudflare Vision (primary) ────────────────────────────────
+        if cf_config:
             from concurrent.futures import ThreadPoolExecutor
             indexed = list(enumerate(video_data_uri_list, start=1))
             def _one(item):
@@ -828,10 +868,21 @@ class VisionService:
                     errors.append(f"Video {idx}: {vr.error}")
                     per_video_results.append({"index": idx, "success": False, "error": vr.error})
             successful = [r for r in per_video_results if r.get("success")]
-            if not successful:
+            if successful:
+                combined = "\n\n".join([f"[Video {r['index']}]\n{r.get('description','')}" for r in successful]).strip()
+                return VisionResult(success=True, description=combined, provider="cloudflare/video-frames", videos_analyzed=len(successful), video_analyzed=True, raw={"per_video": per_video_results, "errors": errors})
+            # Cloudflare failed for all — fall through to NVIDIA below (if configured).
+            if not provider_config:
                 return VisionResult(success=False, error="; ".join(errors)[:500] or "Video analysis failed.", raw={"per_video": per_video_results})
-            combined = "\n\n".join([f"[Video {r['index']}]\n{r.get('description','')}" for r in successful]).strip()
-            return VisionResult(success=True, description=combined, provider="cloudflare/video-frames", videos_analyzed=len(successful), video_analyzed=True, raw={"per_video": per_video_results, "errors": errors})
+
+        # ── 2. NVIDIA Nemotron native video (fallback) ────────────────────
+        if not provider_config:
+            if not cf_config:
+                return VisionResult(
+                    success=False,
+                    error="No vision-capable provider configured. Please configure NVIDIA_API_KEY or Cloudflare Workers AI.",
+                )
+            return VisionResult(success=False, error="No vision-capable provider configured.")
 
         if not video_data_uri_list or not isinstance(video_data_uri_list, list):
             return VisionResult(success=False, error="No videos provided.")
@@ -980,7 +1031,7 @@ class VisionService:
         parts.append(
             "The following videos were analyzed sequentially through Nemotron "
             f"3.5 Super VL. Each video's findings are labeled by its upload "
-            f"order (video {successful[0]['index']} of "
+            f"order (video {successful[0]['index'] if successful else '?'} of "
             f"{len(video_data_uri_list)}). "
             "Use these observations to answer the user's question, comparing "
             "and contrasting videos where relevant."
@@ -1169,12 +1220,16 @@ class VisionService:
         }
 
         import requests
+        t0 = time.time()
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=120)
             if resp.status_code != 200:
                 # Log provider detail server-side only; never pass raw response
                 # bodies (e.g. a 503 JSON payload) into the model prompt.
                 print(f"[Vision] multimodal provider returned HTTP {resp.status_code}")
+                _vision_telemetry("nvidia", t0, self.NVIDIA_NEMOTRON_MODEL, None,
+                                  http_status=resp.status_code,
+                                  error=f"HTTP {resp.status_code}")
                 return VisionResult(
                     success=False,
                     error=VISION_UNAVAILABLE_MESSAGE,
@@ -1189,6 +1244,9 @@ class VisionService:
                 full = content_text
                 if reasoning:
                     full = f"{reasoning}\n\n{content_text}"
+                _vision_telemetry("nvidia", t0, self.NVIDIA_NEMOTRON_MODEL,
+                                  type("R", (), {"success": True, "error": None})(),
+                                  http_status=resp.status_code)
                 return VisionResult(
                     success=True,
                     description=full.strip(),
@@ -1196,17 +1254,22 @@ class VisionService:
                     raw=data,
                 )
 
+            _vision_telemetry("nvidia", t0, self.NVIDIA_NEMOTRON_MODEL, None,
+                              http_status=resp.status_code,
+                              error="no response choices")
             return VisionResult(
                 success=False,
                 error="NVIDIA returned no response choices.",
             )
 
         except requests.exceptions.Timeout:
+            _vision_telemetry("nvidia", t0, self.NVIDIA_NEMOTRON_MODEL, exc=TimeoutError("timeout"))
             return VisionResult(
                 success=False,
                 error="NVIDIA request timed out. Try with fewer or smaller attachments.",
             )
         except Exception as exc:
+            _vision_telemetry("nvidia", t0, self.NVIDIA_NEMOTRON_MODEL, exc=exc)
             return VisionResult(
                 success=False,
                 error=f"NVIDIA request failed: {exc}",
@@ -1234,6 +1297,7 @@ class VisionService:
         }
         
         for model in vision_models:
+            t0 = time.time()
             try:
                 payload = {
                     "model": model,
@@ -1254,6 +1318,9 @@ class VisionService:
                     data = resp.json()
                     content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
                     if content:
+                        _vision_telemetry("groq", t0, model,
+                                          type("R", (), {"success": True, "error": None})(),
+                                          http_status=resp.status_code)
                         return VisionResult(
                             success=True,
                             description=content.strip(),
@@ -1261,11 +1328,16 @@ class VisionService:
                             raw=data
                         )
                 elif resp.status_code in (404, 400):
+                    _vision_telemetry("groq", t0, model, None, http_status=resp.status_code,
+                                      error=f"HTTP {resp.status_code}")
                     continue  # Try next model
                 else:
                     print(f"[VISION] Groq {model} failed: {resp.status_code} {resp.text[:200]}")
+                    _vision_telemetry("groq", t0, model, None, http_status=resp.status_code,
+                                      error=f"HTTP {resp.status_code}")
             except Exception as e:
                 print(f"[VISION] Groq {model} error: {e}")
+                _vision_telemetry("groq", t0, model, exc=e)
                 continue
         
         return VisionResult(success=False, error="No compatible Groq vision model available")
@@ -1291,6 +1363,7 @@ class VisionService:
         ]
         
         for model in vision_models:
+            t0 = time.time()
             try:
                 payload = {
                     "model": model,
@@ -1316,6 +1389,9 @@ class VisionService:
                     if not content and msg.get("reasoning_content"):
                         content = msg.get("reasoning_content")
                     if content:
+                        _vision_telemetry("openrouter", t0, model,
+                                          type("R", (), {"success": True, "error": None})(),
+                                          http_status=resp.status_code)
                         return VisionResult(
                             success=True,
                             description=content.strip(),
@@ -1323,11 +1399,16 @@ class VisionService:
                             raw=data
                         )
                 elif resp.status_code in (404, 400):
+                    _vision_telemetry("openrouter", t0, model, None, http_status=resp.status_code,
+                                      error=f"HTTP {resp.status_code}")
                     continue
                 else:
                     print(f"[VISION] OpenRouter {model} failed: {resp.status_code} {resp.text[:150]}")
+                    _vision_telemetry("openrouter", t0, model, None, http_status=resp.status_code,
+                                      error=f"HTTP {resp.status_code}")
             except Exception as e:
                 print(f"[VISION] OpenRouter {model} error: {e}")
+                _vision_telemetry("openrouter", t0, model, exc=e)
                 continue
         
         return VisionResult(success=False, error="No compatible OpenRouter vision model available")
@@ -1344,6 +1425,7 @@ class VisionService:
         models = ["gemini-2.5-flash", "gemini-1.5-flash", "gemini-1.5-pro"]
         
         for model in models:
+            t0 = time.time()
             try:
                 url = f"{base_url}/models/{model}:generateContent?key={api_key}"
                 payload = {
@@ -1364,6 +1446,9 @@ class VisionService:
                         if parts:
                             content = parts[0].get("text", "")
                             if content:
+                                _vision_telemetry("gemini", t0, model,
+                                                  type("R", (), {"success": True, "error": None})(),
+                                                  http_status=resp.status_code)
                                 return VisionResult(
                                     success=True,
                                     description=content.strip(),
@@ -1371,11 +1456,16 @@ class VisionService:
                                     raw=data
                                 )
                 elif resp.status_code in (404, 400):
+                    _vision_telemetry("gemini", t0, model, None, http_status=resp.status_code,
+                                      error=f"HTTP {resp.status_code}")
                     continue
                 else:
                     print(f"[VISION] Gemini {model} failed: {resp.status_code} {resp.text[:150]}")
+                    _vision_telemetry("gemini", t0, model, None, http_status=resp.status_code,
+                                      error=f"HTTP {resp.status_code}")
             except Exception as e:
                 print(f"[VISION] Gemini {model} error: {e}")
+                _vision_telemetry("gemini", t0, model, exc=e)
                 continue
         
         return VisionResult(success=False, error="No compatible Gemini vision model available")
@@ -1591,12 +1681,16 @@ class VisionService:
 
         last_status = None
         last_body = ""
+        t0 = time.time()
         for payload in payloads:
+            attempt_t0 = time.time()
             try:
                 resp = requests.post(url, headers=headers, json=payload, timeout=20)
             except requests.exceptions.Timeout:
+                _vision_telemetry("cloudflare", attempt_t0, model, exc=TimeoutError("timeout"))
                 return VisionResult(success=False, error="Cloudflare vision request timed out.")
             except Exception as exc:
+                _vision_telemetry("cloudflare", attempt_t0, model, exc=exc)
                 return VisionResult(success=False, error=f"Cloudflare vision request failed: {exc}")
 
             last_status = resp.status_code
@@ -1605,6 +1699,8 @@ class VisionService:
                     last_body = resp.text[:300]
                 except Exception:
                     last_body = ""
+                _vision_telemetry("cloudflare", attempt_t0, model, None, http_status=resp.status_code,
+                                  error=f"HTTP {resp.status_code}: {last_body[:200]}")
                 # Try next payload shape on 400/422 schema mismatch; otherwise stop.
                 if resp.status_code in (400, 415, 422):
                     continue
@@ -1614,6 +1710,8 @@ class VisionService:
             try:
                 data = resp.json()
             except Exception:
+                _vision_telemetry("cloudflare", attempt_t0, model, None, http_status=resp.status_code,
+                                  error="non-JSON response")
                 return VisionResult(success=False, error="Cloudflare vision returned non-JSON response.")
 
             # Workers AI wraps result in {"result": ..., "success": true}
@@ -1645,6 +1743,9 @@ class VisionService:
 
             description = str(description or "").strip()
             if description:
+                _vision_telemetry("cloudflare", attempt_t0, model,
+                                  type("R", (), {"success": True, "error": None, "provider": f"cloudflare/{model}"})(),
+                                  http_status=resp.status_code)
                 return VisionResult(
                     success=True,
                     description=description,
@@ -1654,6 +1755,8 @@ class VisionService:
             # If response was 200 but empty/unexpected shape, try next payload form.
             last_body = str(data)[:300]
 
+        _vision_telemetry("cloudflare", t0, model, None, http_status=last_status,
+                          error=f"no usable response (status={last_status})")
         return VisionResult(
             success=False,
             error=f"Cloudflare vision returned no usable response (status={last_status}).",
