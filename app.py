@@ -6081,11 +6081,11 @@ def _ping_provider(name: str) -> dict:
         if pid == "cloudflare_flux":
             model = str(getattr(cfg, "cloudflare_image_model", "") or os.getenv("CLOUDFLARE_IMAGE_MODEL", "") or "").strip()
             if not model:
-                return _done(False, 401, "no CLOUDFLARE_IMAGE_MODEL")
+                return _done(None, None, "No API key configured")
             acct = str(cfg.cloudflare_account_id or "").strip()
             tok = str(cfg.cloudflare_api_token or "").strip()
             if not acct or not tok:
-                return _done(False, 401, "no CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN")
+                return _done(None, None, "No API key configured")
             url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/ai/run/{model}"
             payload = {"prompt": "health check", "max_tokens": 1}
             body = json.dumps(payload).encode()
@@ -6108,13 +6108,13 @@ def _ping_provider(name: str) -> dict:
             bucket = str(getattr(cfg, "r2_bucket", "") or os.getenv("R2_BUCKET", "") or "").strip()
             endpoint = str(getattr(cfg, "r2_endpoint", "") or os.getenv("R2_ENDPOINT", "") or "").strip()
             ok = bool(acct and key and secret and bucket and endpoint)
-            return _done(ok, 200 if ok else 401, "" if ok else "missing R2 credentials")
+            return _done(ok if ok else None, 200 if ok else None, "" if ok else "No API key configured")
 
         # ── NVIDIA NIM (NVIDIA_API_KEY) ──
         if pid == "nvidia":
             key = str(cfg.nvidia_api_key or "").strip()
             if not key:
-                return _done(False, 401, "no NVIDIA_API_KEY")
+                return _done(None, None, "No API key configured")
             url = (cfg.nvidia_base_url or "https://integrate.api.nvidia.com/v1").rstrip("/") + "/models"
             _headers = dict(_PROBE_HEADERS)
             _headers["Authorization"] = f"Bearer {key}"
@@ -6127,7 +6127,7 @@ def _ping_provider(name: str) -> dict:
         if pid == "baseten":
             key = str(os.getenv("BASETEN_API_KEY", "")).strip()
             if not key:
-                return _done(False, 401, "no BASETEN_API_KEY")
+                return _done(None, None, "No API key configured")
             try:
                 resp = requests.get(
                     "https://api.baseten.co/v1/models",
@@ -6143,7 +6143,7 @@ def _ping_provider(name: str) -> dict:
         if pid == "groq":
             key = str(cfg.groq_api_key or "").strip()
             if not key:
-                return _done(False, 401, "no GROQ_API_KEY")
+                return _done(None, None, "No API key configured")
             url = (cfg.groq_base_url or "https://api.groq.com").rstrip("/") + "/openai/v1/models"
             _headers = dict(_PROBE_HEADERS)
             _headers["Authorization"] = f"Bearer {key}"
@@ -6156,7 +6156,7 @@ def _ping_provider(name: str) -> dict:
         if pid == "openrouter":
             key = str(cfg.openrouter_api_key or "").strip()
             if not key:
-                return _done(False, 401, "no OPENROUTER_API_KEY")
+                return _done(None, None, "No API key configured")
             url = (cfg.openrouter_base_url or "https://openrouter.ai/api/v1").rstrip("/") + "/models"
             _headers = dict(_PROBE_HEADERS)
             _headers["Authorization"] = f"Bearer {key}"
@@ -6169,7 +6169,7 @@ def _ping_provider(name: str) -> dict:
         if pid == "gemini":
             key = str(cfg.gemini_api_key or "").strip()
             if not key:
-                return _done(False, 401, "no GEMINI_API_KEY")
+                return _done(None, None, "No API key configured")
             url = (cfg.gemini_base_url or "https://generativelanguage.googleapis.com/v1beta") + "/models?key=" + key
             req = urllib.request.Request(url, headers=dict(_PROBE_HEADERS))
             with urllib.request.urlopen(req, timeout=4.5) as r:
@@ -6180,7 +6180,7 @@ def _ping_provider(name: str) -> dict:
         if pid in ("qwen", "alibaba"):
             key = str(cfg.alibaba_api_key or "").strip()
             if not key:
-                return _done(False, 401, "no ALIBABA_MODEL_STUDIO_API_KEY")
+                return _done(None, None, "No API key configured")
             try:
                 url = "https://dashscope.aliyuncs.com/api/v1/models"
                 _headers = dict(_PROBE_HEADERS)
@@ -6198,10 +6198,10 @@ def _ping_provider(name: str) -> dict:
         if pid in ("huggingface", "huggingface_hf", "hf"):
             key = str(os.getenv("HF_TOKEN", "")).strip()
             if not key:
-                return _done(False, 401, "no HF_TOKEN")
+                return _done(None, None, "No API key configured")
             try:
                 req = urllib.request.Request(
-                    "https://huggingface.co/api/whoami",
+                    "https://huggingface.co/api/whoami-v2",
                     headers={**dict(_PROBE_HEADERS), "Authorization": f"Bearer {key}"},
                 )
                 with urllib.request.urlopen(req, timeout=5) as r:
@@ -6227,7 +6227,7 @@ def _ping_provider(name: str) -> dict:
         if pid == "tinyfish":
             key = str(os.getenv("TINYFISH_API_KEY", "")).strip()
             if not key:
-                return _done(False, 401, "no TINYFISH_API_KEY")
+                return _done(None, None, "No API key configured")
             try:
                 resp = requests.get(
                     "https://api.search.tinyfish.ai",
@@ -6245,7 +6245,7 @@ def _ping_provider(name: str) -> dict:
             key = str(os.getenv("GOOGLE_SEARCH_API_KEY", "")).strip()
             cx = str(os.getenv("GOOGLE_SEARCH_CX", "")).strip()
             if not key or not cx:
-                return _done(False, 401, "no GOOGLE_SEARCH_API_KEY / GOOGLE_SEARCH_CX")
+                return _done(None, None, "No API key configured")
             try:
                 resp = requests.get(
                     "https://www.googleapis.com/customsearch/v1",
@@ -6261,15 +6261,26 @@ def _ping_provider(name: str) -> dict:
         if pid == "newscatcher":
             key = str(os.getenv("NEWSCATCHER_API_KEY", "")).strip()
             if not key:
-                return _done(False, 401, "no NEWSCATCHER_API_KEY")
+                return _done(None, None, "No API key configured")
             try:
                 resp = requests.get(
-                    "https://api.newscatcherapi.com/v2/search",
-                    params={"q": "health", "page_size": 1},
-                    headers={"x-api-key": key},
+                    "https://v3-api.newscatcherapi.com/api/latest_headlines?countries=US&page_size=1",
+                    headers={"x-api-token": key},
                     timeout=5,
                 )
                 ok = resp.status_code == 200
+                if not ok:
+                    # Fallback to v2 endpoint with x-api-key header
+                    try:
+                        resp2 = requests.get(
+                            "https://api.newscatcherapi.com/v2/latest_headlines?countries=US&page_size=1",
+                            headers={"x-api-key": key},
+                            timeout=5,
+                        )
+                        ok = resp2.status_code == 200
+                        return _done(ok, resp2.status_code, "" if ok else resp2.text[:200])
+                    except Exception as exc2:
+                        return _done(False, 0, str(exc2)[:200])
                 return _done(ok, resp.status_code, "" if ok else resp.text[:200])
             except Exception as exc:
                 return _done(False, 0, str(exc)[:200])
@@ -6278,11 +6289,11 @@ def _ping_provider(name: str) -> dict:
         if pid == "currents":
             key = str(os.getenv("CURRENTS_API_KEY", "")).strip()
             if not key:
-                return _done(False, 401, "no CURRENTS_API_KEY")
+                return _done(None, None, "No API key configured")
             try:
                 resp = requests.get(
-                    "https://api.currents.api/services/v1/search",
-                    params={"apiKey": key, "q": "health"},
+                    "https://api.currentsapi.services/v1/latest-news",
+                    params={"apiKey": key},
                     timeout=5,
                 )
                 ok = resp.status_code == 200
@@ -6294,7 +6305,7 @@ def _ping_provider(name: str) -> dict:
         if pid == "api_sports":
             key = str(os.getenv("API_SPORTS_KEY", "")).strip()
             if not key:
-                return _done(False, 401, "no API_SPORTS_KEY")
+                return _done(None, None, "No API key configured")
             try:
                 resp = requests.get(
                     "https://v3.football.api-sports.io/status",
@@ -6321,7 +6332,7 @@ def _ping_provider(name: str) -> dict:
         if pid == "pinecone":
             key = str(getattr(cfg, "pinecone_api_key", "") or os.getenv("PINECONE_API_KEY", "") or "").strip()
             if not key:
-                return _done(False, 401, "no PINECONE_API_KEY")
+                return _done(None, None, "No API key configured")
             try:
                 from pinecone import Pinecone
                 pc = Pinecone(api_key=key)
@@ -6344,10 +6355,10 @@ def _ping_provider(name: str) -> dict:
         if pid == "virustotal":
             key = str(os.getenv("VIRUSTOTAL_API_KEY", "")).strip()
             if not key:
-                return _done(False, 401, "no VIRUSTOTAL_API_KEY")
+                return _done(None, None, "No API key configured")
             try:
                 resp = requests.get(
-                    "https://www.virustotal.com/api/v3/users/overall_quotas",
+                    "https://www.virustotal.com/api/v3/domains/google.com",
                     headers={"x-apikey": key},
                     timeout=5,
                 )
@@ -6360,13 +6371,15 @@ def _ping_provider(name: str) -> dict:
         if pid == "resend":
             key = str(os.getenv("RESEND_API_KEY", "")).strip()
             if not key:
-                return _done(False, 401, "no RESEND_API_KEY")
+                return _done(None, None, "No API key configured")
             try:
                 resp = requests.get(
                     "https://api.resend.com/domains",
                     headers={"Authorization": f"Bearer {key}"},
                     timeout=5,
                 )
+                if resp.status_code == 401 and "restricted to only send emails" in (resp.text or ""):
+                    return _done(True, 401, "Healthy — Send-Only Key")
                 ok = resp.status_code == 200
                 return _done(ok, resp.status_code, "" if ok else resp.text[:200])
             except Exception as exc:
@@ -6377,7 +6390,7 @@ def _ping_provider(name: str) -> dict:
             key = str(os.getenv("OPENCODE_API_KEY", "")).strip()
             base = str(os.getenv("OPENCODE_BASE_URL", "https://opencode.ai/zen/v1")).strip()
             if not key or not base:
-                return _done(False, 401, "no OPENCODE_API_KEY / OPENCODE_BASE_URL")
+                return _done(None, None, "No API key configured")
             try:
                 resp = requests.get(base.rstrip("/") + "/models", headers={"Authorization": f"Bearer {key}"}, timeout=5)
                 ok = resp.status_code == 200
