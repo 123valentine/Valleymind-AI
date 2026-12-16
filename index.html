@@ -4830,24 +4830,36 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
 </div>
 
 <script>
-// ─── Developer Mode (founder-only) — provider grid + ECG lifeline ───────────
+// ─── Developer Mode (founder-only) — live telemetry + cardiac ECG ──────────
 var _devEcgRunning = false;
 var _devEcgRaf = null;
 var _devEcgCanvases = {};
-var _devEcgPhase = 0;
+var _devEcgLastReq = {};
+var _devEcgBoostUntil = {};
+var _devEcgScanStart = performance.now();
 var _devAutoRefresh = null;
+var _devCfScan = null;
+var _devSyncMs = 2500;
 
 function openDeveloperMode() {
     if (typeof _vmIsCreator === "undefined" || !_vmIsCreator) {
         return;
     }
     document.getElementById("devModeOverlay").style.display = "flex";
-    runAllHealthChecks();
-    // Auto-refresh telemetry / routing log every 3s while Developer Mode is open.
+    _devEcgScanStart = performance.now();
+    _devEcgRunning = true;
+    // Live-sync immediately, then every 2.5s while Developer Mode is open.
+    refreshDevMode();
     if (_devAutoRefresh) clearInterval(_devAutoRefresh);
     _devAutoRefresh = setInterval(function () {
         try { refreshDevMode(); } catch (_) {}
-    }, 3000);
+    }, _devSyncMs);
+    if (!_devCfScan) {
+        apiFetch("/api/dev/cloudflare-scan", { credentials: "include", headers: authHeaders() })
+            .then(function (r) { return r.json(); })
+            .then(function (d) { if (d && d.status === "success") _devCfScan = d; })
+            .catch(function () {});
+    }
 }
 function closeDeveloperMode() {
     document.getElementById("devModeOverlay").style.display = "none";
@@ -4859,6 +4871,9 @@ function closeDeveloperMode() {
 function closeDevDiagnostic() {
     var p = document.getElementById("devDiagnosticPanel");
     if (p) p.style.display = "none";
+    Object.keys(_devEcgCanvases).forEach(function (id) {
+        if (id.indexOf("-diag-") >= 0) delete _devEcgCanvases[id];
+    });
 }
 function devHealthColor(severity, latencyMs) {
     var sev = (severity || "unknown").toLowerCase();
@@ -4866,14 +4881,15 @@ function devHealthColor(severity, latencyMs) {
     if (sev === "warning" || sev === "degraded" || sev === "amber") return "#f59e0b";
     if (sev === "ok" || sev === "healthy" || sev === "green") return "#22c55e";
     if (latencyMs != null && latencyMs > 4000) return "#f59e0b";
-    return "#94a3b8";
+    // Status dots and glows are only ever green, amber or red — never grey.
+    return "#f59e0b";
 }
 function devGlowClass(severity) {
     var sev = (severity || "unknown").toLowerCase();
     if (sev === "failing" || sev === "down" || sev === "red") return "dev-glow-red";
-    if (sev === "warning" || sev === "degraded" || sev === "amber") return "dev-glow-amber";
     if (sev === "ok" || sev === "healthy" || sev === "green") return "dev-glow-green";
-    return "dev-glow-gray";
+    if (sev === "warning" || sev === "degraded" || sev === "amber") return "dev-glow-amber";
+    return "dev-glow-amber";
 }
 function providerRole(name) {
     var n = String(name || "").toLowerCase();
@@ -4924,190 +4940,241 @@ function esc(s) {
 function escJs(s) {
     return String(s == null ? "" : s).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 }
+function devTime(ts) {
+    if (!ts) return "—";
+    var n = Number(ts);
+    if (!isNaN(n) && n > 0) return new Date(n * 1000).toLocaleString();
+    var d = new Date(ts);
+    return isNaN(d.getTime()) ? "—" : d.toLocaleString();
+}
 async function refreshDevMode() {
-    var providers = [], telemetry = [], pings = {}, cfScan = null, log = [];
+    // A fetch started before close must not restart the ECG after the overlay
+    // has been dismissed.
+    var overlay = document.getElementById("devModeOverlay");
+    if (!overlay || overlay.style.display !== "flex") return;
+    var providers = [], telemetry = [], pings = {};
+    // Only these two endpoints drive the 2.5s live sync. The providers payload
+    // includes canonical ids, shared metrics, pings and current severity.
     try {
-        var res = await apiFetch("/api/dev/provider-status", { credentials: "include", headers: authHeaders() });
+        var res = await apiFetch("/api/dev/providers", { credentials: "include", headers: authHeaders() });
         var d = await res.json();
-        if (d.status === "success") providers = d.providers || [];
+        if (d.status === "success") {
+            providers = d.providers || [];
+            pings = d.pings || {};
+        }
     } catch (_) {}
     try {
         var res2 = await apiFetch("/api/dev/telemetry?limit=200", { credentials: "include", headers: authHeaders() });
         var d2 = await res2.json();
-        if (d2.status === "success") telemetry = d2.entries || [];
+        if (d2.status === "success") {
+            telemetry = d2.entries || [];
+            if (!pings || !Object.keys(pings).length) pings = d2.pings || {};
+        }
     } catch (_) {}
-    try {
-        var res3 = await apiFetch("/api/dev/pings", { credentials: "include", headers: authHeaders() });
-        var d3 = await res3.json();
-        if (d3.status === "success") pings = d3.pings || {};
-    } catch (_) {}
-    try {
-        var res4 = await apiFetch("/api/dev/cloudflare-scan", { credentials: "include", headers: authHeaders() });
-        var d4 = await res4.json();
-        if (d4.status === "success") cfScan = d4;
-    } catch (_) {}
-    try {
-        var res5 = await apiFetch("/api/dev/routing-log?limit=60", { credentials: "include", headers: authHeaders() });
-        var d5 = await res5.json();
-        if (d5.status === "success") log = d5.log || [];
-    } catch (_) {}
-    renderProviderGrid(providers, telemetry, pings, cfScan);
-    renderDevLog(log);
+    renderProviderGrid(providers, telemetry, pings, _devCfScan);
+    renderDevLog(telemetry.slice(-60));
     _devEcgRunning = true;
-    devEcgTick();
+    if (!_devEcgRaf) _devEcgRaf = requestAnimationFrame(devEcgTick);
 }
 
 function renderProviderGrid(providers, telemetry, pings, cfScan) {
     var grid = document.getElementById("devProviderGrid");
     if (!grid) return;
-    grid.innerHTML = "";
     var seen = {};
-    var list = providers;
-    if (!list || list.length === 0) {
+    var list = providers || [];
+    if (!list.length) {
         var names = {};
-        (telemetry || []).forEach(function (e) { names[e.provider] = true; });
+        (telemetry || []).forEach(function (e) {
+            var pid = e.provider || e.provider_id || e.provider_raw;
+            if (pid) names[pid] = true;
+        });
         list = Object.keys(names).map(function (n) {
-            return { name: n, capability: "", health: "unknown", priority: "Primary", quota_remaining: null, avg_latency_ms: 0, total_requests: 0 };
+            return { id: normalizeId(n), name: n, capability: "", health: "unknown", priority: "Primary", avg_latency_ms: 0, total_calls: 0 };
         });
     }
+    grid.innerHTML = "";
     list.forEach(function (p) {
-        var name = p.name || "Unknown";
-        if (seen[name]) return;
-        seen[name] = true;
-        var ping = pings[name] || pings[normalizeId(name)] || {};
-        var tel = (telemetry || []).filter(function (e) { return e.provider === name || e.provider_raw === name; });
-        var recent = tel.slice(-10);
+        var rawId = p.id || p.name || "Unknown";
+        var pid = normalizeId(rawId);
+        if (seen[pid]) return;
+        seen[pid] = true;
+        var name = p.name || rawId;
+        var metrics = p.metrics || {};
+        var ping = pings[pid] || pings[normalizeId(name)] || p.ping || {};
+        var tel = (telemetry || []).filter(function (e) {
+            var ep = normalizeId(e.provider || e.provider_id || e.provider_raw);
+            return ep === pid || e.provider === name || e.provider_raw === name;
+        });
+        var recent = tel.slice(-12);
         var okCount = recent.filter(function (e) { return e.success; }).length;
-        var pct = recent.length ? Math.round((okCount / recent.length) * 100) : 0;
-        var severity = ping.severity || (p.health || "unknown");
-        var latency = ping.latency_ms != null ? ping.latency_ms : (p.avg_latency_ms || 0);
-        // Live request counter: counts every telemetry entry for this key so it
-        // increments whenever the key is actually called (chat / vision / probe).
-        var reqs = recent.length;
+        var recentPct = recent.length ? Math.round((okCount / recent.length) * 100) : 0;
+        var reqs = Number(p.total_calls || metrics.total_calls || p.total_requests || recent.length || 0);
+        var successCalls = Number(p.success_calls || metrics.success_calls || okCount || 0);
+        var pct = reqs && successCalls ? Math.round((successCalls / reqs) * 100) : recentPct;
+        var severity = p.severity || ping.severity || p.health || "unknown";
+        // Shared metrics drive Avg latency; a ping is only the fallback when a
+        // provider has not handled a real request yet.
+        var latency = Number(p.avg_latency_ms || metrics.avg_latency_ms ||
+                             p.latency_ms || ping.latency_ms || 0);
         var color = devHealthColor(severity, latency);
         var glow = devGlowClass(severity);
         var dispPct = devPct(severity, pct);
-        var hasChecks = ping.timestamp || recent.length > 0;
+        var hasChecks = ping.timestamp || reqs > 0 || recent.length > 0;
         var statusText = !hasChecks ? "Probing…" :
                          severity === "failing" || severity === "down" ? "Failing" :
                          severity === "warning" || severity === "degraded" ? "Warning" : "Healthy";
+        // A live Reqs increment briefly accelerates this card's heartbeat.
+        if (_devEcgLastReq[pid] != null && reqs > _devEcgLastReq[pid]) {
+            _devEcgBoostUntil[pid] = performance.now() + 1500;
+        }
+        _devEcgLastReq[pid] = reqs;
+
         var card = document.createElement("div");
         card.className = "dev-provider-card " + glow;
-        // Calm static card: fixed background color derived from status (never
-        // animated), inline computed dot/border colors so nothing is grey.
-        var cardBg = color === "#22c55e" ? "rgba(34,197,94,0.08)" :
-                     color === "#f59e0b" ? "rgba(245,158,11,0.08)" :
-                     color === "#ef4444" ? "rgba(239,68,68,0.08)" :
-                     "rgba(0,0,0,0.35)";
-        var cardBorder = color === "#94a3b8" ? "rgba(255,255,255,0.06)" : color;
-        card.style.cssText = "background:" + cardBg + ";border:1px solid " + cardBorder + ";border-radius:10px;padding:10px;cursor:pointer;transition:all .18s;display:flex;flex-direction:column;gap:6px;";
+        // Ash card border: keep the subtle slate line from 988ced9 removals.
+        // Status is carried by the dot/glow/ECG only — never by the border.
+        card.style.cssText = "background:rgba(2,6,23,0.72);border:1px solid rgba(148,163,184,0.22);border-radius:10px;padding:10px;cursor:pointer;transition:background .18s;display:flex;flex-direction:column;gap:6px;";
         card.onclick = function () { openDevDiagnostic(name, p, tel, ping, cfScan); };
-        var lastErr = "";
-        for (var i = recent.length - 1; i >= 0; i--) { if (!recent[i].success) { lastErr = (recent[i].error || "").slice(0, 50); break; } }
-        // ECG strip canvas: static baseline indicator on the main grid (no
-        // simultaneous fast waves across 20 cards — keeps the grid calm).
-        var ecgId = "dev-ecg-" + normalizeId(name);
-        var ecgStyle = severity === "failing" || severity === "down" ? "rgba(239,68,68,0.35)" :
-                       severity === "warning" ? "rgba(245,158,11,0.35)" :
-                       color;
+        var lastErr = p.last_error || metrics.last_error || "";
+        if (!lastErr) {
+            for (var i = recent.length - 1; i >= 0; i--) {
+                if (!recent[i].success) { lastErr = (recent[i].error || "").slice(0, 50); break; }
+            }
+        }
+        var ecgId = "dev-ecg-" + pid;
         card.innerHTML =
             '<div style="display:flex;align-items:center;justify-content:space-between;">' +
             '<span style="color:#e2e8f0;font-size:12px;font-weight:700;font-family:\'Inter\',sans-serif;">' + esc(name) + '</span>' +
-            '<span id="dev-dot-' + normalizeId(name) + '" style="width:10px;height:10px;border-radius:50%;background:' + color + ';box-shadow:0 0 8px ' + color + ';"></span>' +
+            '<span id="dev-dot-' + pid + '" style="width:10px;height:10px;border-radius:50%;background:' + color + ';box-shadow:0 0 10px ' + color + ';"></span>' +
             '</div>' +
             '<div style="font-size:9px;color:#94a3b8;font-family:\'Inter\',sans-serif;display:flex;gap:8px;">' +
-            '<span style="border:1px solid rgba(255,255,255,0.12);border-radius:4px;padding:1px 6px;color:#94a3b8;">' + esc(providerRole(name)) + '</span>' +
-            '<span style="border:1px solid rgba(255,255,255,0.12);border-radius:4px;padding:1px 6px;color:' + color + ';">' + esc(providerPrimary(name)) + '</span>' +
+            '<span style="border:1px solid rgba(148,163,184,0.22);border-radius:4px;padding:1px 6px;color:#94a3b8;">' + esc(providerRole(name)) + '</span>' +
+            '<span style="border:1px solid rgba(148,163,184,0.22);border-radius:4px;padding:1px 6px;color:' + color + ';">' + esc(providerPrimary(name)) + '</span>' +
             '</div>' +
-            '<div style="height:16px;overflow:hidden;border-radius:4px;background:rgba(255,255,255,0.04);">' +
-            '<canvas id="' + ecgId + '" width="200" height="16" style="width:100%;height:16px;display:block;"></canvas>' +
+            '<div style="height:18px;overflow:hidden;border-radius:4px;background:#02040a;border:1px solid rgba(148,163,184,0.16);">' +
+            '<canvas id="' + ecgId + '" width="220" height="18" style="width:100%;height:18px;display:block;"></canvas>' +
             '</div>' +
             '<div style="display:flex;justify-content:space-between;font-size:9.5px;color:#64748b;font-family:\'Inter\',sans-serif;">' +
             '<span>Latency <b>' + latency + 'ms</b></span>' +
             '<span>Reqs <b>' + reqs + '</b></span>' +
             '<span style="color:' + color + ';">' + esc(statusText) + '</span>' +
             '</div>' +
-            (lastErr ? '<div style="font-size:8.5px;color:#ef4444;font-family:\'Inter\',sans-serif;margin-top:2px;">' + esc(lastErr) + '</div>' : "");
+            (lastErr ? '<div style="font-size:8.5px;color:#ef4444;font-family:\'Inter\',sans-serif;margin-top:2px;">' + esc(lastErr).slice(0, 60) + '</div>' : "");
         grid.appendChild(card);
-        // Force real Green / Amber / Red colors with !important so nothing can
-        // override them to grey.
         try {
-            var _dot = card.querySelector("#dev-dot-" + normalizeId(name));
-            if (_dot) {
-                _dot.style.setProperty("background-color", color, "important");
-                _dot.style.setProperty("box-shadow", "0 0 10px " + color, "important");
+            var dot = card.querySelector("#dev-dot-" + pid);
+            if (dot) {
+                dot.style.setProperty("background-color", color, "important");
+                dot.style.setProperty("box-shadow", "0 0 10px " + color, "important");
             }
-            card.style.setProperty("border-color", color, "important");
-            card.style.setProperty("outline", "2px solid " + color, "important");
         } catch (_) {}
-        // Register this canvas for the ECG loop (slow, calm, one shared phase).
-        if (!_devEcgCanvases) _devEcgCanvases = {};
-        _devEcgCanvases[ecgId] = { color: color, severity: severity, okPct: dispPct, name: name };
+        _devEcgCanvases[ecgId] = {
+            color: color, severity: severity, okPct: dispPct, name: name,
+            reqs: reqs, boostUntil: _devEcgBoostUntil[pid] || 0,
+        };
     });
-    // Kick off the shared ECG animation loop once cards are rendered
-    _devEcgCanvases = _devEcgCanvases || {};
     _devEcgRunning = true;
-    devEcgTick();
+    if (!_devEcgRaf) _devEcgRaf = requestAnimationFrame(devEcgTick);
 }
 
-function devEcgTick() {
+function devEcgRgb(color) {
+    var hex = String(color || "#22c55e").replace("#", "");
+    if (hex.length === 3) hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
+    var n = parseInt(hex, 16);
+    if (isNaN(n)) return [34, 197, 94];
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+// One realistic P-QRS-T complex in the unit interval: small P, sharp Q/R/S,
+// rounded T wave. Amplitudes are normalized so the R spike dominates.
+function devEcgWave(u) {
+    var x = ((u % 1) + 1) % 1;
+    function bump(center, width) {
+        var d = (x - center) / width;
+        return Math.exp(-d * d);
+    }
+    return 0.11 * bump(0.16, 0.028)   // P
+         - 0.17 * bump(0.355, 0.008)  // Q
+         + 1.00 * bump(0.375, 0.007)  // R
+         - 0.30 * bump(0.398, 0.010)  // S
+         + 0.25 * bump(0.62, 0.040);  // T
+}
+
+function devEcgTick(now) {
+    _devEcgRaf = null;
     if (!_devEcgRunning) return;
-    _devEcgPhase += 0.02;  // slow shared phase (~1 sweep every 4 seconds)
-    var t = _devEcgPhase;
+    now = now || performance.now();
+    var elapsed = (now - _devEcgScanStart) / 1000;
+    var sweep = (elapsed % 3.5) / 3.5;  // ~3.5s left-to-right sweep
+    var rgbCache = {};
+
     for (var id in _devEcgCanvases) {
         var c = document.getElementById(id);
         if (!c) continue;
         var ctx = c.getContext("2d");
-        var w = c.width, h = c.height;
+        if (!ctx) continue;
+        var w = c.width, h = c.height, mid = h / 2;
         var info = _devEcgCanvases[id] || {};
-        var color = info.color || "#94a3b8";
-        var severity = (info.severity || "unknown").toLowerCase();
-        var okPct = info.okPct || 0;
+        var color = info.color || "#22c55e";
+        var sev = String(info.severity || "unknown").toLowerCase();
+        var failing = sev === "failing" || sev === "down" || sev === "red";
+        var warning = sev === "warning" || sev === "degraded" || sev === "amber";
         var isDiagnostic = id.indexOf("-diag-") >= 0;
+        var boosted = now < (info.boostUntil || 0);
+        if (!rgbCache[color]) rgbCache[color] = devEcgRgb(color);
+        var rgb = rgbCache[color];
+        var rgba = function (a) { return "rgba(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + "," + a + ")"; };
+
+        // Dark monitor background + thin baseline (never a colored card border).
         ctx.clearRect(0, 0, w, h);
+        ctx.fillStyle = "#02040a";
+        ctx.fillRect(0, 0, w, h);
+        ctx.strokeStyle = "rgba(148,163,184,0.07)";
+        ctx.lineWidth = 0.5;
+        ctx.beginPath();
+        for (var gx = 0; gx < w; gx += 24) { ctx.moveTo(gx, 0); ctx.lineTo(gx, h); }
+        ctx.stroke();
+        ctx.strokeStyle = "rgba(148,163,184,0.24)";
+        ctx.lineWidth = 0.6;
+        ctx.beginPath(); ctx.moveTo(0, mid); ctx.lineTo(w, mid); ctx.stroke();
+
+        var head = sweep * w;
+        var tail = w * 0.35;                 // comet tail = 35% of the trace
+        var startX = Math.max(0, head - tail);
+        var amp = h * (isDiagnostic ? 0.40 : 0.34);
+        var beatHz = failing ? 0 : (warning ? 0.48 : (boosted ? 1.35 : 0.92));
+        var cycles = failing ? 0 : (warning ? 1.0 : (boosted ? 2.8 : 2.2));
+        function traceY(x) {
+            if (failing) return mid;         // flatline: zero heartbeat spike
+            var u = (elapsed * beatHz) - ((x / Math.max(1, head - startX)) * cycles);
+            return mid - devEcgWave(u) * amp;
+        }
+
+        var gradient = ctx.createLinearGradient(startX, 0, head, 0);
+        gradient.addColorStop(0, rgba(0));
+        gradient.addColorStop(0.45, rgba(warning ? 0.22 : 0.32));
+        gradient.addColorStop(0.82, rgba(0.75));
+        gradient.addColorStop(1, rgba(1));
         ctx.lineCap = "round";
         ctx.lineJoin = "round";
-        // Fading sweep trail (always drawn, subtle)
-        ctx.strokeStyle = "rgba(255,255,255,0.03)";
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(0, h/2); ctx.lineTo(w, h/2);
-        ctx.stroke();
-        ctx.lineWidth = isDiagnostic ? 2.2 : 1.4;
-        var amp = h * 0.35;
-        var mid = h / 2;
-        var speed = severity === "failing" || severity === "down" ? 1.0 : (severity === "warning" ? 0.7 : 0.85);
-        ctx.beginPath();
-        ctx.strokeStyle = color;
+        ctx.strokeStyle = gradient;
+        ctx.lineWidth = isDiagnostic ? 2.2 : 1.5;
         ctx.shadowColor = color;
-        ctx.shadowBlur = isDiagnostic ? (severity === "failing" || severity === "down" ? 14 : (severity === "warning" ? 8 : 0)) : 0;
-        var x = 0;
-        while (x < w) {
-            var phase = (x / w) * 6 + t * speed;
-            var y;
-            if (severity === "failing" || severity === "down") {
-                // Flatline with rare jagged error spikes + failure timestamp marker
-                y = mid;
-                if (Math.sin(phase * 2) > 0.985) y = mid - amp * (0.5 + Math.random() * 0.5);
-            } else if (severity === "warning") {
-                y = mid + Math.sin(phase) * amp * 0.45 + Math.sin(phase * 2.1) * amp * 0.2;
-            } else if (isDiagnostic) {
-                // Healthy & Idle / Actively Called: smooth slow heartbeat sweep
-                var beat = Math.sin(phase * 2.0);
-                y = mid;
-                if (beat > 0.90) y = mid - amp * 0.9;            // R spike up
-                else if (beat > 0.80) y = mid - amp * 0.3;       // Q
-                else if (beat > 0.65) y = mid + amp * 0.25;      // S
-                else if (beat > 0.48) y = mid + amp * 0.1;       // T
-                else y = mid;
-            } else {
-                // Grid card: static baseline indicator (calm, no animated waves)
-                y = mid;
-            }
-            ctx.lineTo(x, y);
-            x += 1.5;
+        ctx.shadowBlur = isDiagnostic ? 14 : 8;
+        ctx.beginPath();
+        for (var x = startX; x <= head; x += 1) {
+            var y = traceY(x);
+            if (x === startX) ctx.moveTo(x, y); else ctx.lineTo(x, y);
         }
         ctx.stroke();
+
+        // Bright leading scan dot with a soft glow.
+        var headY = traceY(head);
+        ctx.beginPath();
+        ctx.arc(head, headY, isDiagnostic ? 3 : 2.2, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.shadowBlur = isDiagnostic ? 22 : 14;
+        ctx.fill();
         ctx.shadowBlur = 0;
     }
     _devEcgRaf = requestAnimationFrame(devEcgTick);
@@ -5123,12 +5190,13 @@ async function pingProvider(name) {
             method: "POST",
             credentials: "include",
             headers: authHeaders({ "Content-Type": "application/json" }),
-            body: JSON.stringify({ providers: [name] }),
+            body: JSON.stringify({ providers: [name], force: true }),
             signal: ctrl ? ctrl.signal : undefined,
         });
         if (timer) clearTimeout(timer);
         var d = await res.json();
-        if (d && d.pings && d.pings[name]) {
+        // Ping keys are canonical ids, while `name` may be the display name.
+        if (d && d.pings && Object.keys(d.pings).length) {
             refreshDevMode();
         }
     } catch (_) {
@@ -5156,7 +5224,7 @@ async function runAllHealthChecks() {
                 method: "POST",
                 credentials: "include",
                 headers: authHeaders({ "Content-Type": "application/json" }),
-                body: JSON.stringify({ providers: [name] }),
+                body: JSON.stringify({ providers: [name], force: true }),
                 signal: ctrl ? ctrl.signal : undefined,
             }).then(function (res) {
                 if (timer) clearTimeout(timer);
@@ -5169,6 +5237,8 @@ async function runAllHealthChecks() {
             });
         });
         await Promise.all(batchPromises);
+        // Show each completed batch immediately instead of waiting for all 21.
+        try { refreshDevMode(); } catch (_) {}
     }
     try {
         refreshDevMode();
@@ -5183,16 +5253,22 @@ function renderDevLog(log) {
         return;
     }
     el.innerHTML = log.slice().reverse().map(function (e) {
-        var color = e.success ? "#22c55e" : "#ef4444";
+        var color = e.success ? "#22c55e" :
+                    (e.severity === "warning" ? "#f59e0b" : "#ef4444");
         var time = e.timestamp ? new Date(e.timestamp * 1000).toLocaleTimeString() : "";
-        var pipeline = e.kind ? (' [' + esc(e.kind) + ']') : '';
-        var fb = e.fallback_target ? ' <span style="color:#38bdf8;font-size:9px;">→' + esc(e.fallback_target) + '</span>' : "";
+        var kind = e.kind || "call";
+        var pipe = e.pipeline || e.capability || "";
+        var pipeline = ' [' + esc(kind) + (pipe ? ':' + esc(pipe) : '') + ']';
+        var fallback = e.fallback_to || e.fallback_target;
+        var fb = fallback ? ' <span style="color:#38bdf8;font-size:9px;">→' + esc(fallback) + '</span>' : "";
+        var status = e.http_status != null ? ' <span style="color:#94a3b8;">HTTP ' + esc(e.http_status) + '</span>' : "";
         var detail = e.detail ? ' <span style="color:#94a3b8;font-size:9px;">' + esc(e.detail).slice(0, 80) + '</span>' : "";
         return '<div style="margin:2px 0;"><span style="color:' + color + ';">●</span> ' +
             '<span style="color:#64748b;">[' + time + ']</span> ' +
-            '<span style="color:#e2e8f0;">' + esc(e.provider || '') + '</span>' + pipeline + ' ' +
-            '<span style="color:#94a3b8;">' + esc(e.capability || '') + '</span> ' +
+            '<span style="color:#e2e8f0;">' + esc(e.provider_id || e.provider || '') + '</span>' + pipeline + ' ' +
+            '<span style="color:#94a3b8;">' + esc(pipe) + '</span> ' +
             (e.latency_ms != null ? '<span style="color:#94a3b8;">(' + e.latency_ms + 'ms)</span>' : "") +
+            status +
             (e.error ? ' <span style="color:#ef4444;">' + esc(e.error).slice(0, 100) + '</span>' : "") + detail + fb + '</div>';
     }).join("");
 }
@@ -5205,42 +5281,60 @@ function openDevDiagnostic(name, provider, telemetry, ping, cfScan) {
     title.textContent = esc(name) + " • Diagnostics";
 
     var pingObj = ping || {};
+    var metrics = (provider && provider.metrics) || {};
     var recent = (telemetry || []).slice(-12);
-    var okCount = recent.filter(function (e) { return e.success; }).length;
-    var pct = recent.length ? Math.round((okCount / recent.length) * 100) : 0;
-    var avgLat = recent.length ? Math.round(recent.reduce(function (s, e) { return s + (e.latency_ms || 0); }, 0) / recent.length) : 0;
-    var color = devHealthColor(pingObj.severity || (provider && provider.health), pingObj.latency_ms || 0);
+    // Source of truth is the shared backend metrics store, not just the last
+    // few log lines: calls, pings, cards and diagnostics stay in lockstep.
+    var total = Number(provider && provider.total_calls || metrics.total_calls || recent.length || 0);
+    var successCalls = Number(provider && provider.success_calls || metrics.success_calls || 0);
+    var pct = total ? Math.round((successCalls / total) * 100) : 0;
+    var avgLat = Number(provider && provider.avg_latency_ms || metrics.avg_latency_ms ||
+                         pingObj.latency_ms || 0);
+    var severity = (provider && provider.severity) || pingObj.severity ||
+                   (provider && provider.health) || "unknown";
+    var color = devHealthColor(severity, avgLat || pingObj.latency_ms || 0);
 
-    // Failure lifeline + incident pinpoint
-    var failStart = "—", consecFail = 0, lastStatus = "", lastReason = "", fallbackTo = "—";
+    // Failure lifeline + incident pinpoint, seeded from live metrics fields.
+    var recentConsec = 0, recentFailStart = "", recentStatus = "", recentReason = "", recentFallback = "";
     for (var i = recent.length - 1; i >= 0; i--) {
         if (!recent[i].success) {
-            consecFail++;
-            if (failStart === "—") failStart = recent[i].timestamp ? new Date(recent[i].timestamp * 1000).toLocaleString() : "—";
-            lastStatus = recent[i].http_status != null ? "HTTP " + recent[i].http_status : "—";
-            lastReason = (recent[i].error || "").slice(0, 120);
-            if (recent[i].fallback_target) fallbackTo = recent[i].fallback_target;
+            recentConsec++;
+            if (!recentFailStart && recent[i].timestamp) recentFailStart = recent[i].timestamp;
+            if (!recentStatus) recentStatus = recent[i].http_status != null ? "HTTP " + recent[i].http_status : "—";
+            if (!recentReason) recentReason = (recent[i].error || "").slice(0, 120);
+            if (!recentFallback) recentFallback = recent[i].fallback_to || recent[i].fallback_target || "";
         } else {
-            if (consecFail > 0) break;
+            break;
         }
     }
+    var consecFail = Number(provider && provider.consecutive_failures ||
+                            metrics.consecutive_failures || recentConsec || 0);
+    var failStart = devTime((provider && provider.failure_started_at) ||
+                            metrics.failure_started_at || recentFailStart);
+    var rawStatus = (provider && provider.last_status) || metrics.last_status || recentStatus;
+    var lastStatus = rawStatus == null || rawStatus === "" ? "—" :
+                     (typeof rawStatus === "number" ? "HTTP " + rawStatus : String(rawStatus));
+    var lastReason = String((provider && provider.last_error) || metrics.last_error ||
+                            recentReason || "").slice(0, 120);
+    var fallbackTo = (provider && provider.fallback_to) || metrics.fallback_to ||
+                     recentFallback || "—";
 
     var capacityBar = '<div style="height:8px;background:rgba(255,255,255,0.08);border-radius:4px;overflow:hidden;margin:6px 0;">' +
-        '<div style="height:100%;width:' + Math.min(100, Math.max(0, 100 - consecFail * 20)) + '%;background:' + color + ';transition:width .3s;"></div></div>';
+        '<div style="height:100%;width:' + Math.min(100, Math.max(0, pct || (100 - consecFail * 20))) + '%;background:' + color + ';transition:width .3s;"></div></div>';
 
     var lifeline = recent.map(function (e, idx) {
         var c = e.success ? "#22c55e" : (e.severity === "warning" ? "#f59e0b" : "#ef4444");
         return '<span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:' + c + ';margin:1px 2px;' +
-            'opacity:' + ((idx + 1) / recent.length) + ';" title="' + (e.success ? "ok" : "fail") + ' ' + (e.latency_ms || 0) + 'ms"></span>';
+            'opacity:' + ((idx + 1) / recent.length) + ';" title="' + (e.success ? "ok" : "fail") + ' ' + (e.latency_ms || 0) + 'ms ' + esc(e.pipeline || e.kind || "") + '"></span>';
     }).join("");
 
     var cfModels = "";
     if (cfScan && (String(name).toLowerCase().indexOf("cloudflare") >= 0)) {
         cfModels = '<div style="margin-top:10px;"><div style="color:#94a3b8;font-size:9.5px;text-transform:uppercase;letter-spacing:.1em;margin-bottom:4px;">Cloudflare Unlocked Models</div>' +
             '<div style="font-size:10px;color:#cbd5e1;">' +
-            '<div style="margin:2px 0;"><b>Vision:</b> ' + (cfScan.vision_models || []).map(function (m) { return m.name; }).join(", ") || "none" + '</div>' +
-            '<div style="margin:2px 0;"><b>Image:</b> ' + (cfScan.image_models || []).map(function (m) { return m.name; }).join(", ") || "none" + '</div>' +
-            '<div style="margin:2px 0;"><b>Chat:</b> ' + (cfScan.chat_models || []).map(function (m) { return m.name; }).join(", ") || "none" + '</div>' +
+            '<div style="margin:2px 0;"><b>Vision:</b> ' + ((cfScan.vision_models || []).map(function (m) { return m.name; }).join(", ") || "none") + '</div>' +
+            '<div style="margin:2px 0;"><b>Image:</b> ' + ((cfScan.image_models || []).map(function (m) { return m.name; }).join(", ") || "none") + '</div>' +
+            '<div style="margin:2px 0;"><b>Chat:</b> ' + ((cfScan.chat_models || []).map(function (m) { return m.name; }).join(", ") || "none") + '</div>' +
             (cfScan.errors && cfScan.errors.length ? '<div style="color:#ef4444;font-size:10px;margin-top:4px;">Errors: ' + esc(JSON.stringify(cfScan.errors)) + '</div>' : "") +
             '</div></div>';
         if (cfScan.vision_probes) {
@@ -5249,7 +5343,7 @@ function openDevDiagnostic(name, provider, telemetry, ping, cfScan) {
                     var pc = pr.ok ? "#22c55e" : "#ef4444";
                     return '<div style="font-size:9.5px;display:flex;justify-content:space-between;margin:2px 0;">' +
                         '<span style="color:#cbd5e1;">' + esc(pr.model) + '</span>' +
-                        '<span style="color:' + pc + ';">' + (pr.ok ? "ok" : "fail") + ' ' + pr.status + ' ' + pr.latency_ms + 'ms</span></div>';
+                        '<span style="color:' + pc + ';">' + (pr.ok ? "ok" : "fail") + ' ' + esc(pr.status) + ' ' + esc(pr.latency_ms) + 'ms</span></div>';
                 }).join("") + '</div>';
         }
     }
@@ -5257,15 +5351,18 @@ function openDevDiagnostic(name, provider, telemetry, ping, cfScan) {
     // Full-width live ECG monitor
     var diagEcgId = "dev-ecg-diag-" + normalizeId(name);
     var lifelinePanel =
-        '<div style="color:#94a3b8;font-size:9.5px;text-transform:uppercase;letter-spacing:.15em;margin-bottom:6px;">Live Health &amp; Capacity</div>' +
+        '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">' +
+        '<span id="dev-diag-dot" style="width:9px;height:9px;border-radius:50%;background:' + color + ';box-shadow:0 0 10px ' + color + ';"></span>' +
+        '<span style="color:#94a3b8;font-size:9.5px;text-transform:uppercase;letter-spacing:.15em;">Live Health &amp; Capacity</span>' +
+        '</div>' +
         capacityBar +
         '<div style="display:flex;justify-content:space-between;font-size:10px;color:#94a3b8;margin-bottom:10px;">' +
         '<span>Success rate: <b style="color:' + color + ';">' + pct + '%</b></span>' +
         '<span>Avg latency: <b>' + avgLat + 'ms</b></span>' +
-        '<span>Requests: <b>' + recent.length + '</b></span>' +
+        '<span>Requests: <b>' + total + '</b></span>' +
         '</div>' +
         '<div style="color:#94a3b8;font-size:9.5px;text-transform:uppercase;letter-spacing:.15em;margin-bottom:4px;">Live ECG Monitor</div>' +
-        '<div style="height:44px;overflow:hidden;border-radius:6px;background:#02040a;border:1px solid rgba(255,255,255,0.06);margin-bottom:8px;">' +
+        '<div style="height:44px;overflow:hidden;border-radius:6px;background:#02040a;border:1px solid rgba(148,163,184,0.16);margin-bottom:8px;">' +
         '<canvas id="' + diagEcgId + '" width="700" height="44" style="width:100%;height:44px;display:block;"></canvas>' +
         '</div>' +
         '<div style="color:#94a3b8;font-size:9.5px;text-transform:uppercase;letter-spacing:.15em;margin-bottom:4px;">Failure Lifeline (recent)</div>' +
@@ -5275,8 +5372,8 @@ function openDevDiagnostic(name, provider, telemetry, ping, cfScan) {
         '<div>Failures began: <b>' + esc(failStart) + '</b></div>' +
         '<div>Consecutive failures: <b style="color:' + (consecFail ? "#ef4444" : "#22c55e") + ';">' + consecFail + '</b></div>' +
         '<div>Last status: <b>' + esc(lastStatus) + '</b></div>' +
-        '<div>Reason: <b>' + (lastReason || "none") + '</b></div>' +
-        '<div>Fallback caught by: <b>' + esc(fallbackTo) + '</b></div>' +
+        '<div>Reason: <b>' + (lastReason ? esc(lastReason) : "none") + '</b></div>' +
+        '<div>Fallback caught by: <b>' + esc(fallbackTo || "—") + '</b></div>' +
         '</div>' +
         cfModels +
         '<div style="margin-top:12px;display:flex;gap:8px;">' +
@@ -5288,11 +5385,15 @@ function openDevDiagnostic(name, provider, telemetry, ping, cfScan) {
     // Register the diagnostic ECG canvas for animation and force real colors
     // with !important so nothing can override them to grey.
     if (!_devEcgCanvases) _devEcgCanvases = {};
-    var diagColor = devHealthColor(pingObj.severity || (provider && provider.health), pingObj.latency_ms || 0);
-    var diagSeverity = (pingObj.severity || (provider && provider.health) || "unknown").toLowerCase();
-    _devEcgCanvases[diagEcgId] = { color: diagColor, severity: diagSeverity, okPct: devPct(diagColor === "#ef4444" ? "failing" : diagColor === "#f59e0b" ? "warning" : "ok", pct), name: name };
+    var diagColor = color;
+    var diagSeverity = String(severity).toLowerCase();
+    _devEcgCanvases[diagEcgId] = {
+        color: diagColor, severity: diagSeverity, okPct: devPct(diagSeverity, pct),
+        name: name, reqs: total,
+        boostUntil: _devEcgBoostUntil[normalizeId(name)] || 0,
+    };
     try {
-        var _diagDot = document.querySelector("#dev-diag-dot");
+        var _diagDot = document.getElementById("dev-diag-dot");
         if (_diagDot) {
             _diagDot.style.setProperty("background-color", diagColor, "important");
             _diagDot.style.setProperty("box-shadow", "0 0 10px " + diagColor, "important");

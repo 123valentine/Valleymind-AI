@@ -89,7 +89,8 @@ import core.template_render as tr
 import core.provider_manager as pm
 from core.provider_manager import (
     normalize_provider_id, telemetry_snapshot, record_provider_ping,
-    get_provider_pings, get_configured_providers,
+    record_provider_call, get_provider_pings, get_provider_metrics,
+    get_configured_providers, get_provider_statuses,
 )
 
 # ── Load .env for local dev ──────────────────────────────────────────────
@@ -106,6 +107,32 @@ if os.path.isfile(_env_path):
             if _key and not os.environ.get(_key):
                 os.environ[_key] = _val
 
+
+# ── Real MongoDB connection calls -> live telemetry ───────────────────────
+_RAW_GET_DB = get_db
+
+
+def get_db(*args, **kwargs):
+    """Instrumented get_db: every real DB connection attempt updates MongoDB."""
+    started = time.time()
+    db = None
+    error = None
+    try:
+        db = _RAW_GET_DB(*args, **kwargs)
+        return db
+    except Exception as exc:
+        error = str(exc)[:500]
+        raise
+    finally:
+        ok = db is not None and error is None
+        try:
+            record_provider_call(
+                provider_id="mongodb", ok=ok, capability="database",
+                pipeline="mongodb", latency_ms=(time.time() - started) * 1000.0,
+                error=(None if ok else (error or "database unavailable")),
+            )
+        except Exception:
+            pass
 
 
 app = Flask(__name__, static_folder=str(PROJECT_ROOT / "static"), static_url_path='/static')
@@ -2354,17 +2381,37 @@ def _send_email_now(send_fn, *args, **kwargs) -> bool:
     fetch timeout. Never logs secrets or codes."""
     from core import email_service
     rid = kwargs.pop("request_id", "") or uuid.uuid4().hex[:12]
-    t0 = time.monotonic()
+    t0 = time.time()
     if not email_service.available():
-        print(f"[EMAIL][rid={rid}] sync_skip reason=not_configured elapsed={(time.monotonic() - t0) * 1000:.0f}ms")
+        print(f"[EMAIL][rid={rid}] sync_skip reason=not_configured elapsed={(time.time() - t0) * 1000:.0f}ms")
+        try:
+            record_provider_call(
+                provider_id="resend", ok=False, capability="email",
+                pipeline="resend", latency_ms=(time.time() - t0) * 1000.0,
+                http_status=401, error="no RESEND_API_KEY / EMAIL_FROM",
+            )
+        except Exception:
+            pass
         return False
+    ok = False
+    error = None
     try:
         ok = bool(send_fn(*args, request_id=rid, **kwargs))
+        return ok
     except Exception as exc:
-        print(f"[EMAIL][rid={rid}] sync_exception {type(exc).__name__} elapsed={(time.monotonic() - t0) * 1000:.0f}ms")
+        error = str(exc)[:500]
+        print(f"[EMAIL][rid={rid}] sync_exception {type(exc).__name__} elapsed={(time.time() - t0) * 1000:.0f}ms")
         return False
-    print(f"[EMAIL][rid={rid}] sync_result ok={ok} total={(time.monotonic() - t0) * 1000:.0f}ms")
-    return ok
+    finally:
+        try:
+            record_provider_call(
+                provider_id="resend", ok=ok, capability="email",
+                pipeline="resend", latency_ms=(time.time() - t0) * 1000.0,
+                http_status=None if ok else 500,
+                error=(None if ok else (error or "Resend rejected the email")),
+            )
+        except Exception:
+            pass
 
 
 @app.route("/verify-email", methods=["GET"])
@@ -5746,6 +5793,18 @@ def api_settings_security():
 # ── Developer Mode API (internal only; never exposed in normal UI) ──────
 
 
+def _dev_providers_payload() -> dict:
+    """Single source of truth for Developer Mode provider cards."""
+    return {
+        "status": "success",
+        "providers": get_provider_statuses(),
+        "metrics": get_provider_metrics(),
+        "pings": get_provider_pings(),
+        "manager_metrics": pm.get_manager().metrics(),
+    }
+
+
+@app.route("/api/dev/providers", methods=["GET"])
 @app.route("/api/dev/provider-status", methods=["GET"])
 def dev_provider_status():
     user_id, error = _require_login()
@@ -5755,11 +5814,7 @@ def dev_provider_status():
     # (provider names, health, metrics) must never reach normal users.
     if not _is_creator(_current_auth().get("email", "")):
         return jsonify({"status": "error", "message": "Not authorized"}), 403
-    return jsonify({
-        "status": "success",
-        "providers": get_configured_providers(),
-        "metrics": pm.get_manager().metrics(),
-    })
+    return jsonify(_dev_providers_payload())
 
 
 @app.route("/api/dev/routing-log", methods=["GET"])
@@ -5948,7 +6003,16 @@ def dev_telemetry():
     provider = request.args.get("provider")
     limit = request.args.get("limit", 500, type=int)
     entries = telemetry_snapshot(provider=provider, limit=limit)
-    return jsonify({"status": "success", "entries": entries, "count": len(entries)})
+    return jsonify({
+        "status": "success",
+        "entries": entries,
+        "count": len(entries),
+        # Metrics/pings mirror the provider cards so a chat request updates
+        # Reqs, Success rate, Avg latency and ROUTING LOG in one 2.5s poll.
+        "metrics": get_provider_metrics(),
+        "pings": get_provider_pings(),
+        "providers": get_provider_statuses(),
+    })
 
 
 # ── Provider health ping (creator-only) ──────────────────────────────────
@@ -5956,15 +6020,20 @@ _PING_CACHE: dict[str, tuple[float, dict]] = {}
 _PING_CACHE_TTL = 45.0  # seconds
 
 
-def _cached_ping(name: str, ping_fn) -> dict:
-    """Return a cached ping result if younger than TTL, otherwise re-probe."""
+def _cached_ping(name: str, ping_fn, force: bool = False) -> dict:
+    """Return a cached ping result if younger than TTL, otherwise re-probe.
+
+    Manual Ping Now / Refresh always pass ``force=True`` so the card updates
+    from a fresh HTTP probe immediately (and writes a fresh telemetry entry).
+    """
     now = time.time()
-    if name in _PING_CACHE:
-        ts, rec = _PING_CACHE[name]
+    key = normalize_provider_id(name)
+    if not force and key in _PING_CACHE:
+        ts, rec = _PING_CACHE[key]
         if now - ts < _PING_CACHE_TTL:
             return rec
     rec = ping_fn()
-    _PING_CACHE[name] = (now, rec)
+    _PING_CACHE[key] = (now, rec)
     return rec
 
 
@@ -5980,8 +6049,10 @@ def _ping_provider(name: str) -> dict:
     t0 = time.time()
 
     def _done(ok: bool, http_status: int | None, message: str = "") -> dict:
-        return record_provider_ping(pid, ok, round((time.time() - t0) * 1000, 1),
-                                    http_status, message)
+        return record_provider_ping(
+            pid, ok, round((time.time() - t0) * 1000, 1), http_status, message,
+            extra={"capability": "health", "pipeline": "ping", "kind": "ping"},
+        )
 
     try:
         # ── Cloudflare Vision (CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN) ──
@@ -6013,7 +6084,7 @@ def _ping_provider(name: str) -> dict:
                 return _done(False, e.code, e.read().decode("utf-8", "ignore")[:200])
 
         # ── Cloudflare R2 (R2_ACCOUNT_ID / R2_BUCKET / R2_ENDPOINT) ──
-        if pid == "r2":
+        if pid in ("cloudflare_r2", "r2"):
             acct = str(cfg.cloudflare_account_id or "").strip()
             key = str(getattr(cfg, "r2_access_key_id", "") or os.getenv("R2_ACCESS_KEY_ID", "") or "").strip()
             secret = str(getattr(cfg, "r2_secret_access_key", "") or os.getenv("R2_SECRET_ACCESS_KEY", "") or "").strip()
@@ -6173,7 +6244,7 @@ def _ping_provider(name: str) -> dict:
                     headers={"x-api-key": key},
                     timeout=5,
                 )
-                ok = resp.status_code in (200, 401)
+                ok = resp.status_code == 200
                 return _done(ok, resp.status_code, "" if ok else resp.text[:200])
             except Exception as exc:
                 return _done(False, 0, str(exc)[:200])
@@ -6271,7 +6342,7 @@ def _ping_provider(name: str) -> dict:
                     headers={"Authorization": f"Bearer {key}"},
                     timeout=5,
                 )
-                ok = resp.status_code in (200, 401)
+                ok = resp.status_code == 200
                 return _done(ok, resp.status_code, "" if ok else resp.text[:200])
             except Exception as exc:
                 return _done(False, 0, str(exc)[:200])
@@ -6320,11 +6391,13 @@ def dev_ping():
     if not _is_creator(_current_auth().get("email", "")):
         return jsonify({"status": "error", "message": "Not authorized"}), 403
     data = request.get_json(silent=True) or {}
-    providers = data.get("providers") or [e["name"] for e in get_configured_providers()]
+    providers = data.get("providers") or [e["id"] for e in get_provider_statuses()]
+    force = bool(data.get("force", True))  # manual Ping Now must be immediate
     results = {}
     for p in providers:
-        results[p] = _cached_ping(p, lambda p=p: _ping_provider(p))
-    return jsonify({"status": "success", "pings": results})
+        pid = normalize_provider_id(p)
+        results[pid] = _cached_ping(p, lambda p=p: _ping_provider(p), force=force)
+    return jsonify({"status": "success", "pings": results, "providers": get_provider_statuses()})
 
 
 @app.route("/api/dev/pings", methods=["GET"])

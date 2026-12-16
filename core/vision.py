@@ -27,7 +27,11 @@ import requests
 
 from core.config import get_config
 from core.activity_adapters import MediaAnalysisAdapter
-from core.provider_manager import record_provider_call, normalize_provider_id
+from core.provider_manager import (
+    mark_last_failure_fallback,
+    normalize_provider_id,
+    record_provider_call,
+)
 
 
 # Vision failures are internal. A provider mismatch or a remote outage must
@@ -39,22 +43,29 @@ VISION_UNAVAILABLE_MESSAGE = (
 
 def _vision_telemetry(provider: str, started_at: float, model: str,
                       result=None, exc: Exception | None = None,
-                      http_status: int | None = None) -> None:
-    """Record one vision provider call into the rolling telemetry store."""
+                      http_status: int | None = None,
+                      fallback_to: str | None = None,
+                      pipeline: str = "vision") -> None:
+    """Record one real vision provider call into the shared telemetry store."""
     try:
         error = None
         if exc is not None:
             error = str(exc)[:500]
         elif result is not None and not result.success:
             error = str(result.error or "")[:500]
+        ok = bool(result.success if result is not None else exc is None)
         record_provider_call(
+            provider_id=normalize_provider_id(provider),
             provider=provider,
             capability="vision",
             model=model,
-            success=bool(result.success if result is not None else exc is None),
+            ok=ok,
+            success=ok,
             latency_ms=round((time.time() - started_at) * 1000.0, 1),
             http_status=http_status,
             error=error,
+            fallback_to=fallback_to,
+            pipeline=pipeline,
             kind="primary",
             started_at=started_at,
             ended_at=time.time(),
@@ -551,7 +562,7 @@ class VisionService:
         else:
             prompt = "Describe this image in detail. Include objects, people, text, scene, and actions. Be accurate and concise."
         last_err = ""
-        for name, cfg in ordered:
+        for idx, (name, cfg) in enumerate(ordered):
             try:
                 if name == "groq":
                     result = self._analyze_groq(image_data, prompt, cfg)
@@ -567,14 +578,20 @@ class VisionService:
                     continue
             except Exception as exc:
                 last_err = str(exc)[:200]
-                if self._is_retryable_error(last_err):
+                next_name = ordered[idx + 1][0] if idx + 1 < len(ordered) else None
+                if next_name and self._is_retryable_error(last_err):
+                    mark_last_failure_fallback(name, next_name)
                     continue
                 return VisionResult(success=False, error=last_err)
             if result and result.success:
                 return result
             last_err = (result.error or "analysis failed")[:200] if result else "analysis failed"
-            if not self._is_retryable_error(last_err):
-                return result or VisionResult(success=False, error=last_err)
+            next_name = ordered[idx + 1][0] if idx + 1 < len(ordered) else None
+            if self._is_retryable_error(last_err):
+                if next_name:
+                    mark_last_failure_fallback(name, next_name)
+                continue
+            return result or VisionResult(success=False, error=last_err)
         return VisionResult(success=False, error=last_err or "All vision providers failed.")
 
     # ── Multi-image analysis via NVIDIA Nemotron ───────────────────────
@@ -1687,10 +1704,10 @@ class VisionService:
             try:
                 resp = requests.post(url, headers=headers, json=payload, timeout=20)
             except requests.exceptions.Timeout:
-                _vision_telemetry("cloudflare", attempt_t0, model, exc=TimeoutError("timeout"))
+                _vision_telemetry("cloudflare_vision", attempt_t0, model, exc=TimeoutError("timeout"))
                 return VisionResult(success=False, error="Cloudflare vision request timed out.")
             except Exception as exc:
-                _vision_telemetry("cloudflare", attempt_t0, model, exc=exc)
+                _vision_telemetry("cloudflare_vision", attempt_t0, model, exc=exc)
                 return VisionResult(success=False, error=f"Cloudflare vision request failed: {exc}")
 
             last_status = resp.status_code
@@ -1699,7 +1716,7 @@ class VisionService:
                     last_body = resp.text[:300]
                 except Exception:
                     last_body = ""
-                _vision_telemetry("cloudflare", attempt_t0, model, None, http_status=resp.status_code,
+                _vision_telemetry("cloudflare_vision", attempt_t0, model, None, http_status=resp.status_code,
                                   error=f"HTTP {resp.status_code}: {last_body[:200]}")
                 # Try next payload shape on 400/422 schema mismatch; otherwise stop.
                 if resp.status_code in (400, 415, 422):
@@ -1710,7 +1727,7 @@ class VisionService:
             try:
                 data = resp.json()
             except Exception:
-                _vision_telemetry("cloudflare", attempt_t0, model, None, http_status=resp.status_code,
+                _vision_telemetry("cloudflare_vision", attempt_t0, model, None, http_status=resp.status_code,
                                   error="non-JSON response")
                 return VisionResult(success=False, error="Cloudflare vision returned non-JSON response.")
 
@@ -1743,7 +1760,7 @@ class VisionService:
 
             description = str(description or "").strip()
             if description:
-                _vision_telemetry("cloudflare", attempt_t0, model,
+                _vision_telemetry("cloudflare_vision", attempt_t0, model,
                                   type("R", (), {"success": True, "error": None, "provider": f"cloudflare/{model}"})(),
                                   http_status=resp.status_code)
                 return VisionResult(
@@ -1755,7 +1772,7 @@ class VisionService:
             # If response was 200 but empty/unexpected shape, try next payload form.
             last_body = str(data)[:300]
 
-        _vision_telemetry("cloudflare", t0, model, None, http_status=last_status,
+        _vision_telemetry("cloudflare_vision", t0, model, None, http_status=last_status,
                           error=f"no usable response (status={last_status})")
         return VisionResult(
             success=False,

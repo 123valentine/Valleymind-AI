@@ -43,6 +43,13 @@ from core.african_culture import (
     valleymind_cultural_foundation_block,
     build_cultural_grounding_block,
 )
+from core.provider_manager import (
+    mark_last_failure_fallback,
+    normalize_provider_id,
+    record_provider_call,
+)
+import core.external_apis as _external_apis
+from functools import wraps
 
 
 FALLBACK_RESPONSE = "I can't reach the reasoning model right now. Please try again shortly."
@@ -59,6 +66,232 @@ _FAST_GROQ_MODEL_DEFAULTS = (
     "llama-3.3-70b-versatile",
     "llama-3.1-8b-instant",
 )
+
+
+# ── Live provider telemetry for every real chat / image / tool request ─────
+# These helpers wrap the actual provider invocations (not placeholder pings).
+# One entry per real call lands in the shared metrics + rolling routing log.
+_LABEL_TO_PROVIDER = {
+    "groq": "groq",
+    "openrouter": "openrouter",
+    "nvidia": "nvidia",
+    "gemini": "gemini",
+    "huggingface": "huggingface",
+    "alibaba": "alibaba",
+    "baseten": "baseten",
+    "pollinations": "pollinations",
+    "cloudflare": "cloudflare_vision",
+    "tinyfish": "tinyfish",
+    "resend": "resend",
+}
+
+_FALLBACK_NEXT = {
+    "groq": "openrouter",
+    "openrouter": "nvidia",
+    "nvidia": "gemini",
+    "gemini": "alibaba",
+}
+
+
+def _compat_provider_id(messages, model, api_key, base_url, provider_label="", *args, **kwargs) -> str:
+    return _provider_id_from(provider_label)
+
+
+def _compat_fallback(messages, model, api_key, base_url, provider_label="", *args, **kwargs) -> str | None:
+    return _FALLBACK_NEXT.get(_compat_provider_id(messages, model, api_key, base_url, provider_label))
+
+
+def _provider_id_from(value, *args, **kwargs) -> str:
+    resolved = value(*args, **kwargs) if callable(value) else value
+    label = str(resolved or "").strip().lower()
+    return normalize_provider_id(_LABEL_TO_PROVIDER.get(label, label))
+
+
+def _http_error_parts(exc: Exception) -> tuple[int | None, str]:
+    """Extract an HTTP status + sanitized reason from any provider exception."""
+    status = None
+    response = getattr(exc, "response", None)
+    if response is not None:
+        try:
+            status = int(getattr(response, "status_code", 0)) or None
+        except Exception:
+            status = None
+    text = str(exc or "")
+    match = re.search(r"\bHTTP\s+(\d{3})\b", text, re.IGNORECASE)
+    if status is None and match:
+        status = int(match.group(1))
+    return status, _short_error_detail(text) or "provider call failed"
+
+
+def _resolve_fallback(fallback_to, *args, **kwargs):
+    if callable(fallback_to):
+        try:
+            return fallback_to(*args, **kwargs)
+        except Exception:
+            return None
+    return fallback_to
+
+
+def _record_brain_call(
+    provider, *, ok: bool, started_at: float, capability: str = "chat",
+    model: str = "", pipeline: str = "chat", http_status: int | None = None,
+    error: str | None = None, fallback_to: str | None = None,
+    kind: str = "primary",
+) -> None:
+    pid = _provider_id_from(provider)
+    if not pid:
+        return
+    try:
+        call_id = record_provider_call(
+            provider_id=pid,
+            provider=pid,
+            capability=capability,
+            model=model,
+            ok=bool(ok),
+            success=bool(ok),
+            latency_ms=round((time.time() - started_at) * 1000.0, 1),
+            http_status=http_status,
+            error=error,
+            fallback_to=fallback_to,
+            pipeline=pipeline,
+            kind=kind,
+            started_at=started_at,
+            ended_at=time.time(),
+        )
+        if not ok and fallback_to:
+            mark_last_failure_fallback(pid, fallback_to)
+        return call_id
+    except Exception:
+        return None
+
+
+def _telemetry_call(provider, *, capability: str = "chat", pipeline: str = "chat",
+                    model_resolver=None, fallback_to: str | None = None):
+    """Wrap a normal provider function with start/end timing + telemetry."""
+    def _decorator(fn):
+        @wraps(fn)
+        def _wrapper(*args, **kwargs):
+            started = time.time()
+            ok = False
+            status = None
+            reason = None
+            try:
+                result = fn(*args, **kwargs)
+                ok = True
+                return result
+            except Exception as exc:
+                status, reason = _http_error_parts(exc)
+                raise
+            finally:
+                model = model_resolver(*args, **kwargs) if model_resolver else ""
+                _record_brain_call(
+                    provider, ok=ok, started_at=started, capability=capability,
+                    model=model, pipeline=pipeline, http_status=status,
+                    error=reason, fallback_to=_resolve_fallback(fallback_to, *args, **kwargs),
+                )
+        return _wrapper
+    return _decorator
+
+
+def _telemetry_stream(provider, *, capability: str = "chat", pipeline: str = "chat",
+                      model_resolver=None, fallback_to: str | None = None):
+    """Wrap a streaming provider generator; record when the stream completes."""
+    def _decorator(fn):
+        @wraps(fn)
+        def _wrapper(*args, **kwargs):
+            stream = fn(*args, **kwargs)
+
+            def _tracked():
+                started = time.time()
+                ok = False
+                status = None
+                reason = None
+                emitted = False
+                try:
+                    for item in stream:
+                        if isinstance(item, str) and item.strip():
+                            emitted = True
+                        yield item
+                    ok = emitted
+                    if not emitted:
+                        reason = "provider streamed no content"
+                except Exception as exc:
+                    status, reason = _http_error_parts(exc)
+                    raise
+                finally:
+                    model = model_resolver(*args, **kwargs) if model_resolver else ""
+                    _record_brain_call(
+                        provider, ok=ok, started_at=started, capability=capability,
+                        model=model, pipeline=pipeline, http_status=status,
+                        error=reason, fallback_to=_resolve_fallback(fallback_to, *args, **kwargs),
+                    )
+            return _tracked()
+        return _wrapper
+    return _decorator
+
+
+def _search_provider_for(query: str = "", site: str = "") -> str:
+    text = f"{query} {site}".lower()
+    if os.getenv("API_SPORTS_KEY", "").strip() and any(
+        tok in text for tok in ("score", "fixture", "match", "transfer", "league", "football", "nba", "sports")
+    ):
+        return "api_sports"
+    if any(tok in text for tok in ("news", "headline", "today", "latest", "breaking")):
+        if os.getenv("NEWSCATCHER_API_KEY", "").strip():
+            return "newscatcher"
+        if os.getenv("CURRENTS_API_KEY", "").strip():
+            return "currents"
+    if os.getenv("TINYFISH_API_KEY", "").strip() or os.getenv("TF_API_KEY", "").strip():
+        return "tinyfish"
+    return "google_search"
+
+
+def _wrap_external_provider(fn_name: str, provider_resolver, *, capability: str,
+                            pipeline: str) -> None:
+    """Instrument an external-API helper in-place (shared with SourceIntelligence)."""
+    original = getattr(_external_apis, fn_name, None)
+    if original is None or getattr(original, "__vm_telemetry_wrapped__", False):
+        return
+
+    @wraps(original)
+    def _wrapper(*args, **kwargs):
+        started = time.time()
+        ok = False
+        status = None
+        reason = None
+        pid = _provider_id_from(provider_resolver, *args, **kwargs)
+        try:
+            result = original(*args, **kwargs)
+            ok = result is not None and result is not LIVE_DATA_UNAVAILABLE and result != ""
+            if not ok:
+                reason = "no live data returned"
+            return result
+        except Exception as exc:
+            status, reason = _http_error_parts(exc)
+            raise
+        finally:
+            _record_brain_call(
+                pid, ok=ok, started_at=started, capability=capability,
+                pipeline=pipeline, http_status=status, error=reason,
+            )
+
+    _wrapper.__vm_telemetry_wrapped__ = True
+    setattr(_external_apis, fn_name, _wrapper)
+
+
+_wrap_external_provider("_search_general_web", lambda q, site="": _search_provider_for(q, site),
+                        capability="search", pipeline="search")
+_wrap_external_provider("_search_tinyfish", "tinyfish", capability="search", pipeline="tinyfish")
+_wrap_external_provider("_search_google", "google_search", capability="search", pipeline="google_search")
+_wrap_external_provider("_search_currents", "currents", capability="news", pipeline="currents")
+_wrap_external_provider("_search_newscatcher", "newscatcher", capability="news", pipeline="newscatcher")
+_wrap_external_provider("_search_api_sports", "api_sports", capability="sports", pipeline="api_sports")
+_wrap_external_provider("_fetch_url_with_metadata", "tinyfish", capability="fetch", pipeline="tinyfish_fetch")
+_wrap_external_provider("classify_research_intent", "groq", capability="intent", pipeline="intent")
+
+# Brain's imported aliases must point at the instrumented helpers too.
+_search_general_web = _external_apis._search_general_web
+classify_research_intent = _external_apis.classify_research_intent
 
 
 def _is_reasoning_transient_failure(value) -> bool:
@@ -335,13 +568,33 @@ _knowledge_mgr: MemoryManager | None = None
 _pinecone_init_lock = threading.Lock()
 
 
+def _pinecone_memory_manager(**kwargs) -> MemoryManager | None:
+    """Construct a Pinecone-backed manager and record the real init call."""
+    started = time.time()
+    try:
+        manager = MemoryManager(**kwargs)
+        _record_brain_call(
+            "pinecone", ok=True, started_at=started, capability="memory",
+            model=str(kwargs.get("index_name") or ""), pipeline="pinecone",
+        )
+        return manager
+    except Exception as exc:
+        status, reason = _http_error_parts(exc)
+        _record_brain_call(
+            "pinecone", ok=False, started_at=started, capability="memory",
+            model=str(kwargs.get("index_name") or ""), pipeline="pinecone",
+            http_status=status, error=reason,
+        )
+        raise
+
+
 def _get_memory_mgr() -> MemoryManager | None:
     global _memory_mgr
     if _memory_mgr is None:
         with _pinecone_init_lock:
             if _memory_mgr is None:
                 try:
-                    _memory_mgr = MemoryManager(
+                    _memory_mgr = _pinecone_memory_manager(
                         index_name=os.getenv("PINECONE_INDEX_MEMORY", "valleymind-memory"),
                     )
                 except Exception as exc:
@@ -365,7 +618,7 @@ def _get_knowledge_mgr() -> MemoryManager | None:
         with _pinecone_init_lock:
             if _knowledge_mgr is None:
                 try:
-                    _knowledge_mgr = MemoryManager(
+                    _knowledge_mgr = _pinecone_memory_manager(
                         pinecone_api_key=os.getenv("PINECONE_API_KEY_KNOWLEDGE", "").strip(),
                         index_name=os.getenv("PINECONE_INDEX_KNOWLEDGE", "valleymind-knowledge"),
                     )
@@ -1341,6 +1594,10 @@ def _log_groq_failure(label: str, status_code: int | None = None, detail: str = 
     print(f"[GROQ ERROR] {category}: HTTP {status_code} - {_short_error_detail(detail)}")
 
 
+@_telemetry_call(
+    "groq", capability="chat", pipeline="chat", fallback_to="openrouter",
+    model_resolver=lambda messages, model_name="", *a, **k: model_name,
+)
 def _call_groq(messages: list, model_name: str, timeout: int = 40, timeout_retries: int = 1, fallback_key: str = "", max_completion_tokens: int = 0) -> str:
     config = get_config()
     api_key = config.groq_api_key
@@ -1514,6 +1771,7 @@ def _detect_capability(messages: list) -> str:
 # ── vm-fix22: startup model discovery & health check ────────────────────────
 _DISCOVERED_MODELS = {}
 
+@_telemetry_call("openrouter", capability="discovery", pipeline="discovery")
 def _discover_openrouter_models(api_key: str) -> list[str]:
     """Fetch the OpenRouter models list and return available model ids."""
     import urllib.request, json as _json
@@ -1532,6 +1790,7 @@ def _discover_openrouter_models(api_key: str) -> list[str]:
         return []
 
 
+@_telemetry_call("nvidia", capability="discovery", pipeline="discovery")
 def _discover_nvidia_models(api_key: str) -> list[str]:
     """Fetch the NVIDIA NIM models list and return available model ids."""
     import urllib.request, json as _json
@@ -1666,6 +1925,10 @@ def get_discovered_model(provider: str) -> str | None:
     return _DISCOVERED_MODELS.get(provider)
 
 
+@_telemetry_stream(
+    "groq", capability="chat", pipeline="chat", fallback_to="openrouter",
+    model_resolver=lambda messages, model_name="", *a, **k: model_name,
+)
 def _call_groq_stream(messages: list, model_name: str = "", timeout: int = 40, max_completion_tokens: int = CHAT_MAX_COMPLETION_TOKENS, fallback_key: str = ""):
     """Stream Groq tokens. Yields str content chunks and may yield a final
     control dict {"__vm_control":"finish","finish_reason": "..."} so callers can
@@ -1748,6 +2011,11 @@ def _call_groq_stream(messages: list, model_name: str = "", timeout: int = 40, m
         yield {"__vm_control": "finish", "finish_reason": finish_reason}
 
 
+@_telemetry_stream(
+    _compat_provider_id, capability="chat", pipeline="chat",
+    model_resolver=lambda messages, model, *a, **k: model,
+    fallback_to=_compat_fallback,
+)
 def _call_openai_compat_stream(
     messages: list,
     model: str,
@@ -2005,6 +2273,11 @@ def _call_llm_cluster_stream(
     yield response
 
 
+@_telemetry_call(
+    _compat_provider_id, capability="chat", pipeline="chat",
+    model_resolver=lambda messages, model, *a, **k: model,
+    fallback_to=_compat_fallback,
+)
 def _call_openai_compat(
     messages: list,
     model: str,
@@ -2086,6 +2359,10 @@ def _call_openai_compat(
     )
 
 
+@_telemetry_call(
+    "gemini", capability="chat", pipeline="chat", fallback_to="alibaba",
+    model_resolver=lambda messages, model, *a, **k: model,
+)
 def _call_gemini(
     messages: list,
     model: str,
@@ -2403,6 +2680,7 @@ def _call_llm_cluster_impl(
     )
 
 
+@_telemetry_call("groq", capability="health", pipeline="health")
 def _groq_health_check(model_name: str) -> bool:
     config = get_config()
     api_key = config.groq_api_key

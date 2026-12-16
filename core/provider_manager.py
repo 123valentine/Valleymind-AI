@@ -7,6 +7,7 @@ failover logic, and quota information must NEVER appear in the user-facing UI.
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -29,48 +30,190 @@ _TELEMETRY: deque = deque(maxlen=_TELEMETRY_MAX)
 _TELEMETRY_SEQ = 0
 _PROVIDER_PINGS: dict[str, dict[str, Any]] = {}
 
+# One shared metrics store for BOTH live calls and health pings.  Every card in
+# Developer Mode reads from this store, so Reqs / Success rate / Avg latency and
+# the rolling ROUTING LOG always move together.
+_PROVIDER_METRICS: dict[str, dict[str, Any]] = {}
+
+# Canonical ids used by the Developer Mode cards.  Display names from the
+# registry, backend call sites and frontend all normalize through this map.
 _PROVIDER_ID_ALIASES = {
     "hf": "huggingface",
     "hugging face": "huggingface",
     "huggingface": "huggingface",
-    "alistudio": "qwen",
-    "qwenimage": "qwen",
-    "qwen": "qwen",
+    "hugging_face": "huggingface",
+    "cloudflare": "cloudflare_vision",
+    "cloudflare vision": "cloudflare_vision",
+    "cloudflare_vision": "cloudflare_vision",
+    "cloudflare chat": "cloudflare_vision",
+    "cloudflare_flux": "cloudflare_flux",
+    "cloudflare flux": "cloudflare_flux",
+    "cloudflare r2": "cloudflare_r2",
+    "cloudflare_r2": "cloudflare_r2",
+    "r2": "cloudflare_r2",
+    "alistudio": "alibaba",
+    "alibaba": "alibaba",
+    "alibaba / qwen studio": "alibaba",
+    "qwen": "alibaba",
+    "qwenimage": "alibaba",
+    "google gemini": "gemini",
     "gemini": "gemini",
+    "google generative ai": "gemini",
     "nvidia": "nvidia",
+    "nvidia nim": "nvidia",
     "nvidia vision": "nvidia",
     "groq": "groq",
     "openrouter": "openrouter",
     "pollinations": "pollinations",
-    "cloudflare_flux": "cloudflare_flux",
-    "cloudflare vision": "cloudflare_vision",
-    "cloudflare_vision": "cloudflare_vision",
-    "cloudflare": "cloudflare_vision",
+    "tinyfish": "tinyfish",
+    "google search": "google_search",
+    "web search": "google_search",
+    "search": "google_search",
+    "newscatcher": "newscatcher",
+    "currents": "currents",
+    "api-sports": "api_sports",
+    "api sports": "api_sports",
+    "api_sports": "api_sports",
+    "mongodb": "mongodb",
+    "mongo": "mongodb",
+    "pinecone": "pinecone",
+    "virustotal": "virustotal",
+    "resend": "resend",
+    "opencode": "opencode",
 }
 
 
 def normalize_provider_id(name: str) -> str:
     raw = str(name or "").strip()
-    return _PROVIDER_ID_ALIASES.get(raw.lower(), raw.lower().replace(" ", "_"))
+    lowered = raw.lower()
+    if lowered in _PROVIDER_ID_ALIASES:
+        return _PROVIDER_ID_ALIASES[lowered]
+    return re.sub(r"[^a-z0-9]+", "_", lowered).strip("_")
 
 
-def _entry_severity(success: bool, http_status: int | None, error: str | None) -> str:
-    if success:
-        return "ok"
-    err = str(error or "").lower()
-    try:
-        code = int(http_status) if http_status is not None else 0
-    except Exception:
-        code = 0
-    if code in (401, 403, 429) or code >= 500:
-        return "failing"
-    if any(tok in err for tok in ("timed out", "timeout", "rate limit", "unauthorized", "forbidden", "quota", "payment required", " 429", " 401", " 403", " 5")):
-        return "failing"
-    return "warning"
+def _blank_metrics(provider_id: str) -> dict[str, Any]:
+    return {
+        "provider": provider_id,
+        "total_calls": 0,
+        "success_calls": 0,
+        "failed_calls": 0,
+        "avg_latency_ms": 0.0,
+        "last_status": None,
+        "last_error": None,
+        "failure_started_at": None,
+        "consecutive_failures": 0,
+        "last_success_at": None,
+        "last_failure_at": None,
+        "last_call_at": None,
+        "pipeline": None,
+    }
+
+
+def _metrics_locked(provider_id: str) -> dict[str, Any]:
+    return _PROVIDER_METRICS.setdefault(provider_id, _blank_metrics(provider_id))
+
+
+def _update_metrics_locked(
+    provider_id: str,
+    *,
+    ok: bool,
+    latency_ms: float,
+    http_status: int | None,
+    error: str | None,
+    pipeline: str | None = None,
+    fallback_to: str | None = None,
+) -> dict[str, Any]:
+    """Update the single metrics record shared by calls, pings and cards."""
+    now = time.time()
+    metrics = _metrics_locked(provider_id)
+    previous_total = int(metrics.get("total_calls") or 0)
+    previous_avg = float(metrics.get("avg_latency_ms") or 0.0)
+    total = previous_total + 1
+    metrics["total_calls"] = total
+    metrics["avg_latency_ms"] = round(
+        ((previous_avg * previous_total) + max(0.0, float(latency_ms or 0.0))) / total, 1
+    )
+    metrics["last_call_at"] = now
+    if pipeline:
+        metrics["pipeline"] = str(pipeline)[:80]
+    if ok:
+        metrics["success_calls"] = int(metrics.get("success_calls") or 0) + 1
+        metrics["consecutive_failures"] = 0
+        metrics["failure_started_at"] = None
+        metrics["last_error"] = None
+        metrics["last_success_at"] = now
+        metrics["last_status"] = http_status if http_status is not None else "ok"
+    else:
+        metrics["failed_calls"] = int(metrics.get("failed_calls") or 0) + 1
+        metrics["consecutive_failures"] = int(metrics.get("consecutive_failures") or 0) + 1
+        if not metrics.get("failure_started_at"):
+            metrics["failure_started_at"] = now
+        metrics["last_failure_at"] = now
+        metrics["last_error"] = str(error or "")[:500] or None
+        metrics["last_status"] = http_status if http_status is not None else "error"
+    if fallback_to:
+        metrics["fallback_to"] = normalize_provider_id(fallback_to)
+    return metrics
+
+
+def _entry_severity(
+    success: bool,
+    http_status: int | None,
+    error: str | None,
+    latency_ms: float = 0.0,
+    consecutive_failures: int = 0,
+) -> str:
+    if not success:
+        err = str(error or "").lower()
+        try:
+            code = int(http_status) if http_status is not None else 0
+        except Exception:
+            code = 0
+        if code in (401, 403, 429) or code >= 500:
+            return "failing"
+        if any(tok in err for tok in (
+            "timed out", "timeout", "rate limit", "unauthorized", "forbidden",
+            "quota", "payment required", "invalid key", "no api key", "not configured",
+            " 429", " 401", " 403", " 5",
+        )):
+            return "failing"
+        if consecutive_failures >= 3:
+            return "failing"
+        return "warning"
+    # Successful but slow calls are amber; every other success is green.
+    if float(latency_ms or 0.0) > 4000:
+        return "warning"
+    return "ok"
+
+
+def _severity_from_metrics(metrics: dict[str, Any] | None) -> str:
+    if not metrics:
+        return "unknown"
+    total = int(metrics.get("total_calls") or 0)
+    if not total:
+        return "unknown"
+    consecutive = int(metrics.get("consecutive_failures") or 0)
+    if consecutive:
+        return _entry_severity(
+            False,
+            metrics.get("last_status") if isinstance(metrics.get("last_status"), int) else None,
+            metrics.get("last_error"),
+            float(metrics.get("avg_latency_ms") or 0.0),
+            consecutive,
+        )
+    return _entry_severity(
+        True, None, None, float(metrics.get("avg_latency_ms") or 0.0), 0
+    )
+
+
+def get_provider_metrics() -> dict[str, dict[str, Any]]:
+    """Snapshot of the shared metrics store used by calls and pings."""
+    with _TELEMETRY_LOCK:
+        return {pid: dict(metrics) for pid, metrics in _PROVIDER_METRICS.items()}
 
 
 def record_provider_call(
-    provider: str,
+    provider: str = "",
     capability: str = "",
     model: str = "",
     success: bool = True,
@@ -84,35 +227,64 @@ def record_provider_call(
     ended_at: float | None = None,
     detail: str | None = None,
     status: str | None = None,
+    provider_id: str | None = None,
+    ok: bool | None = None,
+    pipeline: str | None = None,
+    fallback_to: str | None = None,
 ) -> int:
-    """Record one provider call (start/end, latency, HTTP status, error, fallback)."""
+    """Record one live provider call into the shared telemetry/metrics store.
+
+    ``ok``/``provider_id``/``pipeline``/``fallback_to`` are the request-facing
+    aliases used by chat, image, video and tool-call instrumentation; the older
+    ``success``/``provider``/``capability`` names remain supported.
+    """
     global _TELEMETRY_SEQ
     now = time.time()
     started = float(started_at) if started_at else now
     ended = float(ended_at) if ended_at else now
-    pid = normalize_provider_id(provider)
-    entry: dict[str, Any] = {
-        "id": 0,
-        "provider": pid,
-        "provider_raw": str(provider or ""),
-        "capability": str(capability or ""),
-        "model": str(model or ""),
-        "kind": str(kind or "primary"),
-        "success": bool(success),
-        "latency_ms": round(float(latency_ms or 0.0), 1),
-        "http_status": int(http_status) if http_status is not None else None,
-        "error": str(error)[:500] if error else None,
-        "fallback_target": normalize_provider_id(fallback_target) if fallback_target else None,
-        "fallback_from": normalize_provider_id(fallback_from) if fallback_from else None,
-        "started_at": started,
-        "ended_at": ended,
-        "timestamp": started,
-        "detail": str(detail)[:300] if detail else None,
-        "severity": status or _entry_severity(bool(success), http_status, error),
-    }
+    pid = normalize_provider_id(provider_id or provider)
+    call_ok = bool(ok) if ok is not None else bool(success)
+    resolved_fallback = fallback_to or fallback_target
+    resolved_pipeline = str(pipeline or capability or kind or "call")
+    latency = round(float(latency_ms or 0.0), 1)
+    err_text = str(error or "")[:500] or None
     with _TELEMETRY_LOCK:
+        metrics = _update_metrics_locked(
+            pid,
+            ok=call_ok,
+            latency_ms=latency,
+            http_status=http_status,
+            error=err_text,
+            pipeline=resolved_pipeline,
+            fallback_to=resolved_fallback,
+        )
+        severity = status or _entry_severity(
+            call_ok, http_status, err_text, latency,
+            int(metrics.get("consecutive_failures") or 0),
+        )
         _TELEMETRY_SEQ += 1
-        entry["id"] = _TELEMETRY_SEQ
+        entry: dict[str, Any] = {
+            "id": _TELEMETRY_SEQ,
+            "provider": pid,
+            "provider_id": pid,
+            "provider_raw": str(provider_id or provider or ""),
+            "capability": str(capability or resolved_pipeline),
+            "pipeline": resolved_pipeline,
+            "model": str(model or ""),
+            "kind": str(kind or "primary"),
+            "success": call_ok,
+            "latency_ms": latency,
+            "http_status": int(http_status) if http_status is not None else None,
+            "error": err_text,
+            "fallback_target": normalize_provider_id(resolved_fallback) if resolved_fallback else None,
+            "fallback_to": normalize_provider_id(resolved_fallback) if resolved_fallback else None,
+            "fallback_from": normalize_provider_id(fallback_from) if fallback_from else None,
+            "started_at": started,
+            "ended_at": ended,
+            "timestamp": started,
+            "detail": str(detail)[:300] if detail else None,
+            "severity": severity,
+        }
         _TELEMETRY.append(entry)
     return entry["id"]
 
@@ -127,6 +299,7 @@ def mark_last_failure_fallback(provider: str, target: str) -> None:
         for entry in reversed(_TELEMETRY):
             if entry.get("provider") == pid and not entry.get("success") and not entry.get("fallback_target"):
                 entry["fallback_target"] = tid
+                entry["fallback_to"] = tid
                 return
 
 
@@ -138,50 +311,75 @@ def record_provider_ping(
     message: str = "",
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Record a health ping in the SAME store as live provider calls.
+
+    Pings increment ``total_calls``, success/failure counters and avg latency,
+    and append a ``kind='ping'`` entry to the rolling routing log returned by
+    ``GET /api/dev/telemetry``.
+    """
+    global _TELEMETRY_SEQ
     pid = normalize_provider_id(provider)
-    rec = {
-        "provider": pid,
-        "ok": bool(ok),
-        "latency_ms": round(float(latency_ms or 0.0), 1),
-        "http_status": int(http_status) if http_status is not None else None,
-        "message": str(message or "")[:400],
-        "timestamp": time.time(),
-        "extra": extra or {},
-    }
+    ping_ok = bool(ok)
+    ping_latency = round(float(latency_ms or 0.0), 1)
+    reason = str(message or "")[:500]
+    extra = extra or {}
+    pipeline = str(extra.get("capability") or extra.get("pipeline") or "health")
+    now = time.time()
     with _TELEMETRY_LOCK:
-        _PROVIDER_PINGS[pid] = rec
-        # Also record a live entry in the rolling telemetry / routing log so
-        # every ping increments the provider's reqs (total_calls) counter and
-        # appears in GET /api/dev/telemetry.
-        tel_entry = {
-            "id": 0,
+        metrics = _update_metrics_locked(
+            pid,
+            ok=ping_ok,
+            latency_ms=ping_latency,
+            http_status=http_status,
+            error=reason if not ping_ok else None,
+            pipeline=pipeline,
+        )
+        severity = _entry_severity(
+            ping_ok, http_status, reason if not ping_ok else None,
+            ping_latency, int(metrics.get("consecutive_failures") or 0),
+        )
+        rec = {
             "provider": pid,
-            "provider_raw": str(provider or ""),
-            "capability": str((extra or {}).get("capability", "health")),
-            "model": str((extra or {}).get("model", "")),
-            "kind": str((extra or {}).get("kind", "ping")),
-            "success": bool(ok),
-            "latency_ms": round(float(latency_ms or 0.0), 1),
+            "provider_id": pid,
+            "ok": ping_ok,
+            "latency_ms": ping_latency,
             "http_status": int(http_status) if http_status is not None else None,
-            "error": str(message or "")[:500] if not ok else None,
-            "fallback_target": None,
-            "fallback_from": None,
-            "started_at": time.time(),
-            "ended_at": time.time(),
-            "timestamp": time.time(),
-            "detail": str(message or "")[:300] if not ok else None,
-            "severity": "ok"
-            if ok
-            else (
-                "failing"
-                if http_status in (401, 403, 429) or (http_status or 0) >= 500
-                else "warning"
-            ),
+            "message": reason[:400],
+            "error": reason[:400] if not ping_ok else None,
+            "severity": severity,
+            "status": severity,
+            "last_status": metrics.get("last_status"),
+            "last_error": metrics.get("last_error"),
+            "failure_started_at": metrics.get("failure_started_at"),
+            "consecutive_failures": metrics.get("consecutive_failures"),
+            "timestamp": now,
+            "extra": dict(extra),
         }
-        global _TELEMETRY_SEQ
+        _PROVIDER_PINGS[pid] = rec
         _TELEMETRY_SEQ += 1
-        tel_entry["id"] = _TELEMETRY_SEQ
-        _TELEMETRY.append(tel_entry)
+        entry: dict[str, Any] = {
+            "id": _TELEMETRY_SEQ,
+            "provider": pid,
+            "provider_id": pid,
+            "provider_raw": str(provider or ""),
+            "capability": pipeline,
+            "pipeline": pipeline,
+            "model": str(extra.get("model") or ""),
+            "kind": str(extra.get("kind") or "ping"),
+            "success": ping_ok,
+            "latency_ms": ping_latency,
+            "http_status": int(http_status) if http_status is not None else None,
+            "error": reason[:500] if not ping_ok else None,
+            "fallback_target": None,
+            "fallback_to": None,
+            "fallback_from": None,
+            "started_at": now,
+            "ended_at": now,
+            "timestamp": now,
+            "detail": reason[:300] if not ping_ok else None,
+            "severity": severity,
+        }
+        _TELEMETRY.append(entry)
     return rec
 
 
@@ -207,6 +405,7 @@ def clear_provider_telemetry() -> None:
     with _TELEMETRY_LOCK:
         _TELEMETRY.clear()
         _PROVIDER_PINGS.clear()
+        _PROVIDER_METRICS.clear()
         _TELEMETRY_SEQ = 0
 
 
@@ -608,15 +807,18 @@ class ProviderManager:
 
             result = provider.execute(**kwargs)
             provider.record(result)
-            self._log(provider, result.success, result.latency_ms, result.error)
+            next_provider = provider_list[i + 1] if i + 1 < len(provider_list) else None
+            self._log(
+                provider, result.success, result.latency_ms, result.error,
+                fallback_to=(next_provider.name if (next_provider and next_provider.health != "down") else None),
+            )
 
             if result.success:
                 return result
 
             last_result = result
             # Notify of fallback when another provider remains
-            if i + 1 < len(provider_list):
-                next_provider = provider_list[i + 1]
+            if next_provider is not None:
                 if next_provider.health != "down":
                     try:
                         mark_last_failure_fallback(provider.name, next_provider.name)
@@ -654,11 +856,14 @@ class ProviderManager:
         return [
             {
                 "capability": e.capability,
-                "provider": e.provider_name,
+                "pipeline": e.capability,
+                "provider": normalize_provider_id(e.provider_name),
+                "provider_raw": e.provider_name,
                 "success": e.success,
                 "latency_ms": round(e.latency_ms, 1),
                 "error": e.error,
                 "timestamp": e.timestamp,
+                "kind": "primary",
             }
             for e in self.routing_log[-limit:]
         ]
@@ -700,7 +905,7 @@ class ProviderManager:
     # ── internals ─────────────────────────────────────────────
 
     def _log(self, provider: BaseProvider, success: bool, latency_ms: float,
-             error: str | None = None) -> None:
+             error: str | None = None, fallback_to: str | None = None) -> None:
         entry = RoutingLogEntry(
             capability=provider.capability.value if provider.capability else "",
             provider_name=provider.name,
@@ -714,13 +919,17 @@ class ProviderManager:
             self.routing_log = self.routing_log[-self._max_log_entries:]
         try:
             record_provider_call(
+                provider_id=provider.name,
                 provider=provider.name,
                 capability=(provider.capability.value if provider.capability else ""),
                 model="",
+                ok=success,
                 success=success,
                 latency_ms=latency_ms,
                 http_status=None,
                 error=error,
+                fallback_to=fallback_to,
+                pipeline=(provider.capability.value if provider.capability else "generation"),
                 kind="primary",
                 started_at=entry.timestamp,
                 ended_at=time.time(),
@@ -793,16 +1002,54 @@ def _env_has_any(vars_list: list[str]) -> bool:
     return any(str(os.getenv(v) or "").strip() for v in vars_list)
 
 
+def _hydrate_provider_entry(entry: dict[str, Any], metrics: dict[str, dict[str, Any]],
+                            pings: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Attach canonical id, shared metrics and status color to one card."""
+    pid = normalize_provider_id(entry.get("id") or entry.get("name") or "")
+    entry["id"] = pid
+    metric = dict(metrics.get(pid) or _blank_metrics(pid))
+    ping = dict(pings.get(pid) or {})
+    entry["metrics"] = metric
+    entry["total_calls"] = metric.get("total_calls", 0)
+    entry["success_calls"] = metric.get("success_calls", 0)
+    entry["failed_calls"] = metric.get("failed_calls", 0)
+    entry["total_requests"] = metric.get("total_calls", 0)
+    entry["avg_latency_ms"] = metric.get("avg_latency_ms", 0.0)
+    entry["latency_ms"] = ping.get("latency_ms", metric.get("avg_latency_ms", 0.0))
+    entry["last_status"] = metric.get("last_status")
+    entry["last_error"] = metric.get("last_error")
+    entry["failure_started_at"] = metric.get("failure_started_at")
+    entry["consecutive_failures"] = metric.get("consecutive_failures", 0)
+    entry["fallback_to"] = metric.get("fallback_to")
+    entry["ping"] = ping
+    # Pings and real calls both write the same metrics record, so the derived
+    # severity already reflects the newest event. A stale ping must never keep
+    # a card red after a newer, successful chat/tool call has cleared it.
+    severity = _severity_from_metrics(metric)
+    if severity == "unknown" and ping.get("severity"):
+        severity = ping["severity"]
+    entry["severity"] = severity
+    entry["health"] = (
+        "healthy" if severity == "ok" else
+        "degraded" if severity == "warning" else
+        "down" if severity == "failing" else
+        "unknown"
+    )
+    return entry
+
+
 def get_configured_providers() -> list[dict[str, Any]]:
     """Return every configured provider as its own card entry.
 
     Scans os.environ (which load_dotenv() already populated from .env at
     import time) and builds one entry per known provider whose key(s) are
     present, plus auto-discovered entries for any additional *API_KEY /
-    *TOKEN / *URI variables not already covered.
+    *TOKEN / *URI variables not already covered.  Every entry carries a
+    canonical ``id`` plus live metrics from the shared store.
     """
     entries: list[dict[str, Any]] = []
     seen_names: set[str] = set()
+    seen_ids: set[str] = set()
     covered_env: set[str] = set()
 
     for name, role, priority, env_vars in KNOWN_PROVIDERS:
@@ -810,10 +1057,13 @@ def get_configured_providers() -> list[dict[str, Any]]:
         if not _env_has_any(env_vars):
             continue
         key = name.lower()
-        if key in seen_names:
+        pid = normalize_provider_id(name)
+        if key in seen_names or pid in seen_ids:
             continue
         seen_names.add(key)
+        seen_ids.add(pid)
         entries.append({
+            "id": pid,
             "name": name,
             "capability": role,
             "priority": priority,
@@ -842,10 +1092,13 @@ def get_configured_providers() -> list[dict[str, Any]]:
                 break
         parts = [p for p in base.split("_") if p]
         disp = " ".join(p.capitalize() for p in parts)
-        if disp.lower() in seen_names:
+        pid = normalize_provider_id(disp)
+        if disp.lower() in seen_names or pid in seen_ids:
             continue
         seen_names.add(disp.lower())
+        seen_ids.add(pid)
         entries.append({
+            "id": pid,
             "name": disp,
             "capability": "AI",
             "priority": "Primary",
@@ -859,4 +1112,11 @@ def get_configured_providers() -> list[dict[str, Any]]:
     # Sort so Primary first, then Fallback, then Auxiliary.
     pri_order = {"Primary": 0, "Fallback": 1, "Auxiliary": 2}
     entries.sort(key=lambda e: (pri_order.get(e["priority"], 9), e["name"].lower()))
-    return entries
+    metrics = get_provider_metrics()
+    pings = get_provider_pings()
+    return [_hydrate_provider_entry(e, metrics, pings) for e in entries]
+
+
+def get_provider_statuses() -> list[dict[str, Any]]:
+    """Alias used by the Developer Mode API: cards with live metrics applied."""
+    return get_configured_providers()
