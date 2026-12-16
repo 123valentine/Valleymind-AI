@@ -10499,16 +10499,17 @@ function _vmFlushPendingStreamMedia(pending, finalText, displayText, hostWrapper
     }
   });
   // After media has been flushed into the active turn bubble, strip it if it
-  // is still empty (no text, no media, no attachments).
+  // is still empty (no prose text, no media, no attachments). Measure prose
+  // excluding the collapsed steps/thinking header ("Researched • ...").
   if (hostWrapper && _activeTurnBubble === hostWrapper) {
     try {
         var _bub = hostWrapper.querySelector(".bubble");
         var _bubText = String(_bub && _bub.textContent || "").trim();
+        var _proseText = _bubText.replace(/Researched \u2022 .* sources? ?>/i, "").replace(/^Researched .*$/i, "").trim();
         var _hasMedia = !!_bub && !!_bub.querySelector("img, video, audio, canvas, .vm-final-media-card, .vm-media-result-frame, .vm-chat-media-card");
         var _hasAttachRow = !!hostWrapper.querySelector(".vm-chat-attach-row");
-        if (!_bubText && !_hasMedia && !_hasAttachRow) {
+        if (!_proseText && !_hasMedia && !_hasAttachRow) {
             hostWrapper.remove();
-            _activeTurnBubble = null;
         }
     } catch (e) {}
   }
@@ -11025,6 +11026,21 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
             try {
                 VMAutoCopyReady(bubble, textWithoutMedia);
             } catch (e) {}
+        }
+
+        // Fix: skip toolbar/disclaimer on empty ghost bubbles — an assistant
+        // bubble with no prose text and no media/card attachment is removed
+        // instead of being left behind with a toolbar and disclaimer.
+        if (type === "ai") {
+            var _bubText = String(bubble.textContent || "").trim();
+            var _proseText = _bubText.replace(/Researched \u2022 .* sources? ?>/i, "").replace(/^Researched .*$/i, "").trim();
+            var _hasMedia = !!bubble.querySelector("img, video, audio, canvas, .vm-final-media-card, .vm-media-result-frame, .vm-chat-media-card");
+            var _hasAttachRow = !!wrapper.querySelector(".vm-chat-attach-row");
+            if (!_proseText && !_hasMedia && !_hasAttachRow) {
+                try { wrapper.remove(); } catch (e) {}
+                if (_activeTurnBubble === wrapper) _activeTurnBubble = null;
+                return;
+            }
         }
 
         if (type === "user") {
@@ -12152,16 +12168,19 @@ function VMFinalizeStreamedAssistant(wrapper, text) {
     if (wrapper.dataset) wrapper.dataset.vmFinalized = "1";
 
     // Strip empty ghost bubbles: if the bubble has no non-whitespace text and
-    // no media/card attachment (img, video, audio, canvas, .vm-final-media-card,
-    // .vm-media-result-frame), remove the wrapper so no blank bubble with a
-    // toolbar/disclaimer is left behind. Media may still be flushed into this
-    // wrapper afterward via _activeTurnBubble, so only strip when nothing is
-    // present at all and no media is known to be pending.
+    // no media/card attachment, remove the wrapper so no blank bubble with a
+    // toolbar/disclaimer is left behind. Measure actual reply prose excluding
+    // the collapsed steps/thinking header ("Researched • ..." / reasoning
+    // details) — those are UI chrome, not reply prose. Media may still be
+    // flushed into this wrapper afterward via _activeTurnBubble, so only strip
+    // when nothing is present at all and no media is known to be pending.
     if (!wrapper.dataset.vmPendingMedia) {
         var _bubText = String(bubble.textContent || "").trim();
+        // Exclude the collapsed steps/thinking header from "real prose" check.
+        var _proseText = _bubText.replace(/Researched \u2022 .* sources? ?>/i, "").replace(/^Researched .*$/i, "").trim();
         var _hasMedia = !!bubble.querySelector("img, video, audio, canvas, .vm-final-media-card, .vm-media-result-frame, .vm-chat-media-card");
         var _hasAttachRow = !!wrapper.querySelector(".vm-chat-attach-row");
-        if (!_bubText && !_hasMedia && !_hasAttachRow) {
+        if (!_proseText && !_hasMedia && !_hasAttachRow) {
             try { wrapper.remove(); } catch (e) {}
             if (_activeTurnBubble === wrapper) _activeTurnBubble = null;
             return null;
@@ -18179,10 +18198,6 @@ window.send = async function () {
     // Reset pending assistant response tracking for this new stream
     _vmPendingAssistantText = "";
     _vmStreamDone = false;
-    // Reset the single active assistant bubble reference for this turn.
-    // Every bubble created/reused during this turn must be stored here so
-    // media cards and completion handlers reuse it instead of appending new ones.
-    _activeTurnBubble = null;
 
     // Show stop icon on send button while a request is pending.
     var sendBtn = document.getElementById("sendBtn");
@@ -20495,6 +20510,10 @@ window.send = async function () {
         try { _isSending = false; } catch (e) {}
         try { window._vmActiveVideoXhr = null; } catch (e) {}
         try { window._vmSendAbortController = null; } catch (e) {}
+        // Always release the turn's active bubble reference so the next turn
+        // starts fresh. The bubble stays alive through media flush during this
+        // turn; it is cleared here only when send() fully finishes.
+        try { _activeTurnBubble = null; } catch (e) {}
         // Always release the "Finishing attachment upload..." wait state so the
         // Send button can never stay locked after an early return or error.
         try {
