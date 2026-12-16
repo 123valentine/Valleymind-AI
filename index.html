@@ -12150,6 +12150,10 @@ function _vmFindFrameByTs(frames, ts) {
 }
 function VMFinalizeStreamedAssistant(wrapper, text) {
     if (!wrapper) return null;
+    // _turnFinalized: once this wrapper has received its single final reply for
+    // the turn, never render another paragraph into it (prevents a streamed
+    // draft + a greeting/follow-up reply from landing in the same bubble).
+    if (wrapper.dataset && wrapper.dataset._turnFinalized === "1") return null;
     var bubble = wrapper.querySelector ? wrapper.querySelector(".bubble") : null;
     if (!bubble) {
         bubble = document.createElement("div");
@@ -12194,6 +12198,7 @@ function VMFinalizeStreamedAssistant(wrapper, text) {
     while (bubble.firstChild) bubble.removeChild(bubble.firstChild);
     bubble.appendChild(span);
     if (wrapper.dataset) wrapper.dataset.vmFinalized = "1";
+    if (wrapper.dataset) wrapper.dataset._turnFinalized = "1";
 
     // Strip empty ghost bubbles: if the bubble has no non-whitespace text and
     // no media/card attachment, remove the wrapper so no blank bubble with a
