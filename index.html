@@ -4078,6 +4078,18 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
               </button>
             </div>
 
+            <!-- INLINE DICTATION BAR (two rows): shown while voice input is active.
+                 Top row streams recognized words into #msgInput in real time.
+                 Bottom row: cancel (✕), live waveform, stop (■), stop & send (↑). -->
+            <div id="vmDictationBar" style="display:none;margin-top:8px;border:1px solid rgba(0,212,255,0.25);border-radius:12px;background:#0b1220;padding:10px 12px;font-family:'Inter',sans-serif;">
+              <div id="vmDictationTranscript" style="color:#e2e8f0;font-size:13px;min-height:20px;word-break:break-word;"></div>
+              <div style="display:flex;align-items:center;gap:8px;margin-top:6px;">
+                <button type="button" id="vmDictCancel" style="flex:0 0 auto;width:30px;height:30px;border-radius:50%;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);color:#f1f5f9;cursor:pointer;font-size:16px;display:flex;align-items:center;justify-content:center;">✕</button>
+                <div id="vmDictWaveform" style="flex:1;height:24px;background:#020617;border:1px solid rgba(255,255,255,0.08);border-radius:8px;display:flex;align-items:center;justify-content:center;color:#64748b;font-size:11px;">—</div>
+                <button type="button" id="vmDictStop" style="flex:0 0 auto;width:32px;height:32px;border-radius:50%;background:#ef4444;border:none;color:#fff;cursor:pointer;font-size:16px;display:flex;align-items:center;justify-content:center;">■</button>
+                <button type="button" id="vmDictSend" style="flex:0 0 auto;width:32px;height:32px;border-radius:50%;background:#00d4ff;border:none;color:#003642;cursor:pointer;font-weight:800;display:flex;align-items:center;justify-content:center;font-size:14px;">↑</button>
+              </div>
+            </div>
           </div><!-- /composerBtnRow -->
         </div><!-- /composer -->
       </div>
@@ -4883,6 +4895,17 @@ function closeDevDiagnostic() {
         if (id.indexOf("-diag-") >= 0) delete _devEcgCanvases[id];
     });
 }
+function isPausedPing(ping) {
+    // A provider is "paused" when it has no usable API key (backend returns
+    // ok: null) or when the ping message/reason indicates a paused/unfunded
+    // key state. Detect both ping.ok === null and ping.status === 'paused',
+    // plus paused reason messages sent by the backend.
+    if (!ping) return false;
+    if (ping.ok === null) return true;
+    if (String(ping.status || "").toLowerCase() === "paused") return true;
+    var msg = String(ping.message || ping.error || "");
+    return /No API key configured|^Paused|unfunded|No active OpenCode Zen key/i.test(msg);
+}
 function devHealthColor(severity, latencyMs) {
     var sev = (severity || "unknown").toLowerCase();
     if (sev === "paused") return "#64748b";
@@ -5046,7 +5069,7 @@ function renderProviderGrid(providers, telemetry, pings, cfScan) {
         var dispPct = devPct(severity, pct);
         var hasChecks = ping.timestamp || reqs > 0 || recent.length > 0;
         // Fix 2: paused / no-key providers render a neutral slate badge instead of red Failing.
-        var isPaused = ping && ping.ok === null;
+        var isPaused = isPausedPing(ping);
         var statusText = isPaused ? "Paused / No Key" :
                          !hasChecks ? "Probing…" :
                          severity === "failing" || severity === "down" ? "Failing" :
@@ -5362,7 +5385,7 @@ function buildDevDiagnosticHtml(name, provider, telemetry, ping, cfScan) {
     var severity = (provider && provider.severity) || pingObj.severity ||
                    (provider && provider.health) || "unknown";
     // Fix 2: paused / no-key providers render neutral slate instead of red Failing.
-    var isPaused = pingObj && pingObj.ok === null;
+    var isPaused = isPausedPing(pingObj);
     var diagColor = isPaused ? "#64748b" : devHealthColor(severity, avgLat || pingObj.latency_ms || 0);
 
     // Failure lifeline + incident pinpoint, seeded from live metrics fields.
@@ -5461,14 +5484,14 @@ function colorFromDiagnostic(name, provider, telemetry, ping) {
     var severity = (provider && provider.severity) || pingObj.severity ||
                    (provider && provider.health) || "unknown";
     // Fix 2: paused / no-key providers render neutral slate instead of red.
-    if (pingObj && pingObj.ok === null) return "#64748b";
+    if (isPausedPing(pingObj)) return "#64748b";
     return devHealthColor(severity, avgLat || pingObj.latency_ms || 0);
 }
 function severityFromDiagnostic(provider, ping, telemetry) {
     var pingObj = ping || {};
     var metrics = (provider && provider.metrics) || {};
     // Fix 2: paused / no-key providers are not "failing".
-    if (pingObj && pingObj.ok === null) return "paused";
+    if (isPausedPing(pingObj)) return "paused";
     return (provider && provider.severity) || pingObj.severity ||
            (provider && provider.health) || "unknown";
 }
@@ -12667,6 +12690,10 @@ async function submitSuggestion() {
 // voice; typed turns stay silent.
 var _recognition = null;
 var _listening = false;
+var _dictating = false;        // true while the inline dictation bar is active
+var _dictMediaRecorder = null; // Android WebView MediaRecorder fallback
+var _dictAudioChunks = [];     // recorded audio chunks for /api/transcribe fallback
+var _dictSendOnStop = false;   // whether to auto-send after stopping
 var _sttFinal = "";
 var _sttTimer = null;
 var _voiceTurn = false;
@@ -12754,6 +12781,87 @@ function setMicUI(active) {
     btn.title = active ? "Listeningâ€¦ tap to stop" : "Speak your message";
 }
 
+// Inline dictation bar helpers (two-row voice dictation UI).
+function showDictationBar() {
+    var bar = document.getElementById("vmDictationBar");
+    var tr = document.getElementById("vmDictationTranscript");
+    if (bar) bar.style.display = "";
+    if (tr) tr.textContent = "";
+    _dictating = true;
+    var cancel = document.getElementById("vmDictCancel");
+    var stop = document.getElementById("vmDictStop");
+    var snd = document.getElementById("vmDictSend");
+    if (cancel) cancel.onclick = function (e) { e.preventDefault(); _dictSendOnStop = false; stopDictation(true); };
+    if (stop) stop.onclick = function (e) { e.preventDefault(); _dictSendOnStop = false; stopDictation(false); };
+    if (snd) snd.onclick = function (e) { e.preventDefault(); _dictSendOnStop = true; stopDictation(false); };
+}
+function hideDictationBar() {
+    var bar = document.getElementById("vmDictationBar");
+    if (bar) bar.style.display = "none";
+    _dictating = false;
+}
+function stopDictation(clearText) {
+    hideDictationBar();
+    _userWantsMic = false;
+    _listening = false;
+    if (_dictMediaRecorder && _dictMediaRecorder.state !== "inactive") {
+        try { _dictMediaRecorder.stop(); } catch (e) {}
+    }
+    _dictMediaRecorder = null;
+    _dictAudioChunks = [];
+    if (_recognition) { try { _recognition.onend = null; _recognition.stop(); } catch (e) {} }
+    _recognition = null;
+    setMicUI(false);
+    vmWaveform.micStop();
+    try{window.vmWave&&vmWave.stop()}catch(e){}
+    if (clearText) {
+        var _di = document.getElementById("chatInput");
+        if (_di) { _di.value = ""; if (typeof autoGrowInput === "function") autoGrowInput(); }
+    }
+    _dictSendOnStop = false;
+    resetMicState();
+}
+function startDictationRecorder() {
+    _dictAudioChunks = [];
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+        if (!_dictating) { try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {} return; }
+        try { _dictMediaRecorder = new MediaRecorder(stream, { mimeType: "audio/webm" }); } catch (e) {
+            try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e2) {}
+            return;
+        }
+        _dictMediaRecorder.ondataavailable = function (ev) {
+            if (ev.data && ev.data.size) _dictAudioChunks.push(ev.data);
+        };
+        _dictMediaRecorder.onerror = function () { /* ignore */ };
+        _dictMediaRecorder.start(200);
+    }).catch(function () { /* mic not available; SpeechRecognition may still work */ });
+}
+async function tryTranscribeRecording() {
+    var input = document.getElementById("chatInput");
+    if (!_dictAudioChunks || !_dictAudioChunks.length) { resetMicState(); _dictSendOnStop = false; return; }
+    var blob = new Blob(_dictAudioChunks, { type: "audio/webm" });
+    _dictAudioChunks = [];
+    var fd = new FormData();
+    fd.append("file", blob, "recording.webm");
+    var text = "";
+    try {
+        var resp = await fetch("/api/transcribe", { method: "POST", body: fd, credentials: "include" });
+        var json = await resp.json().catch(function () { return {}; });
+        text = json && json.text ? String(json.text).trim() : "";
+    } catch (e) {}
+    if (input) {
+        input.value = text;
+        if (typeof autoGrowInput === "function") autoGrowInput();
+        input.scrollTop = input.scrollHeight;
+    }
+    if (_dictSendOnStop && text) {
+        try { window.send(); } catch (e) {}
+    }
+    _dictSendOnStop = false;
+    resetMicState();
+}
+
 function toggleVoice() {
     if (!speechRecognitionSupported()) {
         alert("Voice input isn't supported in this browser. Chrome, Edge, or Android Chrome work best.");
@@ -12776,6 +12884,9 @@ function toggleVoice() {
     _sttRestartCount = 0;
     _sttLastError = "";
     _userWantsMic = true;
+    _dictating = true;
+    showDictationBar();
+    startDictationRecorder();
     startListening();
 }
 
@@ -12839,6 +12950,17 @@ function startListening() {
         try { updateMicCounter(buf); } catch (e) {}
         // Raise wave level on every onresult (interim or final).
         try{window.vmWave&&vmWave.userPulse()}catch(e){}
+        // Stream live transcript into the composer while dictating.
+        if (_dictating) {
+            try {
+                var _di = document.getElementById("chatInput");
+                var _db = document.getElementById("vmDictationTranscript");
+                var _buf = ((_sttCommitted || "") + " " + (_sttInterim || "")).replace(/\s+/g, " ").trim();
+                if (_db) _db.textContent = _buf || "";
+                if (_di) _di.value = _buf;
+                if (_di && typeof autoGrowInput === "function") autoGrowInput();
+            } catch (e) {}
+        }
     };
     _recognition.onaudiostart = function () {
         if (session !== _sttSession) return;
@@ -12936,6 +13058,11 @@ function stopAndConvert() {
     _listening = false;
     if (_recognition) { try { _recognition.onend = null; _recognition.stop(); } catch (e) {} }
     _recognition = null;
+    hideDictationBar();
+    // Stop the MediaRecorder fallback capture (Android WebView).
+    if (_dictMediaRecorder && _dictMediaRecorder.state !== "inactive") {
+        try { _dictMediaRecorder.stop(); } catch (e) {}
+    }
     setMicUI(false);
     vmWaveform.micStop();
     try{window.vmWave&&vmWave.stop()}catch(e){}
@@ -12957,7 +13084,14 @@ function flushBufferToTextarea() {
     if (!buf) {
         _sttCommitted = "";
         _sttInterim = "";
-        resetMicState();
+        // Android WebView / PWA fallback: SpeechRecognition produced nothing,
+        // so transcribe the recorded audio via /api/transcribe (Groq Whisper).
+        if (_dictAudioChunks && _dictAudioChunks.length) {
+            tryTranscribeRecording();
+        } else {
+            resetMicState();
+            _dictSendOnStop = false;
+        }
         return;
     }
     // Append buffer after existing text with a single space.
@@ -12965,6 +13099,10 @@ function flushBufferToTextarea() {
     input.value = (existing ? existing : "") + sep + buf;
     if (typeof autoGrowInput === "function") autoGrowInput();
     input.scrollTop = input.scrollHeight;
+    if (_dictSendOnStop && String(input.value || "").trim()) {
+        try { window.send(); } catch (e) {}
+        _dictSendOnStop = false;
+    }
     try {
         input.setSelectionRange(input.value.length, input.value.length);
     } catch (e) {}
@@ -18111,8 +18249,8 @@ window.send = async function () {
     // Fix 1: synchronous _isSending guard — double-taps or Enter+click cannot
     // fire duplicate /chat/stream requests while a turn is already in flight.
     if (_isSending) return;
-    _isSending = true;
     if (isThinking) return;
+    _isSending = true;
     // Bug 2 fix: reset analysis tracker and video frames on every new send so
     // stale "Analyzed video • N steps" / frame thumbnails never leak across turns.
     try { if (window.VMAnalysisTracker) window.VMAnalysisTracker.reset(); } catch (e) {}
@@ -20504,6 +20642,27 @@ window.send = async function () {
     setThinkingState(false);
     clearImageUpload();
     focusChatInput();
+    } catch (err) {
+        // Surface any send error visibly in the chat instead of failing silently
+        // (especially on mobile where console errors are invisible).
+        try { _isSending = false; } catch (e) {}
+        try {
+            var _errInput = document.getElementById("chatInput");
+            var _errMsg = String(err && err.message ? err.message : err || "Send failed.");
+            var _msgs = document.getElementById("messages");
+            if (_msgs && _errMsg) {
+                var _ew = document.createElement("div");
+                _ew.className = "assistant-message";
+                var _eb = document.createElement("div");
+                _eb.className = "bubble";
+                _eb.textContent = _errMsg;
+                _ew.appendChild(_eb);
+                _msgs.appendChild(_ew);
+                _msgs.scrollTop = _msgs.scrollHeight;
+            }
+        } catch (e2) {}
+        // Restore composer text so the user doesn't lose their message.
+        try { _vmRestoreComposerText(); } catch (e) {}
     } finally {
         // Always clear send-in-flight lock / active video XHR so Stop/next send never deadlocks.
         try { window._vmSendInFlight = false; } catch (e) {}

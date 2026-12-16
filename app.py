@@ -6190,7 +6190,10 @@ def _ping_provider(name: str) -> dict:
                     ok = r.status == 200
                     return _done(ok, r.status, "" if ok else "unexpected status")
             except urllib.error.HTTPError as e:
-                return _done(False, e.code, e.read().decode("utf-8", "ignore")[:200])
+                body = e.read().decode("utf-8", "ignore")[:200]
+                if e.code == 401 and "InvalidApiKey" in body:
+                    return _done(None, None, "Paused — API key unfunded or invalid")
+                return _done(False, e.code, body)
             except Exception as exc:
                 return _done(False, 0, str(exc)[:200])
 
@@ -6264,16 +6267,15 @@ def _ping_provider(name: str) -> dict:
                 return _done(None, None, "No API key configured")
             try:
                 resp = requests.get(
-                    "https://v3-api.newscatcherapi.com/api/latest_headlines?countries=US&page_size=1",
+                    "https://v3-api.newscatcherapi.com/api/search?q=technology&page_size=1",
                     headers={"x-api-token": key},
                     timeout=5,
                 )
-                ok = resp.status_code == 200
-                if not ok:
+                if resp.status_code in (401, 403, 404):
                     # Fallback to v2 endpoint with x-api-key header
                     try:
                         resp2 = requests.get(
-                            "https://api.newscatcherapi.com/v2/latest_headlines?countries=US&page_size=1",
+                            "https://api.newscatcherapi.com/v2/search?q=technology&page_size=1",
                             headers={"x-api-key": key},
                             timeout=5,
                         )
@@ -6281,6 +6283,7 @@ def _ping_provider(name: str) -> dict:
                         return _done(ok, resp2.status_code, "" if ok else resp2.text[:200])
                     except Exception as exc2:
                         return _done(False, 0, str(exc2)[:200])
+                ok = resp.status_code == 200
                 return _done(ok, resp.status_code, "" if ok else resp.text[:200])
             except Exception as exc:
                 return _done(False, 0, str(exc)[:200])
@@ -6393,6 +6396,8 @@ def _ping_provider(name: str) -> dict:
                 return _done(None, None, "No API key configured")
             try:
                 resp = requests.get(base.rstrip("/") + "/models", headers={"Authorization": f"Bearer {key}"}, timeout=5)
+                if resp.status_code == 401 and "authentication_error" in (resp.text or ""):
+                    return _done(None, None, "Paused — No active OpenCode Zen key")
                 ok = resp.status_code == 200
                 return _done(ok, resp.status_code, "" if ok else resp.text[:200])
             except Exception as exc:
@@ -6447,6 +6452,36 @@ def dev_pings():
     if not _is_creator(_current_auth().get("email", "")):
         return jsonify({"status": "error", "message": "Not authorized"}), 403
     return jsonify({"status": "success", "pings": get_provider_pings()})
+
+
+@app.route("/api/transcribe", methods=["POST"])
+def api_transcribe():
+    """Transcribe an uploaded audio blob via Groq Whisper (whisper-large-v3-turbo)."""
+    user_id, error = _require_login()
+    if error:
+        return jsonify({"status": "error", "message": "Authentication required"}), 401
+    try:
+        file = request.files.get("file") or request.files.get("audio")
+        if not file or not file.filename:
+            return jsonify({"ok": False, "error": "No audio file provided"}), 400
+        key = str(getattr(get_config(), "groq_api_key", "") or os.getenv("GROQ_API_KEY", "") or "").strip()
+        if not key:
+            return jsonify({"ok": False, "error": "Groq API key not configured"}), 500
+        audio_data = file.read()
+        files = {"file": (file.filename, audio_data, file.content_type or "audio/webm")}
+        data = {"model": "whisper-large-v3-turbo"}
+        resp = requests.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {key}"},
+            data=data,
+            files=files,
+            timeout=60,
+        )
+        if resp.status_code == 200:
+            return jsonify({"ok": True, "text": (resp.json() or {}).get("text", "")})
+        return jsonify({"ok": False, "error": "Transcription failed: " + str(resp.status_code)}), 502
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)[:500]}), 500
 
 
 def _vision_auto_question(chat_id: str) -> str:
