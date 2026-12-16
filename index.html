@@ -4822,7 +4822,7 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
     <div style="margin-top:16px;">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
         <p style="color:#94a3b8;font-size:10px;text-transform:uppercase;letter-spacing:0.15em;font-family:'Space Grotesk',sans-serif;margin:0;">Routing Log</p>
-        <button onclick="refreshDevMode()" style="background:rgba(14,165,233,0.12);border:1px solid rgba(14,165,233,0.25);border-radius:6px;color:#38bdf8;font-size:10px;cursor:pointer;padding:4px 10px;font-family:'Inter',sans-serif;">Refresh</button>
+        <button onclick="devRefreshRoutingLog()" id="devBtnRefreshLog" style="background:rgba(14,165,233,0.12);border:1px solid rgba(14,165,233,0.25);border-radius:6px;color:#38bdf8;font-size:10px;cursor:pointer;padding:4px 10px;font-family:'Inter',sans-serif;">Refresh</button>
       </div>
       <div id="devRoutingLog" style="background:rgba(0,0,0,0.4);border-radius:8px;padding:10px;max-height:300px;overflow-y:auto;font-family:'Courier New',monospace;font-size:10px;line-height:1.5;color:#64748b;"></div>
     </div>
@@ -4840,6 +4840,8 @@ var _devEcgScanStart = performance.now();
 var _devAutoRefresh = null;
 var _devCfScan = null;
 var _devSyncMs = 2500;
+var _devSelectedProviderId = null;
+var _devHealthChecked = false;
 
 function openDeveloperMode() {
     if (typeof _vmIsCreator === "undefined" || !_vmIsCreator) {
@@ -4860,6 +4862,11 @@ function openDeveloperMode() {
             .then(function (d) { if (d && d.status === "success") _devCfScan = d; })
             .catch(function () {});
     }
+    // Fix 3a: auto-trigger a full health check once when providers are still "Probing…".
+    if (!_devHealthChecked) {
+        _devHealthChecked = true;
+        setTimeout(function () { try { runAllHealthChecks(); } catch (_) {} }, 0);
+    }
 }
 function closeDeveloperMode() {
     document.getElementById("devModeOverlay").style.display = "none";
@@ -4871,6 +4878,7 @@ function closeDeveloperMode() {
 function closeDevDiagnostic() {
     var p = document.getElementById("devDiagnosticPanel");
     if (p) p.style.display = "none";
+    _devSelectedProviderId = null;
     Object.keys(_devEcgCanvases).forEach(function (id) {
         if (id.indexOf("-diag-") >= 0) delete _devEcgCanvases[id];
     });
@@ -4947,6 +4955,18 @@ function devTime(ts) {
     var d = new Date(ts);
     return isNaN(d.getTime()) ? "—" : d.toLocaleString();
 }
+// Fix 3c: Routing Log Refresh button — "Refreshing…" while syncing, then
+// "Synced" for 1s before returning to "Refresh".
+async function devRefreshRoutingLog() {
+    var btn = document.getElementById("devBtnRefreshLog");
+    if (btn) { btn.disabled = true; btn.textContent = "Refreshing…"; }
+    try { await refreshDevMode(); } catch (_) {}
+    if (btn) { btn.disabled = false; btn.textContent = "Synced"; }
+    setTimeout(function () {
+        if (btn) { btn.textContent = "Refresh"; }
+    }, 1000);
+}
+
 async function refreshDevMode() {
     // A fetch started before close must not restart the ECG after the overlay
     // has been dismissed.
@@ -4973,6 +4993,8 @@ async function refreshDevMode() {
     } catch (_) {}
     renderProviderGrid(providers, telemetry, pings, _devCfScan);
     renderDevLog(telemetry.slice(-60));
+    // Fix 3b: live-re-render an open Diagnostics modal for the selected provider.
+    refreshDevDiagnostic(providers, telemetry, pings, _devCfScan);
     _devEcgRunning = true;
     if (!_devEcgRaf) _devEcgRaf = requestAnimationFrame(devEcgTick);
 }
@@ -5278,6 +5300,7 @@ function openDevDiagnostic(name, provider, telemetry, ping, cfScan) {
     var title = document.getElementById("devDiagTitle");
     var content = document.getElementById("devDiagContent");
     if (!panel || !content) return;
+    _devSelectedProviderId = normalizeId(name);
     title.textContent = esc(name) + " • Diagnostics";
 
     var pingObj = ping || {};
@@ -5285,6 +5308,37 @@ function openDevDiagnostic(name, provider, telemetry, ping, cfScan) {
     var recent = (telemetry || []).slice(-12);
     // Source of truth is the shared backend metrics store, not just the last
     // few log lines: calls, pings, cards and diagnostics stay in lockstep.
+    var html = buildDevDiagnosticHtml(name, provider, telemetry, ping, cfScan);
+    content.innerHTML = html;
+    panel.style.display = "block";
+    // Register the diagnostic ECG canvas for animation and force real colors
+    // with !important so nothing can override them to grey.
+    if (!_devEcgCanvases) _devEcgCanvases = {};
+    var diagEcgId = "dev-ecg-diag-" + normalizeId(name);
+    var diagColor = colorFromDiagnostic(name, provider, telemetry, ping);
+    var diagSeverity = severityFromDiagnostic(provider, ping, telemetry).toLowerCase();
+    _devEcgCanvases[diagEcgId] = {
+        color: diagColor, severity: diagSeverity, okPct: devPct(diagSeverity, pctFromDiagnostic(provider, telemetry)),
+        name: name, reqs: reqsFromDiagnostic(provider, telemetry),
+        boostUntil: _devEcgBoostUntil[normalizeId(name)] || 0,
+    };
+    try {
+        var _diagDot = document.getElementById("dev-diag-dot");
+        if (_diagDot) {
+            _diagDot.style.setProperty("background-color", diagColor, "important");
+            _diagDot.style.setProperty("box-shadow", "0 0 10px " + diagColor, "important");
+        }
+    } catch (_) {}
+    // Scroll panel into view area
+    setTimeout(function () { panel.scrollIntoView({ behavior: "smooth", block: "center" }); }, 50);
+}
+
+// Build the diagnostic panel HTML for a provider. Shared by openDevDiagnostic
+// (first open) and refreshDevDiagnostic (live re-render while the panel is open).
+function buildDevDiagnosticHtml(name, provider, telemetry, ping, cfScan) {
+    var pingObj = ping || {};
+    var metrics = (provider && provider.metrics) || {};
+    var recent = (telemetry || []).slice(-12);
     var total = Number(provider && provider.total_calls || metrics.total_calls || recent.length || 0);
     var successCalls = Number(provider && provider.success_calls || metrics.success_calls || 0);
     var pct = total ? Math.round((successCalls / total) * 100) : 0;
@@ -5350,8 +5404,7 @@ function openDevDiagnostic(name, provider, telemetry, ping, cfScan) {
 
     // Full-width live ECG monitor
     var diagEcgId = "dev-ecg-diag-" + normalizeId(name);
-    var lifelinePanel =
-        '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">' +
+    return '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">' +
         '<span id="dev-diag-dot" style="width:9px;height:9px;border-radius:50%;background:' + color + ';box-shadow:0 0 10px ' + color + ';"></span>' +
         '<span style="color:#94a3b8;font-size:9.5px;text-transform:uppercase;letter-spacing:.15em;">Live Health &amp; Capacity</span>' +
         '</div>' +
@@ -5379,28 +5432,74 @@ function openDevDiagnostic(name, provider, telemetry, ping, cfScan) {
         '<div style="margin-top:12px;display:flex;gap:8px;">' +
         '<button onclick="pingProvider(\'' + escJs(name) + '\')" style="flex:1;background:rgba(14,165,233,0.12);border:1px solid rgba(14,165,233,0.25);border-radius:8px;color:#38bdf8;font-size:10px;cursor:pointer;padding:6px 10px;font-family:\'Inter\',sans-serif;">Ping Now</button>' +
         '</div>';
+}
 
-    content.innerHTML = lifelinePanel;
-    panel.style.display = "block";
-    // Register the diagnostic ECG canvas for animation and force real colors
-    // with !important so nothing can override them to grey.
+// Small derived-value helpers so the live re-render can recompute the same
+// values used when first opening the diagnostic.
+function colorFromDiagnostic(name, provider, telemetry, ping) {
+    var pingObj = ping || {};
+    var metrics = (provider && provider.metrics) || {};
+    var avgLat = Number(provider && provider.avg_latency_ms || metrics.avg_latency_ms ||
+                         pingObj.latency_ms || 0);
+    var severity = (provider && provider.severity) || pingObj.severity ||
+                   (provider && provider.health) || "unknown";
+    return devHealthColor(severity, avgLat || pingObj.latency_ms || 0);
+}
+function severityFromDiagnostic(provider, ping, telemetry) {
+    var pingObj = ping || {};
+    var metrics = (provider && provider.metrics) || {};
+    return (provider && provider.severity) || pingObj.severity ||
+           (provider && provider.health) || "unknown";
+}
+function pctFromDiagnostic(provider, telemetry) {
+    var metrics = (provider && provider.metrics) || {};
+    var recent = (telemetry || []).slice(-12);
+    var total = Number(provider && provider.total_calls || metrics.total_calls || recent.length || 0);
+    var successCalls = Number(provider && provider.success_calls || metrics.success_calls || 0);
+    return total ? Math.round((successCalls / total) * 100) : 0;
+}
+function reqsFromDiagnostic(provider, telemetry) {
+    var metrics = (provider && provider.metrics) || {};
+    var recent = (telemetry || []).slice(-12);
+    return Number(provider && provider.total_calls || metrics.total_calls || recent.length || 0);
+}
+
+// Live re-render of an open Diagnostics modal for the selected provider, keyed
+// to _devSelectedProviderId. Called from refreshDevMode / pingProvider so the
+// Success rate, Avg latency, Requests, Failures began, Consecutive failures,
+// Last status, Reason and Fallback caught by fields stay live.
+function refreshDevDiagnostic(providers, telemetry, pings, cfScan) {
+    if (!_devSelectedProviderId) return;
+    var panel = document.getElementById("devDiagnosticPanel");
+    var content = document.getElementById("devDiagContent");
+    if (!panel || !content || panel.style.display !== "block") return;
+    var pid = _devSelectedProviderId;
+    var provider = null;
+    for (var i = 0; i < (providers || []).length; i++) {
+        var p = providers[i];
+        if (normalizeId(p.id || p.name) === pid) { provider = p; break; }
+    }
+    var ping = pings[pid] || (provider && provider.ping) || {};
+    var name = (provider && provider.name) || pid;
+    content.innerHTML = buildDevDiagnosticHtml(name, provider, telemetry, ping, cfScan);
+    // Re-register the ECG canvas (same id keeps the animation alive).
     if (!_devEcgCanvases) _devEcgCanvases = {};
-    var diagColor = color;
-    var diagSeverity = String(severity).toLowerCase();
+    var diagEcgId = "dev-ecg-diag-" + pid;
     _devEcgCanvases[diagEcgId] = {
-        color: diagColor, severity: diagSeverity, okPct: devPct(diagSeverity, pct),
-        name: name, reqs: total,
-        boostUntil: _devEcgBoostUntil[normalizeId(name)] || 0,
+        color: colorFromDiagnostic(name, provider, telemetry, ping),
+        severity: severityFromDiagnostic(provider, ping, telemetry).toLowerCase(),
+        okPct: devPct(severityFromDiagnostic(provider, ping, telemetry), pctFromDiagnostic(provider, telemetry)),
+        name: name, reqs: reqsFromDiagnostic(provider, telemetry),
+        boostUntil: _devEcgBoostUntil[pid] || 0,
     };
     try {
         var _diagDot = document.getElementById("dev-diag-dot");
         if (_diagDot) {
-            _diagDot.style.setProperty("background-color", diagColor, "important");
-            _diagDot.style.setProperty("box-shadow", "0 0 10px " + diagColor, "important");
+            var dc = colorFromDiagnostic(name, provider, telemetry, ping);
+            _diagDot.style.setProperty("background-color", dc, "important");
+            _diagDot.style.setProperty("box-shadow", "0 0 10px " + dc, "important");
         }
     } catch (_) {}
-    // Scroll panel into view area
-    setTimeout(function () { panel.scrollIntoView({ behavior: "smooth", block: "center" }); }, 50);
 }
 var _vmCameraCapturedDataUrl = null;
 
@@ -18972,13 +19071,25 @@ window.send = async function () {
             if (_sendAborted) break;
         }
     try {
+        // Fix 2: on the first turn of a new thread while the empty-state
+        // welcome greeting is visible, capture it so the model receives it as
+        // the initial assistant message in context.
+        var _vmWelcomeGreeting = "";
+        try {
+            var _vmWelcomeEl = document.getElementById("welcome");
+            if (_vmWelcomeEl && _vmWelcomeEl.style.display !== "none") {
+                var _vmGreetingLine = document.getElementById("vmGreetingLine");
+                if (_vmGreetingLine) _vmWelcomeGreeting = String(_vmGreetingLine.textContent || "").trim();
+            }
+        } catch (e) {}
         var body = {
             message: text || "(image attached)",
             display_message: _vmDisplayMessage || "",
             attachments: _vmStructuredAttachments,
             context: _vmChoiceContext,
             confirm_generation: _vmConfirmGeneration,
-            persona: currentPersona
+            persona: currentPersona,
+            welcome_greeting: _vmWelcomeGreeting,
         };
         if (currentChatId) body.chat_id = currentChatId;
         // Bug 1 fix: per-send dedup id (server drops a re-sent logical turn).

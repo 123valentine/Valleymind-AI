@@ -2612,6 +2612,7 @@ def chat():
         if not message and attachments:
             message = "Please analyze the attached media."
         context = str(data.get("context") or "").strip()
+        welcome_greeting = str(data.get("welcome_greeting") or "").strip()
         confirm_generation = bool(data.get("confirm_generation"))
         attached_video_for_intent = has_video_edit_attachment(message)
         attached_kinds = {str(a.get("type") or "") for a in attachments if isinstance(a, dict)}
@@ -2723,7 +2724,8 @@ def chat():
                 )
             return _dispatch_chat_json(
                 user_id, message, chat_id, image_data, persona=persona,
-                activity_session=activity_session, dedup_id=dedup_id, route=decision, **_request_meta,
+                activity_session=activity_session, dedup_id=dedup_id, route=decision,
+                welcome_greeting=welcome_greeting, **_request_meta,
             )
 
         finally:
@@ -3584,7 +3586,7 @@ def _dispatch_image_stream(user_id, message, chat_id, image_data, activity_sessi
     )
 
 
-def _dispatch_chat_json(user_id, message, chat_id, image_data, persona="marcus", activity_session=None, display_message=None, attachments=None, dedup_id="", route=None):
+def _dispatch_chat_json(user_id, message, chat_id, image_data, persona="marcus", activity_session=None, display_message=None, attachments=None, dedup_id="", route=None, welcome_greeting=None):
     """TEXT → non-streaming JSON, in the selected persona's voice."""
     marcus = load_persona_brain(user_id, persona)
     if not marcus:
@@ -3597,6 +3599,7 @@ def _dispatch_chat_json(user_id, message, chat_id, image_data, persona="marcus",
         message, chat_id=chat_id, image_data=image_data,
         display_message=display_message, attachments=attachments,
         dedup_id=dedup_id, route=route,
+        welcome_greeting=welcome_greeting,
     )
     meta = getattr(marcus, "last_response_meta", {}) or {}
     voice = (
@@ -3722,7 +3725,7 @@ def _tag_sse_frames(payload, request_id="", turn_id="", attempt_id=""):
     return "".join(frame + "\n\n" for frame in frames)
 
 
-def _dispatch_chat_stream(user_id, message, chat_id, image_data, persona="marcus", activity_session=None, request_id="", turn_id="", attempt_id="", display_message=None, attachments=None, dedup_id="", route=None):
+def _dispatch_chat_stream(user_id, message, chat_id, image_data, persona="marcus", activity_session=None, request_id="", turn_id="", attempt_id="", display_message=None, attachments=None, dedup_id="", route=None, welcome_greeting=None):
     """TEXT → SSE stream, in the selected persona's voice."""
     marcus = load_persona_brain(user_id, persona)
     if not marcus:
@@ -3776,6 +3779,7 @@ def _dispatch_chat_stream(user_id, message, chat_id, image_data, persona="marcus
                     message, chat_id=resolved_chat_id, image_data=image_data,
                     display_message=display_message, attachments=attachments,
                     dedup_id=dedup_id, route=route,
+                    welcome_greeting=welcome_greeting,
                 ):
                     if token is None:
                         continue
@@ -4373,6 +4377,7 @@ def chat_stream():
         if not message and attachments:
             message = "Please analyze the attached media."
         context = str(data.get("context") or "").strip()
+        welcome_greeting = str(data.get("welcome_greeting") or "").strip()
         confirm_generation = bool(data.get("confirm_generation"))
         attached_video_for_intent = has_video_edit_attachment(message)
         attached_kinds = {str(a.get("type") or "") for a in attachments if isinstance(a, dict)}
@@ -4498,7 +4503,8 @@ def chat_stream():
             )
         return _dispatch_chat_stream(
             user_id, message, chat_id, image_data, persona=persona,
-            activity_session=activity_session, **_turn_ids, dedup_id=dedup_id, route=decision, **_request_meta,
+            activity_session=activity_session, **_turn_ids, dedup_id=dedup_id, route=decision,
+            welcome_greeting=welcome_greeting, **_request_meta,
         )
 
     except Exception as e:
@@ -5841,7 +5847,9 @@ def _cf_request(path: str, timeout: int = 5):
     if not token:
         return 401, {"success": False, "errors": [{"message": "CLOUDFLARE_API_TOKEN not configured"}]}
     url = "https://api.cloudflare.com/client/v4" + path
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    _headers = dict(_PROBE_HEADERS)
+    _headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=_headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, json.loads(r.read().decode("utf-8"))
@@ -5961,9 +5969,10 @@ def dev_cloudflare_scan():
                 "temperature": 0.2,
             }
             body = json.dumps(payload).encode()
-            req = urllib.request.Request(url, data=body, headers={
-                "Authorization": f"Bearer {token}", "Content-Type": "application/json",
-            })
+            _headers = dict(_PROBE_HEADERS)
+            _headers["Authorization"] = f"Bearer {token}"
+            _headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(url, data=body, headers=_headers)
             t0 = time.time()
             try:
                 with urllib.request.urlopen(req, timeout=30) as r:
@@ -6016,6 +6025,13 @@ def dev_telemetry():
 
 
 # ── Provider health ping (creator-only) ──────────────────────────────────
+# Cloudflare (and other providers) return 403/1010 to bare urllib probes, so
+# every health-probe Request carries a browser-like User-Agent + Accept.
+_PROBE_HEADERS: dict[str, str] = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ValleyMind-AI/1.0",
+    "Accept": "application/json",
+}
+
 _PING_CACHE: dict[str, tuple[float, dict]] = {}
 _PING_CACHE_TTL = 45.0  # seconds
 
@@ -6073,9 +6089,10 @@ def _ping_provider(name: str) -> dict:
             url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/ai/run/{model}"
             payload = {"prompt": "health check", "max_tokens": 1}
             body = json.dumps(payload).encode()
-            req = urllib.request.Request(url, data=body, headers={
-                "Authorization": f"Bearer {tok}", "Content-Type": "application/json",
-            })
+            _headers = dict(_PROBE_HEADERS)
+            _headers["Authorization"] = f"Bearer {tok}"
+            _headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(url, data=body, headers=_headers)
             try:
                 with urllib.request.urlopen(req, timeout=5) as r:
                     ok = r.status == 200
@@ -6099,7 +6116,9 @@ def _ping_provider(name: str) -> dict:
             if not key:
                 return _done(False, 401, "no NVIDIA_API_KEY")
             url = (cfg.nvidia_base_url or "https://integrate.api.nvidia.com/v1").rstrip("/") + "/models"
-            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
+            _headers = dict(_PROBE_HEADERS)
+            _headers["Authorization"] = f"Bearer {key}"
+            req = urllib.request.Request(url, headers=_headers)
             with urllib.request.urlopen(req, timeout=4.5) as r:
                 ok = r.status == 200
                 return _done(ok, r.status, "" if ok else "unexpected status")
@@ -6126,7 +6145,9 @@ def _ping_provider(name: str) -> dict:
             if not key:
                 return _done(False, 401, "no GROQ_API_KEY")
             url = (cfg.groq_base_url or "https://api.groq.com").rstrip("/") + "/openai/v1/models"
-            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
+            _headers = dict(_PROBE_HEADERS)
+            _headers["Authorization"] = f"Bearer {key}"
+            req = urllib.request.Request(url, headers=_headers)
             with urllib.request.urlopen(req, timeout=5) as r:
                 ok = r.status == 200
                 return _done(ok, r.status, "" if ok else "unexpected status")
@@ -6137,7 +6158,9 @@ def _ping_provider(name: str) -> dict:
             if not key:
                 return _done(False, 401, "no OPENROUTER_API_KEY")
             url = (cfg.openrouter_base_url or "https://openrouter.ai/api/v1").rstrip("/") + "/models"
-            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
+            _headers = dict(_PROBE_HEADERS)
+            _headers["Authorization"] = f"Bearer {key}"
+            req = urllib.request.Request(url, headers=_headers)
             with urllib.request.urlopen(req, timeout=5) as r:
                 ok = r.status == 200
                 return _done(ok, r.status, "" if ok else "unexpected status")
@@ -6148,7 +6171,7 @@ def _ping_provider(name: str) -> dict:
             if not key:
                 return _done(False, 401, "no GEMINI_API_KEY")
             url = (cfg.gemini_base_url or "https://generativelanguage.googleapis.com/v1beta") + "/models?key=" + key
-            req = urllib.request.Request(url)
+            req = urllib.request.Request(url, headers=dict(_PROBE_HEADERS))
             with urllib.request.urlopen(req, timeout=4.5) as r:
                 ok = r.status == 200
                 return _done(ok, r.status, "" if ok else "unexpected status")
@@ -6160,7 +6183,9 @@ def _ping_provider(name: str) -> dict:
                 return _done(False, 401, "no ALIBABA_MODEL_STUDIO_API_KEY")
             try:
                 url = "https://dashscope.aliyuncs.com/api/v1/models"
-                req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
+                _headers = dict(_PROBE_HEADERS)
+                _headers["Authorization"] = f"Bearer {key}"
+                req = urllib.request.Request(url, headers=_headers)
                 with urllib.request.urlopen(req, timeout=4.5) as r:
                     ok = r.status == 200
                     return _done(ok, r.status, "" if ok else "unexpected status")
@@ -6177,7 +6202,7 @@ def _ping_provider(name: str) -> dict:
             try:
                 req = urllib.request.Request(
                     "https://huggingface.co/api/whoami",
-                    headers={"Authorization": f"Bearer {key}"},
+                    headers={**dict(_PROBE_HEADERS), "Authorization": f"Bearer {key}"},
                 )
                 with urllib.request.urlopen(req, timeout=5) as r:
                     ok = r.status == 200
@@ -6190,7 +6215,7 @@ def _ping_provider(name: str) -> dict:
         # ── Pollinations (IMAGE_PROVIDER_FREE) ──
         if pid == "pollinations":
             url = "https://image.pollinations.ai/pixel"
-            req = urllib.request.Request(url)
+            req = urllib.request.Request(url, headers=dict(_PROBE_HEADERS))
             try:
                 with urllib.request.urlopen(req, timeout=5) as r:
                     ok = r.status in (200, 204)
@@ -7267,13 +7292,57 @@ def api_link_analyze():
         duration = ""
         thumbnail = ""
         try:
-            if re.search(r"youtube\.com|youtu\.be", final_url, re.I):
-                oembed_url = "https://www.youtube.com/oembed?url=" + quote(final_url, safe="") + "&format=json"
+            # ---- YouTube video ID extraction (all URL forms) ----
+            # Supports: youtube.com/shorts/<id>, youtu.be/<id>,
+            # youtube.com/watch?v=<id>, m.youtube.com/watch?v=<id>,
+            # youtube.com/embed/<id>, youtube.com/live/<id>
+            def _yt_video_id(u: str) -> str | None:
+                patterns = [
+                    r"(?:youtube\.com\/shorts\/)([A-Za-z0-9_-]{11})",
+                    r"(?:youtu\.be\/)([A-Za-z0-9_-]{11})",
+                    r"(?:youtube\.com\/watch\?.*v=)([A-Za-z0-9_-]{11})",
+                    r"(?:m\.youtube\.com\/watch\?.*v=)([A-Za-z0-9_-]{11})",
+                    r"(?:youtube\.com\/embed\/)([A-Za-z0-9_-]{11})",
+                    r"(?:youtube\.com\/live\/)([A-Za-z0-9_-]{11})",
+                ]
+                for pat in patterns:
+                    m2 = re.search(pat, u, re.I)
+                    if m2:
+                        return m2.group(1)
+                return None
+
+            yt_id = _yt_video_id(final_url)
+            if re.search(r"youtube\.com|youtu\.be", final_url, re.I) and yt_id:
+                # Normalize every YouTube URL form to a canonical watch URL so
+                # oEmbed (which only understands watch/vembed URLs) resolves.
+                normalized_url = "https://www.youtube.com/watch?v=" + yt_id
+                oembed_url = "https://www.youtube.com/oembed?url=" + quote(normalized_url, safe="") + "&format=json"
+                ores = None
+                try:
+                    ores = _requests.get(oembed_url, headers=headers, timeout=10)
+                except Exception:
+                    ores = None
+                if ores is not None and ores.ok:
+                    oj = ores.json()
+                    title = oj.get("title", "") or ""
+                    author = oj.get("author_name", "") or ""
+                    thumbnail = oj.get("thumbnail_url", "") or ""
+                else:
+                    # Fallback to noembed.com when YouTube oEmbed is unavailable.
+                    try:
+                        nores = _requests.get(
+                            "https://noembed.com/embed?url=" + quote(normalized_url, safe=""),
+                            headers=headers, timeout=10,
+                        )
+                        if nores.ok:
+                            nj = nores.json()
+                            title = nj.get("title", "") or title
+                            author = nj.get("author_name", "") or author
+                            thumbnail = nj.get("thumbnail_url", "") or thumbnail
+                    except Exception:
+                        pass
             elif re.search(r"vimeo\.com", final_url, re.I):
                 oembed_url = "https://vimeo.com/api/oembed.json?url=" + quote(final_url, safe="")
-            else:
-                oembed_url = ""
-            if oembed_url:
                 ores = _requests.get(oembed_url, headers=headers, timeout=10)
                 if ores.ok:
                     oj = ores.json()
@@ -7296,26 +7365,30 @@ def api_link_analyze():
                     thumbnail = og.get("content", "") if og else ""
             except Exception:
                 pass
-        # Transcript / captions (YouTube)
+        # Transcript / captions (YouTube) — missing captions are "warn", not a
+        # failure, so Shorts (which rarely have captions) still return ok: true.
         transcript = ""
         has_transcript = False
         try:
-            m = re.search(r"(?:v=|youtu\.be/|embed/)([A-Za-z0-9_-]{6,})", final_url)
-            if m:
-                vid = m.group(1)
-                tt_url = "https://www.youtube.com/api/timedtext?v=" + vid + "&lang=en&fmt=json3"
-                try:
-                    tres = _requests.get(tt_url, headers=headers, timeout=10)
-                    if tres.ok:
-                        tdata = tres.json()
-                        parts = []
-                        for ev in (tdata.get("events") or []):
-                            for seg in (ev.get("segs") or []):
-                                parts.append(seg.get("utf8", ""))
-                        transcript = " ".join(parts).strip()
-                        has_transcript = bool(transcript)
-                except Exception:
-                    pass
+            if re.search(r"youtube\.com|youtu\.be", final_url, re.I):
+                vid = _yt_video_id(final_url)
+                if not vid:
+                    m = re.search(r"(?:v=|youtu\.be/|embed/)([A-Za-z0-9_-]{11})", final_url)
+                    vid = m.group(1) if m else None
+                if vid:
+                    tt_url = "https://www.youtube.com/api/timedtext?v=" + vid + "&lang=en&fmt=json3"
+                    try:
+                        tres = _requests.get(tt_url, headers=headers, timeout=10)
+                        if tres.ok:
+                            tdata = tres.json()
+                            parts = []
+                            for ev in (tdata.get("events") or []):
+                                for seg in (ev.get("segs") or []):
+                                    parts.append(seg.get("utf8", ""))
+                            transcript = " ".join(parts).strip()
+                            has_transcript = bool(transcript)
+                    except Exception:
+                        pass
         except Exception:
             pass
         steps.append({"id": "link_fetch", "label": "Fetch transcript & preview", "status": "done" if has_transcript else "warn",

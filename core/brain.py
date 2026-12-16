@@ -4100,7 +4100,7 @@ class MarcusBrain:
             used += len(block)
         return "\n\n".join(blocks)
 
-    def _groq_messages(self, chat_id: str, user_message: str, image_data: str = "", live_context: str = "", expanded_query: str = "", mongo_history: list = None, global_memories: str = "", knowledge_data: str = "", recovered_context: str = "", search_note: str = "", conversational_opinion: bool = False, has_media: bool = False) -> list:
+    def _groq_messages(self, chat_id: str, user_message: str, image_data: str = "", live_context: str = "", expanded_query: str = "", mongo_history: list = None, global_memories: str = "", knowledge_data: str = "", recovered_context: str = "", search_note: str = "", conversational_opinion: bool = False, has_media: bool = False, welcome_greeting: str | None = None) -> list:
         try:
             self.memory.reload()
             long_term = self.memory.get_full_memory() or {}
@@ -4444,6 +4444,12 @@ class MarcusBrain:
         system_with_context = "\n".join(sections)
         messages = [{"role": "system", "content": system_with_context}]
 
+        # Fix 2: when the first turn of a new thread carries the empty-state
+        # welcome greeting, prepend it as the initial assistant message so the
+        # model continues the greeting naturally instead of repeating it.
+        if welcome_greeting:
+            messages.append({"role": "assistant", "content": welcome_greeting})
+
         if live_context and str(live_context).strip() and str(live_context).strip() != str(LIVE_DATA_UNAVAILABLE):
             # ── Token budget: trim live_context to stay under ~8K TPM ──
             # Groq free tier ≈ 8000 TPM input. Reserve ~3K for system prompt
@@ -4625,7 +4631,7 @@ class MarcusBrain:
             return ""
         return "\n".join(lines)
 
-    def _try_llm_first(self, chat_id: str, user_message: str, image_data: str = "", live_context: str = "", mongo_history: list = None, global_memories: str = "", knowledge_data: str = "", recovered_context: str = "", search_note: str = "", conversational_opinion: bool = False, has_media: bool = False) -> dict:
+    def _try_llm_first(self, chat_id: str, user_message: str, image_data: str = "", live_context: str = "", mongo_history: list = None, global_memories: str = "", knowledge_data: str = "", recovered_context: str = "", search_note: str = "", conversational_opinion: bool = False, has_media: bool = False, welcome_greeting: str | None = None) -> dict:
         try:
             messages = self._groq_messages(
                 chat_id, user_message, image_data, live_context=live_context,
@@ -4633,6 +4639,7 @@ class MarcusBrain:
                 knowledge_data=knowledge_data, recovered_context=recovered_context,
                 search_note=search_note, conversational_opinion=conversational_opinion,
                 has_media=has_media,
+                welcome_greeting=welcome_greeting,
             )
             response, meta = _call_llm_cluster(messages, max_tokens=CHAT_MAX_COMPLETION_TOKENS)
             if _is_reasoning_transient_failure(response):
@@ -4784,13 +4791,14 @@ class MarcusBrain:
             "meta": meta,
         }
 
-    def _think(self, chat_id: str, user_message: str, image_data: str = "", live_context: str = "", mongo_history: list = None, global_memories: str = "", knowledge_data: str = "", recovered_context: str = "", search_note: str = "", conversational_opinion: bool = False, has_media: bool = False) -> dict:
+    def _think(self, chat_id: str, user_message: str, image_data: str = "", live_context: str = "", mongo_history: list = None, global_memories: str = "", knowledge_data: str = "", recovered_context: str = "", search_note: str = "", conversational_opinion: bool = False, has_media: bool = False, welcome_greeting: str | None = None) -> dict:
         llm_envelope = self._try_llm_first(
             chat_id, user_message, image_data, live_context=live_context,
             mongo_history=mongo_history, global_memories=global_memories,
             knowledge_data=knowledge_data, recovered_context=recovered_context,
             search_note=search_note, conversational_opinion=conversational_opinion,
             has_media=has_media,
+            welcome_greeting=welcome_greeting,
         )
         if llm_envelope:
             return llm_envelope
@@ -4986,7 +4994,7 @@ class MarcusBrain:
         reply = video_edit_clarification_message(message)
         return self._record_direct_reply(cid, reply, timestamp, "video_edit_clarification", "ask")
 
-    def respond(self, message: str, chat_id: str = "", image_data: str = "", mongo_history: list = None, persist_image_data: bool = True, dedup_id: str = "", route=None, display_message: str | None = None, attachments: list = None) -> str:
+    def respond(self, message: str, chat_id: str = "", image_data: str = "", mongo_history: list = None, persist_image_data: bool = True, dedup_id: str = "", route=None, display_message: str | None = None, attachments: list = None, welcome_greeting: str | None = None) -> str:
         try:
             self.memory.reload()
             # Initialize activity event tracking for non-streaming responses.
@@ -5278,6 +5286,7 @@ class MarcusBrain:
                 knowledge_data=knowledge_data, recovered_context=recovered_context,
                 search_note=search_note, conversational_opinion=conversational_opinion,
                 has_media=has_media,
+                welcome_greeting=welcome_greeting,
             )
             self.last_response_meta = envelope.get("meta") or self._metadata(False, True, "local")
             self.last_response_meta["sources"] = list(getattr(self, "_pending_sources", []) or [])
@@ -5333,7 +5342,7 @@ class MarcusBrain:
                 pass
             return FALLBACK_RESPONSE
 
-    def stream_respond(self, message: str, chat_id: str = "", image_data: str = "", mongo_history: list = None, persist_image_data: bool = True, dedup_id: str = "", capability: str = "text", activity_session=None, route=None, display_message: str | None = None, attachments: list = None, has_media: bool = False, has_link: bool = False):
+    def stream_respond(self, message: str, chat_id: str = "", image_data: str = "", mongo_history: list = None, persist_image_data: bool = True, dedup_id: str = "", capability: str = "text", activity_session=None, route=None, display_message: str | None = None, attachments: list = None, has_media: bool = False, has_link: bool = False, welcome_greeting: str | None = None):
         try:
             self.memory.reload()
             message = (message or "").strip()
@@ -5794,6 +5803,7 @@ class MarcusBrain:
                         knowledge_data=knowledge_data, recovered_context=recovered_context,
                         search_note=search_note, conversational_opinion=conversational_opinion,
                         has_media=has_media,
+                        welcome_greeting=welcome_greeting,
                     )
                 except Exception as _msg_build_exc:
                     traceback.print_exc()
