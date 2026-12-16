@@ -10474,6 +10474,9 @@ function renderStreamVideoResultCard(media, displayText, hostWrapper) {
 /* Flush queued SSE media once the whole reply is known. A rich marker wins:
    rendering both would show the same generated asset twice. */
 function _vmFlushPendingStreamMedia(pending, finalText, displayText, hostWrapper) {
+  // Reuse the single active turn bubble so media cards render inside it
+  // instead of appending a duplicate assistant bubble.
+  if (!hostWrapper && _activeTurnBubble) hostWrapper = _activeTurnBubble;
   (pending || []).forEach(function (media) {
     if (!media || !media.url) return;
     if (_vmHasRichMediaCard(finalText, media.url)) {
@@ -10481,7 +10484,7 @@ function _vmFlushPendingStreamMedia(pending, finalText, displayText, hostWrapper
       return;
     }
     if (media.kind === "image") {
-      renderImageResultCard(media.url, displayText || "", media.revisedPrompt || "");
+      renderImageResultCard(media.url, displayText || "", media.revisedPrompt || "", false, null, hostWrapper);
       if (typeof window.vmNotify === "function") {
         window.vmNotify("Your image is ready", String(displayText || "").slice(0, 110),
           { url: media.url, type: "image" });
@@ -10495,6 +10498,20 @@ function _vmFlushPendingStreamMedia(pending, finalText, displayText, hostWrapper
       renderStreamVideoResultCard(media, displayText, hostWrapper);
     }
   });
+  // After media has been flushed into the active turn bubble, strip it if it
+  // is still empty (no text, no media, no attachments).
+  if (hostWrapper && _activeTurnBubble === hostWrapper) {
+    try {
+        var _bub = hostWrapper.querySelector(".bubble");
+        var _bubText = String(_bub && _bub.textContent || "").trim();
+        var _hasMedia = !!_bub && !!_bub.querySelector("img, video, audio, canvas, .vm-final-media-card, .vm-media-result-frame, .vm-chat-media-card");
+        var _hasAttachRow = !!hostWrapper.querySelector(".vm-chat-attach-row");
+        if (!_bubText && !_hasMedia && !_hasAttachRow) {
+            hostWrapper.remove();
+            _activeTurnBubble = null;
+        }
+    } catch (e) {}
+  }
 }
 
 function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, sourceMetadata, files, attachments) {
@@ -12020,6 +12037,9 @@ function VMEnsureLiveAssistantBubble(thinkingEl, regenCtx, turnId) {
         wrapper.dataset.vmStreamAssistant = "true";
         if (wantedTurn) wrapper.dataset.vmTurnId = wantedTurn;
     }
+    // Track this as the single active assistant bubble for the current turn so
+    // media cards and completion handlers reuse it instead of appending new ones.
+    _activeTurnBubble = wrapper;
     var bubble = wrapper.querySelector(".bubble");
     if (!bubble) {
         bubble = document.createElement("div");
@@ -12130,6 +12150,23 @@ function VMFinalizeStreamedAssistant(wrapper, text) {
     bubble.textContent = "";
     bubble.appendChild(span);
     if (wrapper.dataset) wrapper.dataset.vmFinalized = "1";
+
+    // Strip empty ghost bubbles: if the bubble has no non-whitespace text and
+    // no media/card attachment (img, video, audio, canvas, .vm-final-media-card,
+    // .vm-media-result-frame), remove the wrapper so no blank bubble with a
+    // toolbar/disclaimer is left behind. Media may still be flushed into this
+    // wrapper afterward via _activeTurnBubble, so only strip when nothing is
+    // present at all and no media is known to be pending.
+    if (!wrapper.dataset.vmPendingMedia) {
+        var _bubText = String(bubble.textContent || "").trim();
+        var _hasMedia = !!bubble.querySelector("img, video, audio, canvas, .vm-final-media-card, .vm-media-result-frame, .vm-chat-media-card");
+        var _hasAttachRow = !!wrapper.querySelector(".vm-chat-attach-row");
+        if (!_bubText && !_hasMedia && !_hasAttachRow) {
+            try { wrapper.remove(); } catch (e) {}
+            if (_activeTurnBubble === wrapper) _activeTurnBubble = null;
+            return null;
+        }
+    }
     return { wrapper: wrapper, bubble: bubble, span: span };
 }
 
@@ -12630,6 +12667,7 @@ var _sttInterim = "";        // current interim: latest non-final transcript onl
 var _sendAbortController = null; // AbortController for in-flight chat request
 var _sendAborted = false; // set when user cancels
 var _isSending = false; // synchronous guard: prevents duplicate /chat/stream from double-taps / Enter+click
+var _activeTurnBubble = null; // single active assistant bubble for the current user turn
 var _sendOriginalText = ""; // text to restore on cancel
 var _vmPendingAssistantText = ""; // assistant response text being streamed, persisted on navigate-away
 var _vmStreamDone = false; // whether the current stream has completed (backend has saved it)
@@ -16707,10 +16745,111 @@ function vmMountMediaSlotVortex(mediaType, onMounted) {
     return { wrapper: wrapper, slot: slot };
 }
 
-function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant, onRendered) {
-    // Render immediately so the finished image appears without an artificial gap.
-    // (The vortex/skeleton handles the "in progress" state while generating.)
-    if (!instant) removeImageGenSkeleton();
+function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant, onRendered, hostWrapper) {
+    // Reuse the active turn bubble when a host wrapper is provided, so the
+    // image card renders inside the existing assistant reply instead of
+    // appending a duplicate bubble.
+    var reuseWrapper = hostWrapper || null;
+    if (reuseWrapper) {
+        removeImageGenSkeleton();
+        var _bubble = reuseWrapper.querySelector(".bubble");
+        if (!_bubble) {
+            _bubble = document.createElement("div");
+            _bubble.className = "bubble";
+            reuseWrapper.insertBefore(_bubble, reuseWrapper.firstChild);
+        }
+        var card = document.createElement("div");
+        card.className = "vm-media-result-frame vm-final-media-card";
+        if (imageUrl) card.dataset.vmImageUrl = String(imageUrl).trim();
+        var imgWrap = document.createElement("div");
+        imgWrap.className = "card-image-wrap";
+        imgWrap.style.cssText = "width:100%;height:100%;position:relative;";
+        var img = document.createElement("img");
+        img.className = "card-image";
+        img.src = imageUrl;
+        img.alt = "Generated image";
+        img.loading = "lazy";
+        img.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;border-radius:18px;margin:0;";
+        img.onclick = function () { openImageViewer(imageUrl); };
+        img.onerror = function () { this.style.display = "none"; };
+        imgWrap.appendChild(img);
+        card.appendChild(imgWrap);
+        var btnRow = document.createElement("div");
+        btnRow.className = "vm-media-card-actions vm-media-overlay-actions";
+        var dlBtn = document.createElement("button");
+        dlBtn.type = "button";
+        dlBtn.className = "btn-download vm-icon-download vm-media-action-btn vm-download-btn";
+        dlBtn.setAttribute("data-download-url", imageUrl);
+        dlBtn.setAttribute("data-download-name", "valleymind_image.png");
+        dlBtn.setAttribute("title", "Download");
+        dlBtn.setAttribute("aria-label", "Download");
+        dlBtn.innerHTML = VMDownloadIconSvg();
+        dlBtn.onclick = function (e) { e.stopPropagation(); };
+        btnRow.appendChild(dlBtn);
+        var editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "btn-regenerate vm-media-action-btn vm-regenerate-btn";
+        editBtn.setAttribute("title", "Regenerate");
+        editBtn.setAttribute("aria-label", "Regenerate");
+        editBtn.innerHTML = typeof window.VMRegenerateIconSvg === "function"
+            ? window.VMRegenerateIconSvg()
+            : '<svg class="vm-regenerate-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 11-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';
+        editBtn.onclick = function () {
+            vmMountMediaSlotVortex("image", function () {
+                try { window.send({message: prompt || "", displayMessage: prompt || ""}); } catch (e) {}
+            });
+        };
+        btnRow.appendChild(editBtn);
+        card.appendChild(btnRow);
+        var editArea = document.createElement("div");
+        editArea.className = "card-edit-area";
+        editArea.style.display = "none";
+        editArea.style.cssText = "margin-top:10px;padding:10px;border-radius:12px;background:rgba(15,23,42,0.6);border:1px solid rgba(255,255,255,0.06);";
+        var editInput = document.createElement("textarea");
+        editInput.className = "edit-prompt-input";
+        editInput.rows = 2;
+        editInput.value = prompt || "";
+        editArea.appendChild(editInput);
+        var editActions = document.createElement("div");
+        editActions.className = "edit-actions";
+        editActions.style.cssText = "margin-top:8px;display:flex;gap:8px;";
+        var genBtn = document.createElement("button");
+        genBtn.className = "btn-edit-gen";
+        genBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> Regenerate';
+        genBtn.onclick = function () {
+            var newPrompt = editInput.value.trim();
+            if (!newPrompt) return;
+            genBtn.disabled = true;
+            genBtn.textContent = "Generating...";
+            removeImageGenSkeleton();
+            _imgGenStartTime = Date.now();
+            showImageGenSkeleton();
+            var input = document.getElementById("chatInput");
+            if (input) { input.value = newPrompt; sendMessage(); }
+            reuseWrapper.remove();
+        };
+        editActions.appendChild(genBtn);
+        var cancelBtn = document.createElement("button");
+        cancelBtn.className = "btn-edit-cancel";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.onclick = function () {
+            card.classList.remove("editing");
+            editArea.style.display = "none";
+        };
+        editActions.appendChild(cancelBtn);
+        editArea.appendChild(editActions);
+        _bubble.appendChild(card);
+        reuseWrapper.appendChild(editArea);
+        var container = document.getElementById("messages");
+        if (container) container.scrollTop = container.scrollHeight;
+        if (typeof vmScrollToFinishedCard === "function") vmScrollToFinishedCard(reuseWrapper);
+        if (typeof lucide !== "undefined") lucide.createIcons();
+        if (typeof window.applyIconFallback === "function") window.applyIconFallback();
+        if (typeof onRendered === "function") {
+            try { onRendered(reuseWrapper, card); } catch (e) { console.warn("[IMAGE] onRendered failed", e); }
+        }
+        return reuseWrapper;
+    }
 
     // Compact live layout: an already-emptied vortex slot (or an empty media
     // wrapper) must never reserve 280px of blank space between the user bubble
@@ -16732,6 +16871,7 @@ function renderImageResultCard(imageUrl, prompt, revisedPrompt, instant, onRende
     } catch (e) {}
 
     // Dedup: streaming + session sync/reload can try to render the same image twice.
+    if (!instant) removeImageGenSkeleton();
     var _vmImgKey = String(imageUrl || "").trim();
     if (_vmImgKey) {
         var _vmImgNorm = _vmImgKey;
@@ -18039,6 +18179,10 @@ window.send = async function () {
     // Reset pending assistant response tracking for this new stream
     _vmPendingAssistantText = "";
     _vmStreamDone = false;
+    // Reset the single active assistant bubble reference for this turn.
+    // Every bubble created/reused during this turn must be stored here so
+    // media cards and completion handlers reuse it instead of appending new ones.
+    _activeTurnBubble = null;
 
     // Show stop icon on send button while a request is pending.
     var sendBtn = document.getElementById("sendBtn");
@@ -19178,7 +19322,8 @@ window.send = async function () {
                         if (_fbData.updated_title && currentChatId) {
                             try { upsertLocalSession({ chat_id: currentChatId, title: _fbData.updated_title }); renderSessionList(); } catch (e) {}
                         }
-                        var _fbWrapper = _vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : null;
+                        var _fbWrapper = _vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper
+                            : (_vmWrapperIsCurrent(bubbleEl) ? bubbleEl : _activeTurnBubble);
                         if (_fbWrapper) { VMFinalizeStreamedAssistant(_fbWrapper, _fbReply); }
                         else { addMessage(_fbReply, "ai"); }
                         var _fbMsgs = document.getElementById("messages");
@@ -19307,7 +19452,7 @@ window.send = async function () {
                     try {
                         var _emWrapper = _vmWrapperIsCurrent(bubbleEl)
                             ? bubbleEl
-                            : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : null);
+                            : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : _activeTurnBubble);
                         var _emText = String(evt.error || "").trim() || "I'm having trouble processing your request. Please try again.";
                         if (_emWrapper) {
                             VMFinalizeStreamedAssistant(_emWrapper, _emText);
@@ -20093,7 +20238,7 @@ window.send = async function () {
             try { removeThinkingIndicator(thinking); } catch (e) {}
             var _dnWrapper = _vmWrapperIsCurrent(bubbleEl)
                 ? bubbleEl
-                : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : null);
+                : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : _activeTurnBubble);
             try {
                 if (_dnWrapper) VMFinalizeStreamedAssistant(_dnWrapper, _dnErr);
                 else addMessage(_dnErr, "ai");
@@ -20145,7 +20290,7 @@ window.send = async function () {
                 if (_fdErr) {
                     var _fdWrapper = _vmWrapperIsCurrent(bubbleEl)
                         ? bubbleEl
-                        : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : null);
+                        : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : _activeTurnBubble);
                     try {
                         if (_fdWrapper) VMFinalizeStreamedAssistant(_fdWrapper, _fdErr);
                         else addMessage(_fdErr, "ai");
@@ -20178,7 +20323,7 @@ window.send = async function () {
             // a successful /chat fallback appended a SECOND assistant bubble.
             var _fbWrapper = _vmWrapperIsCurrent(bubbleEl)
                 ? bubbleEl
-                : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : null);
+                : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : _activeTurnBubble);
             if (_fbWrapper) {
                 VMFinalizeStreamedAssistant(_fbWrapper, reply);
             } else {
@@ -20255,7 +20400,7 @@ window.send = async function () {
             var _errMsg = streamError || fallbackErr.message || "Connection error. Please try again.";
             var _ebWrapper = _vmWrapperIsCurrent(bubbleEl)
                 ? bubbleEl
-                : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : null);
+                : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : _activeTurnBubble);
             if (_ebWrapper) {
                 VMFinalizeStreamedAssistant(_ebWrapper, _errMsg);
             } else {
@@ -20304,7 +20449,8 @@ window.send = async function () {
         try {
             var _vmVidReply = _vmVisionResults.videoDesc;
             var _vmVidWrapper = _vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper)
-                ? _regenCtx.wrapper : null;
+                ? _regenCtx.wrapper
+                : (_vmWrapperIsCurrent(bubbleEl) ? bubbleEl : _activeTurnBubble);
             if (_vmVidWrapper) {
                 VMFinalizeStreamedAssistant(_vmVidWrapper, _vmVidReply);
             } else {
@@ -21800,10 +21946,36 @@ function removeImageSkeleton() {
     }, 260);
 }
 
-function renderGeneratedImage(imageUrl, revisedPrompt, altText) {
+function renderGeneratedImage(imageUrl, revisedPrompt, altText, hostWrapper) {
     var container = document.getElementById("messages");
     var welcome = document.getElementById("welcome");
     if (welcome) welcome.style.display = "none";
+    // Reuse the active turn bubble when a host wrapper is provided.
+    if (hostWrapper && hostWrapper.parentNode === container) {
+        var _bubble = hostWrapper.querySelector(".bubble");
+        if (!_bubble) {
+            _bubble = document.createElement("div");
+            _bubble.className = "bubble";
+            hostWrapper.insertBefore(_bubble, hostWrapper.firstChild);
+        }
+        var imgWrap = document.createElement("div");
+        imgWrap.className = "vm-chat-media-card vm-media-result-frame vm-final-media-card";
+        if (imageUrl) imgWrap.dataset.vmImageUrl = String(imageUrl).trim();
+        imgWrap.title = "Tap to open image";
+        var img = document.createElement("img");
+        img.src = imageUrl;
+        img.alt = "Generated image";
+        img.loading = "lazy";
+        img.onclick = function(ev){ ev.stopPropagation(); if (typeof openImageViewer === 'function') openImageViewer(imageUrl); };
+        imgWrap.appendChild(img);
+        vmInjectMediaOverlayActions(imgWrap, imageUrl, "valleymind_image.png", revisedPrompt || "");
+        _bubble.textContent = "";
+        _bubble.appendChild(imgWrap);
+        container.scrollTop = container.scrollHeight;
+        if (typeof lucide !== "undefined") lucide.createIcons();
+        if (typeof window.applyIconFallback === "function") window.applyIconFallback();
+        return hostWrapper;
+    }
     // Idempotency guard: avoid stacking duplicate generated image cards.
     var _vmImgKey = String(imageUrl || "").trim();
     if (_vmImgKey) {
