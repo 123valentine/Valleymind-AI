@@ -12187,6 +12187,18 @@ function VMFinalizeStreamedAssistant(wrapper, text) {
         }
         finalHtml = out.join("\n");
     }
+    // Dedup: a corrected SSE reply event may carry the full reply while the
+    // streamed token buffer already rendered a greeting. If the text splits
+    // into two short greeting paragraphs both starting with "Hi " or "Hey ",
+    // keep only the first so a single turn never render
+    // "Hey Val! Good to see you...\n\nHey Valentine! 👋 Great to see you...".
+    var _greetingParts = String(finalHtml).trim().split(/\n\s*\n/);
+    if (_greetingParts.length === 2) {
+        var _greetingRe = /^(hi\b|hey\b|hello\b)/i;
+        if (_greetingRe.test(_greetingParts[0]) && _greetingRe.test(_greetingParts[1])) {
+            finalHtml = _greetingParts[0];
+        }
+    }
     var span = document.createElement("span");
     span.className = "vm-stream-text";
     span.innerHTML = finalHtml;
@@ -20060,6 +20072,9 @@ window.send = async function () {
                         statusIndicator = null;
                     }
                     var finalText = evt.reply || evt.response || fullReply;
+                    // A full corrected reply event replaces the streamed token
+                    // buffer — never concatenate it onto the already-streamed
+                    // text, which would produce a duplicate greeting paragraph.
                     if (finalText && String(finalText) !== fullReply) {
                         fullReply = String(finalText);
                         _vmPendingAssistantText = fullReply;
