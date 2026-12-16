@@ -12186,7 +12186,12 @@ function VMFinalizeStreamedAssistant(wrapper, text) {
     var span = document.createElement("span");
     span.className = "vm-stream-text";
     span.innerHTML = finalHtml;
-    bubble.textContent = "";
+    // Replace any interim streamed prose element already inside the bubble so
+    // the finalized markdown reply is the ONLY paragraph rendered — never a
+    // second reply paragraph underneath a streamed draft ("Hi there..." above
+    // "Hey Valentine! ..."). Clear direct text nodes and any prior stream-text
+    // span before appending the final span.
+    while (bubble.firstChild) bubble.removeChild(bubble.firstChild);
     bubble.appendChild(span);
     if (wrapper.dataset) wrapper.dataset.vmFinalized = "1";
 
@@ -22906,11 +22911,9 @@ function _vmLegacyActivityAllowed() {
   function render(){
     if(!overlay) return;
     titleEl.textContent = state.title || 'Analysis';
-    var doneCount = state.steps.filter(function(s){return s.status==='done'||s.status==='warn';}).length;
-    // Header count comes from the steps themselves so it always matches the
-    // pill ("Analyzed video • 3 steps") instead of showing "0 steps".
-    var totalSteps = state.steps.length;
-    subEl.textContent = state.done ? ('Completed • ' + totalSteps + ' step' + (totalSteps===1?'':'s')) : ('In progress • ' + doneCount + '/' + totalSteps + ' steps');
+    // Removed the redundant sub-header count ("In progress • 0/0 steps" /
+    // "Completed • X steps") that duplicated the unified steps list below.
+    // The drawer now shows only one Activity steps list.
     var html = '';
     state.steps.forEach(function(s){
       html += '<div class="vm-ad-step"><div class="vm-ad-ico">'+icon(s.status)+'</div><div style="min-width:0;flex:1">'

@@ -6172,9 +6172,14 @@ def _ping_provider(name: str) -> dict:
                 return _done(None, None, "No API key configured")
             url = (cfg.gemini_base_url or "https://generativelanguage.googleapis.com/v1beta") + "/models?key=" + key
             req = urllib.request.Request(url, headers=dict(_PROBE_HEADERS))
-            with urllib.request.urlopen(req, timeout=4.5) as r:
-                ok = r.status == 200
-                return _done(ok, r.status, "" if ok else "unexpected status")
+            try:
+                with urllib.request.urlopen(req, timeout=6) as r:
+                    ok = r.status == 200
+                    return _done(ok, r.status, "" if ok else "unexpected status")
+            except urllib.error.HTTPError as e:
+                return _done(False, e.code, str(e.code) + " " + e.read().decode("utf-8", "ignore")[:200])
+            except Exception as exc:
+                return _done(False, None, "Gemini probe failed: " + str(exc).split("\n")[0][:200])
 
         # ── Alibaba / Qwen Studio (ALIBABA_MODEL_STUDIO_API_KEY) ──
         if pid in ("qwen", "alibaba"):
@@ -6265,24 +6270,27 @@ def _ping_provider(name: str) -> dict:
             key = str(os.getenv("NEWSCATCHER_API_KEY", "")).strip()
             if not key:
                 return _done(None, None, "No API key configured")
+            base_headers = dict(_PROBE_HEADERS)
             try:
                 resp = requests.get(
-                    "https://v3-api.newscatcherapi.com/api/search?q=technology&page_size=1",
-                    headers={"x-api-token": key},
+                    "https://v3-api.newscatcherapi.com/api/latest_headlines?countries=US&lang=en&page_size=1",
+                    headers={**base_headers, "x-api-token": key},
                     timeout=5,
                 )
                 if resp.status_code in (401, 403, 404):
                     # Fallback to v2 endpoint with x-api-key header
                     try:
                         resp2 = requests.get(
-                            "https://api.newscatcherapi.com/v2/search?q=technology&page_size=1",
-                            headers={"x-api-key": key},
+                            "https://api.newscatcherapi.com/v2/latest_headlines?countries=US&lang=en&page_size=1",
+                            headers={**base_headers, "x-api-key": key},
                             timeout=5,
                         )
+                        if resp2.status_code in (401, 403, 404):
+                            return _done(None, None, "Paused — NewsCatcher key inactive or unsupported")
                         ok = resp2.status_code == 200
                         return _done(ok, resp2.status_code, "" if ok else resp2.text[:200])
                     except Exception as exc2:
-                        return _done(False, 0, str(exc2)[:200])
+                        return _done(None, None, "Paused — NewsCatcher key inactive or unsupported")
                 ok = resp.status_code == 200
                 return _done(ok, resp.status_code, "" if ok else resp.text[:200])
             except Exception as exc:
