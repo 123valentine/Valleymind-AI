@@ -6477,6 +6477,75 @@ _SILENCE_HALLUCINATIONS = (
     "uh", "hmm", "mm", "bye.", "thank you for watching.",
 )
 
+# v51: expanded canned-phrase blacklist. Whisper produces these on silence or
+# unintelligible mixed-language audio; they must never reach the composer.
+_HALLUCINATION_PHRASES = (
+    "thank you",
+    "thank you for watching",
+    "thanks for watching",
+    "please subscribe",
+    "i am a native of the us of america",
+    "i am a native of the u s of america",
+    "i am a native of the united states of america",
+    "subtitles by",
+    "amara.org",
+)
+
+
+def _log_snippet(value, limit=90):
+    """Compact, single-line log value (never includes keys or raw headers)."""
+    s = " ".join(str(value or "").split())
+    return (s[:limit] + "…") if len(s) > limit else (s or "-")
+
+
+def _normalize_for_hallucination_check(text):
+    """Lowercase, strip leading filler ('Hey.', 'Hi.', 'Oh.') and punctuation."""
+    s = " ".join(str(text or "").split()).lower()
+    for _ in range(4):
+        m = re.match(r"^(?:hey|hi|oh|um|uh)\b[\s,.!?;:-]*", s)
+        if not m:
+            break
+        s = s[m.end():].strip()
+    s = re.sub(r"[^\w\s]", " ", s, flags=re.UNICODE)
+    return " ".join(s.split())
+
+
+def _is_hallucinated(text, meta=None):
+    """True if a transcript is empty, canned, repeated, or low-confidence."""
+    norm = _normalize_for_hallucination_check(text)
+    if not norm:
+        return True
+    for phrase in _HALLUCINATION_PHRASES:
+        p = _normalize_for_hallucination_check(phrase)
+        if p and (norm == p or p in norm):
+            return True
+    # Repeated identical short phrases ("thank you thank you thank you").
+    words = norm.split()
+    if len(words) >= 4:
+        for size in range(1, min(8, len(words) // 2) + 1):
+            if len(words) % size:
+                continue
+            chunks = [words[i:i + size] for i in range(0, len(words), size)]
+            if len(chunks) > 1 and all(c == chunks[0] for c in chunks):
+                return True
+    meta = meta or {}
+    # High no_speech_prob on short / low-confidence audio is a classic
+    # Whisper hallucination signal.
+    no_speech = max(
+        [v for v in (meta.get("no_speech_max"), meta.get("no_speech_avg")) if v is not None]
+        or [0.0]
+    )
+    if no_speech > 0.60:
+        dur = meta.get("duration")
+        logprob = meta.get("avg_logprob_min")
+        if ((dur is not None and dur < 6.0)
+                or (logprob is not None and logprob < -0.8)
+                or len(words) <= 6):
+            return True
+    if (meta.get("compression_ratio_max") or 0) > 2.4:
+        return True
+    return False
+
 
 def _strip_silence_hallucinations(text, duration=None):
     """Remove common Whisper silence hallucinations and repeated short loops."""
@@ -6501,10 +6570,11 @@ def _groq_base(config):
 
 
 def _groq_whisper_transcribe(audio_data, filename, content_type, model="whisper-large-v3"):
-    """Stage 1: Groq Whisper with auto-detect (no language override).
+    """Stage 1: Groq Whisper verbose_json with auto-detect (no language override).
 
-    Returns the transcript text (silence hallucinations stripped). Raises on
-    HTTP/transport failure so the caller can fall back to turbo or Gemini.
+    Returns ``(text, meta)``. ``meta`` carries duration and per-segment
+    confidence stats so the caller can detect hallucinations. Raises on
+    HTTP/transport failure so the caller can fall back to Gemini native audio.
     """
     config = get_config()
     key = str(config.groq_api_key or "").strip()
@@ -6537,7 +6607,33 @@ def _groq_whisper_transcribe(audio_data, filename, content_type, model="whisper-
         duration = float(j.get("duration")) if j.get("duration") is not None else None
     except (TypeError, ValueError):
         duration = None
-    return _strip_silence_hallucinations(text, duration)
+
+    # v51: inspect verbose_json segments for low-confidence / repeated speech.
+    no_speech_vals = []
+    logprob_vals = []
+    compression_vals = []
+    for segment in (j.get("segments") or []):
+        if not isinstance(segment, dict):
+            continue
+        for field, bucket in (
+            ("no_speech_prob", no_speech_vals),
+            ("avg_logprob", logprob_vals),
+            ("compression_ratio", compression_vals),
+        ):
+            try:
+                value = float(segment[field])
+            except (KeyError, TypeError, ValueError):
+                continue
+            bucket.append(value)
+    meta = {
+        "model": model,
+        "duration": duration,
+        "no_speech_max": max(no_speech_vals) if no_speech_vals else None,
+        "no_speech_avg": (sum(no_speech_vals) / len(no_speech_vals)) if no_speech_vals else None,
+        "avg_logprob_min": min(logprob_vals) if logprob_vals else None,
+        "compression_ratio_max": max(compression_vals) if compression_vals else None,
+    }
+    return _strip_silence_hallucinations(text, duration), meta
 
 
 def _groq_polish_transcript(text):
@@ -6550,6 +6646,8 @@ def _groq_polish_transcript(text):
     key = str(config.groq_api_key or "").strip()
     if not key:
         raise RuntimeError("Groq API key not configured")
+    # Stage 2 chat model ID. "llama-3.1-8b-instant" is a live Groq model; if a
+    # configured ID is deprecated the HTTP error is reported explicitly below.
     model = str(config.groq_model or "llama-3.1-8b-instant").strip() or "llama-3.1-8b-instant"
     base = _groq_base(config)
     url = f"{base}/openai/v1/chat/completions"
@@ -6561,8 +6659,10 @@ def _groq_polish_transcript(text):
         "abi, no be, wan, wetin, omo, chale, abeg, wahala, etc.). 3) Fix obvious "
         "phonetic spelling mistakes for Igbo words/phrases (using standard Igbo "
         "spelling and diacritics like ọ, ụ, ị, ṅ where clear). 4) Fix only light "
-        "punctuation and capitalization. 5) Output ONLY the cleaned transcript "
-        "text—no quotes, no explanations."
+        "punctuation and capitalization. 5) If the input is unintelligible, "
+        "empty, or a canned silence phrase, output the input unchanged — NEVER "
+        "invent words. 6) Output ONLY the cleaned transcript text—no quotes, "
+        "no explanations."
     )
     payload = {
         "model": model,
@@ -6580,7 +6680,10 @@ def _groq_polish_transcript(text):
         timeout=5,
     )
     if resp.status_code != 200:
-        raise RuntimeError("Groq polish HTTP " + str(resp.status_code))
+        # v51: never silently swap to another (possibly hallucinating) model.
+        raise RuntimeError(
+            f"Groq polish model '{model}' HTTP {resp.status_code}: {resp.text[:160]}"
+        )
     data = resp.json() or {}
     choices = data.get("choices") or []
     if not choices:
@@ -6600,9 +6703,14 @@ def _gemini_native_audio_transcribe(audio_data, filename, content_type):
     mime = content_type or "audio/webm"
     prompt = (
         "Transcribe this audio verbatim. The speaker freely mixes English, Igbo, "
-        "Nigerian Pidgin, Ghanaian Pidgin/slang, and general slang. Keep exact "
-        "spoken spelling; do NOT translate anything into formal English. Preserve "
-        "Pidgin/Igbo/slang words as spoken. Output only the transcript text."
+        "Nigerian Pidgin (broken), Ghanaian Pidgin/slang, and West African slang. "
+        "Keep exact spoken spelling; do NOT translate anything into formal "
+        "English and do NOT correct the grammar. Preserve Pidgin/Igbo/slang words "
+        "as spoken (abeg, how far, dey, don, abi, wahala, sapa, japa, no be, oya, "
+        "omo, shey, wetin, chale, charley, kedu, biko, nwanne, ọ dị mma, ọ bụ). "
+        "If nothing intelligible was spoken, output an empty string — never guess "
+        "or invent canned phrases like 'Thank you for watching'. "
+        "Output only the transcript text, with no commentary."
     )
     url = f"{base}/models/{model}:generateContent?key={key}"
     payload = {
@@ -6619,8 +6727,11 @@ def _gemini_native_audio_transcribe(audio_data, filename, content_type):
         raise RuntimeError("Gemini native audio HTTP " + str(resp.status_code) + ": " + resp.text[:200])
     data = resp.json() or {}
     parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
-    text = "".join(str(p.get("text", "")) for p in parts)
-    return text.strip()
+    text = "".join(str(p.get("text", "")) for p in parts).strip()
+    # Never let a fallback guess canned phrases for unintelligible audio.
+    if _is_hallucinated(text, {}):
+        return ""
+    return text
 
 
 @app.route("/api/transcribe", methods=["POST"])
@@ -6638,44 +6749,102 @@ def api_transcribe():
         ).lower() not in ("0", "false", "no", "")
         audio_data = file.read()
         if not audio_data or len(audio_data) < 200:
-            return jsonify({"ok": False, "error": "Audio blob is empty or too small (likely silence)."}), 400
+            return jsonify({
+                "text": "",
+                "error": "Couldn't catch clear speech — please speak closer and try again.",
+            }), 422
         cfg = get_config()
         groq_key = str(cfg.groq_api_key or "").strip()
         gemini_key = str(cfg.gemini_api_key or "").strip()
-        text = ""
 
-        # ── Stage 1: Groq Whisper (auto-detect, code-switch friendly) ──
+        text = ""
+        raw = ""
+        meta = {}
+        stage1_model = "-"
+        no_speech_log = "-"
+        dur_log = "-"
+        fallback = "none"
+
+        # ── Stage 1: Groq Whisper (verbose_json, auto-detect, no translation) ──
         if groq_key:
             try:
-                text = _groq_whisper_transcribe(audio_data, file.filename, file.content_type)
+                raw, meta = _groq_whisper_transcribe(audio_data, file.filename, file.content_type)
             except Exception as exc:
+                raw, meta = "", {}
+                print("[TRANSCRIBE] WARNING whisper-large-v3 failed:", str(exc)[:200], flush=True)
+            stage1_model = str(meta.get("model") or "whisper-large-v3")
+            dur_log = f"{float(meta['duration']):.2f}" if meta.get("duration") is not None else "-"
+            if meta.get("no_speech_max") is not None:
+                no_speech_log = f"{float(meta['no_speech_max']):.3f}/{float(meta.get('no_speech_avg') or 0):.3f}"
+            if _is_hallucinated(raw, meta):
+                if raw:
+                    print("[TRANSCRIBE] suspicious Stage 1 output discarded:", _log_snippet(raw), flush=True)
                 text = ""
-                print("[TRANSCRIBE] whisper-large-v3 failed:", str(exc)[:200])
-        if not text and groq_key:
-            try:
-                text = _groq_whisper_transcribe(audio_data, file.filename, file.content_type, model="whisper-large-v3-turbo")
-            except Exception as exc:
-                print("[TRANSCRIBE] whisper-large-v3-turbo failed:", str(exc)[:200])
+            else:
+                text = raw
 
-        # ── Stage 2: optional slang-preserving orthography polish ──
-        if text and preserve_slang and groq_key:
-            try:
-                polished = _groq_polish_transcript(text)
-                if polished:
-                    text = polished
-            except Exception as exc:
-                # Never block transcription on polish failure: keep raw Whisper text.
-                print("[TRANSCRIBE] polish failed:", str(exc)[:200])
-
-        # ── Fallback: Gemini native audio ──
-        if (not text) and gemini_key:
+        # ── Immediate Gemini native-audio fallback on empty / hallucinated output ──
+        if not text and gemini_key:
+            fallback = "gemini"
             try:
                 text = _gemini_native_audio_transcribe(audio_data, file.filename, file.content_type)
             except Exception as exc:
-                print("[TRANSCRIBE] gemini native audio failed:", str(exc)[:200])
+                fallback = "gemini-failed"
+                print("[TRANSCRIBE] WARNING Gemini native audio failed:", str(exc)[:200], flush=True)
+        elif not text and groq_key:
+            # Gemini is not configured here: last-resort turbo pass on the same bytes.
+            fallback = "turbo"
+            try:
+                turbo_text, turbo_meta = _groq_whisper_transcribe(
+                    audio_data, file.filename, file.content_type,
+                    model="whisper-large-v3-turbo",
+                )
+                stage1_model = "whisper-large-v3-turbo"
+                if turbo_meta.get("duration") is not None:
+                    dur_log = f"{float(turbo_meta['duration']):.2f}"
+                if turbo_meta.get("no_speech_max") is not None:
+                    no_speech_log = (
+                        f"{float(turbo_meta['no_speech_max']):.3f}/"
+                        f"{float(turbo_meta.get('no_speech_avg') or 0):.3f}"
+                    )
+                if not _is_hallucinated(turbo_text, turbo_meta):
+                    text = turbo_text
+                    raw = turbo_text
+                    meta = turbo_meta
+            except Exception as exc:
+                fallback = "turbo-failed"
+                print("[TRANSCRIBE] WARNING whisper-large-v3-turbo failed:", str(exc)[:200], flush=True)
+
+        # ── Stage 2: optional polish. NEVER invent text from empty/short raw. ──
+        if text and len(text.strip()) >= 2 and preserve_slang and groq_key:
+            candidate = text
+            try:
+                polished = _groq_polish_transcript(candidate)
+                if polished and len(polished.strip()) >= 2 and not _is_hallucinated(polished, {}):
+                    text = polished.strip()
+            except Exception as exc:
+                text = candidate
+                print(
+                    "[TRANSCRIBE] WARNING stage2 polish failed for model "
+                    f"'{str(cfg.groq_model or 'llama-3.1-8b-instant')}':",
+                    str(exc)[:200], flush=True,
+                )
+        if text and len(text.strip()) < 2:
+            text = ""
+
+        print(
+            f"[TRANSCRIBE] bytes={len(audio_data)} mime={_log_snippet(file.content_type or '-', 40)} "
+            f"dur={dur_log} stage1_model={stage1_model} no_speech={no_speech_log} "
+            f"raw={_log_snippet(raw)} fallback={fallback} final={_log_snippet(text)}",
+            flush=True,
+        )
 
         if not text:
-            return jsonify({"ok": False, "error": "Transcription returned no text."}), 502
+            return jsonify({
+                "ok": False,
+                "text": "",
+                "error": "Couldn't catch clear speech — please speak closer and try again.",
+            }), 422
         return jsonify({"ok": True, "text": text})
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)[:500]}), 500

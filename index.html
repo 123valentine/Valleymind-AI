@@ -1015,23 +1015,72 @@
     min-width: 36px;
     min-height: 36px;
   }
+  /* ValleyMind v51: thick, soft, GPU-animated pill-bar waveform.
+     Bars have a fixed base height and animate via transform: scaleY() so Android
+     never pays for layout reflow on every animation frame. */
   #vmVoiceWaveform {
     flex: 1;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 3px;
+    justify-content: center;
+    gap: 4px;
     min-width: 0;
     padding: 0 10px;
     overflow: hidden;
-    height: 32px;
+    height: 36px;
   }
   #vmVoiceWaveform .vm-vs-bar {
-    width: 3px; min-width: 3px; max-width: 4px; border-radius: 2px;
-    background: #fff; opacity: 0.9; flex: 0 0 auto; display: block;
-    transform-origin: bottom; transition: height 0.05s ease;
+    width: 4px; min-width: 4px; max-width: 4px;
+    height: 32px;
+    border-radius: 9999px;
+    background: linear-gradient(180deg, #ffffff 0%, #c8f1ff 100%);
+    box-shadow: 0 0 6px rgba(0,212,255,0.22);
+    opacity: 0.95;
+    flex: 0 0 auto; display: block;
+    transform-origin: center;
+    transform: scaleY(0.14);
+    will-change: transform;
   }
-  #vmVoiceWaveform .vm-vs-bar.idle { height: 4px; opacity: 0.5; }
+  #vmVoiceWaveform .vm-vs-bar.idle { opacity: 0.75; }
+  @media (max-width: 359px) {
+    #vmVoiceWaveform .vm-vs-bar { width: 3.5px; min-width: 3.5px; max-width: 3.5px; }
+  }
+  /* v51: while transcribing, the waveform is hidden cleanly and a single
+     centered pulsing label with 3 rolling dots fills the same space. ✕ stays
+     enabled so the user can still cancel. */
+  .vm-voice-transcribing #vmVoiceWaveform,
+  .vm-voice-transcribing #vmVoiceStatus { display: none; }
+  #vmVoiceTranscribing {
+    display: none;
+    flex: 1;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    min-width: 0;
+    height: 36px;
+    font-size: 13px;
+    color: #cbd5e1;
+    font-family: 'Inter', sans-serif;
+    animation: vmVoiceTranscribePulse 1.6s ease-in-out infinite;
+    white-space: nowrap;
+  }
+  .vm-voice-transcribing #vmVoiceTranscribing { display: flex; }
+  #vmVoiceTranscribing .vm-vs-dot {
+    width: 5px; height: 5px; border-radius: 50%;
+    background: #00d4ff;
+    margin-left: 3px;
+    animation: vmVoiceDotPulse 1.2s ease-in-out infinite;
+  }
+  #vmVoiceTranscribing .vm-vs-dot:nth-of-type(2) { animation-delay: 0.15s; }
+  #vmVoiceTranscribing .vm-vs-dot:nth-of-type(3) { animation-delay: 0.3s; }
+  @keyframes vmVoiceDotPulse {
+    0%, 100% { transform: translateY(0); opacity: 0.35; }
+    50% { transform: translateY(-3px); opacity: 1; }
+  }
+  @keyframes vmVoiceTranscribePulse {
+    0%, 100% { opacity: 0.7; }
+    50% { opacity: 1; }
+  }
   #vmVoiceStatus {
     font-size: 12px; color: #94a3b8; margin: 0 6px;
     font-family: 'Inter', sans-serif;
@@ -4156,7 +4205,11 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
               <!-- Center: full-width real-time waveform bars -->
               <div id="vmVoiceWaveform"></div>
 
-              <!-- Status text (shown only while transcribing; ✕ can still cancel) -->
+              <!-- v51: centered pulsing label (shown only while transcribing,
+                   via .vm-voice-transcribing on #composer). ✕ stays enabled. -->
+              <span id="vmVoiceTranscribing"><span>Transcribing</span><span class="vm-vs-dot"></span><span class="vm-vs-dot"></span><span class="vm-vs-dot"></span></span>
+
+              <!-- Legacy status text (kept for compatibility; hidden in v51) -->
               <span id="vmVoiceStatus" style="display:none;font-size:12px;color:#94a3b8;">Transcribing…</span>
 
               <!-- Right-inner: Stop (outlined rounded-square, □ glyph renders instantly) -->
@@ -12963,12 +13016,15 @@ async function tryTranscribeRecording() {
     resetMicState();
 }
 
-// ─── ValleyMind v49: in-composer voice recording row (MediaRecorder + AnalyserNode) ───
+// ─── ValleyMind v51: in-composer voice recording row (MediaRecorder + AnalyserNode) ───
 var vsRecording = false;        // true while voice recording is active
 var vsTranscribing = false;     // true while /api/transcribe is in flight
 var vsAutoSend = false;         // true = stop+transcribe then auto-submit
 var vsStoppingForTranscribe = false;
+var vsPendingUpload = false;    // true = onstop should assemble/send the final chunk
+var vsUploadGuard = null;       // failsafe if MediaRecorder.onstop never fires
 var vsMediaRecorder = null;
+var vsMimeType = "";
 var vsAudioChunks = [];
 var vsStream = null;
 var vsAudioCtx = null;
@@ -12976,8 +13032,14 @@ var vsAnalyser = null;
 var vsSource = null;
 var vsAnimFrame = null;
 var vsBars = [];                // bar element nodes
-var vsBarCount = 26;
+var vsBarLevels = [];           // per-bar smoothed scaleY values
+var vsBarIdle = [];
+var vsBarCount = 24;            // v51: 24 thick pill bars
+var vsHistory = [];             // rolling level history (traveling wave)
+var vsPeak = 0.12;              // adaptive rolling peak for auto-gain
 var vsIdlePhase = 0;            // idle breathing ripple phase
+var vsRecStartTs = 0;           // recording start timestamp (duration log)
+var vsPeakRms = 0;              // peak RMS captured during the session
 var vsButtonsWired = false;
 
 function vsEl(id) { return document.getElementById(id); }
@@ -12995,12 +13057,16 @@ function vsShowRecording() {
     var normal = vsEl("composerRow");
     if (row) { row.style.display = ""; row.style.visibility = ""; }
     if (normal) normal.style.display = "";
+    if (composer) composer.classList.remove("vm-voice-transcribing");
     vsSetUIIdle();
     vsWireButtons();
 }
 function vsHideRecording() {
     var composer = vsEl("composer");
-    if (composer) composer.classList.remove("vm-voice-active");
+    if (composer) {
+        composer.classList.remove("vm-voice-active");
+        composer.classList.remove("vm-voice-transcribing");
+    }
     var row = vsEl("vmVoiceRow");
     var normal = vsEl("composerRow");
     if (row) { row.style.display = ""; row.style.visibility = ""; }
@@ -13008,6 +13074,8 @@ function vsHideRecording() {
 }
 function vsSetUIIdle() {
     vsTranscribing = false;
+    var composer = vsEl("composer");
+    if (composer) composer.classList.remove("vm-voice-transcribing");
     var status = vsEl("vmVoiceStatus");
     var stop = vsEl("vmVoiceStop");
     var send = vsEl("vmVoiceSend");
@@ -13034,13 +13102,17 @@ function vsWireButtons() {
 function vsCancelRecording() {
     vsRecording = false;
     vsTranscribing = false;
+    vsPendingUpload = false; // never send audio after an explicit cancel
     vsHideRecording();
     vsStopMedia();
     vsSetUIIdle();
 }
 function vsHideRecording() {
     var composer = vsEl("composer");
-    if (composer) composer.classList.remove("vm-voice-active");
+    if (composer) {
+        composer.classList.remove("vm-voice-active");
+        composer.classList.remove("vm-voice-transcribing");
+    }
     var row = vsEl("vmVoiceRow");
     var normal = vsEl("composerRow");
     if (row) { row.style.display = ""; row.style.visibility = ""; }
@@ -13048,6 +13120,8 @@ function vsHideRecording() {
 }
 function vsSetUIIdle() {
     vsTranscribing = false;
+    var composer = vsEl("composer");
+    if (composer) composer.classList.remove("vm-voice-transcribing");
     var status = vsEl("vmVoiceStatus");
     var stop = vsEl("vmVoiceStop");
     var send = vsEl("vmVoiceSend");
@@ -13059,8 +13133,13 @@ function vsSetUIIdle() {
     vsSetWaveLevel(0);
 }
 function vsSetUIRecording() {
+    var composer = vsEl("composer");
+    if (composer) composer.classList.remove("vm-voice-transcribing");
     var status = vsEl("vmVoiceStatus");
     if (status) status.style.display = "none";
+    vsPeak = 0.12;
+    vsRecStartTs = Date.now();
+    vsPeakRms = 0;
     vsSetWaveLevel(0);
     // start the analyser animation loop
     cancelAnimationFrame(vsAnimFrame);
@@ -13068,35 +13147,65 @@ function vsSetUIRecording() {
 }
 function vsSetUITranscribing() {
     vsTranscribing = true;
+    // v51: ONE class owns the transcribing look — waveform hidden, centered
+    // pulsing label with 3 rolling dots shown, ✕ left enabled for cancel.
+    var composer = vsEl("composer");
+    if (composer) composer.classList.add("vm-voice-transcribing");
     var status = vsEl("vmVoiceStatus");
     var stop = vsEl("vmVoiceStop");
     var send = vsEl("vmVoiceSend");
-    if (status) { status.style.display = "inline"; status.textContent = "Transcribing…"; }
+    var cancel = vsEl("vmVoiceCancel");
+    if (status) status.style.display = "none";
     if (stop) { stop.disabled = true; stop.style.opacity = "0.55"; }
     if (send) { send.disabled = true; send.style.opacity = "0.55"; }
+    if (cancel) { cancel.disabled = false; cancel.style.opacity = "1"; }
     cancelAnimationFrame(vsAnimFrame);
     vsAnimFrame = null;
-    vsSetWaveLevel(0);
+}
+// v51: center-weighted bell envelope — 0.35 at the edges, 1.0 at the center.
+function vsBell(i, n) {
+    return 0.35 + 0.65 * Math.sin(Math.PI * i / Math.max(1, n - 1));
+}
+// v51: one asymmetric lerp (fast attack 0.36, silky decay 0.13) per bar.
+// Height is fixed in CSS; only transform: scaleY() changes on the GPU.
+function vsUpdateWave(level, quiet) {
+    var n = vsBars.length;
+    if (!n) return;
+    vsHistory.push(level);
+    if (vsHistory.length > 40) vsHistory.shift();
+    if (quiet) vsIdlePhase += 0.055;
+    for (var i = 0; i < n; i++) {
+        var bell = vsBell(i, n);
+        var target;
+        if (quiet) {
+            // Gentle lush breathing — never dead flat: edges ~0.14, center
+            // ripples softly up to ~0.30-0.34.
+            var breathe = 0.5 + 0.5 * Math.sin(vsIdlePhase + i * 0.32);
+            target = 0.14 + 0.20 * bell * breathe;
+        } else {
+            // Rolling history buffer: each successive bar trails the signal a
+            // little, so volume ripples continuously across the whole array.
+            var lag = Math.min(vsHistory.length - 1, Math.round(i * 0.55));
+            var hist = vsHistory[Math.max(0, vsHistory.length - 1 - lag)];
+            var wave = 0.78 + 0.22 * Math.sin(Date.now() * 0.004 - i * 0.5);
+            target = level * bell * (0.6 + 0.55 * hist) * wave;
+            if (target < 0.14) target = 0.14;
+            if (target > 1) target = 1;
+        }
+        var cur = vsBarLevels[i] || 0.14;
+        var k = target > cur ? 0.36 : 0.13;
+        cur += (target - cur) * k;
+        vsBarLevels[i] = cur;
+        vsBars[i].style.transform = "scaleY(" + Math.max(0.14, cur).toFixed(3) + ")";
+        var idle = quiet && cur < 0.2;
+        if (idle !== vsBarIdle[i]) {
+            vsBarIdle[i] = idle;
+            vsBars[i].className = "vm-vs-bar" + (idle ? " idle" : "");
+        }
+    }
 }
 function vsSetWaveLevel(level) {
-    if (!vsBars || !vsBars.length) return;
-    vsIdlePhase += 0.1;
-    var max = 22;
-    for (var i = 0; i < vsBars.length; i++) {
-        var bar = vsBars[i];
-        var barIdle = 0.5 + 0.5 * Math.sin(i * 1.1 + vsIdlePhase);
-        var idleH = 4 + (7 - 4) * barIdle; // gentle 4-7px breathing idle
-        var h;
-        if (level > 0.05) {
-            var vary = 0.55 + 0.45 * Math.sin(i * 1.3 + Date.now() * 0.003);
-            h = 4 + (max - 4) * Math.min(1, Math.max(0, level)) * vary;
-        } else {
-            h = idleH;
-        }
-        bar.style.height = h + "px";
-        bar.style.opacity = level > 0.05 ? 0.95 : 0.6;
-        bar.className = "vm-vs-bar" + (level > 0.05 ? "" : " idle");
-    }
+    vsUpdateWave(level > 0.05 ? level : 0, level <= 0.05);
 }
 function vsVoiceWaveLoop() {
     if (!vsAnalyser || !vsRecording) return;
@@ -13109,13 +13218,30 @@ function vsVoiceWaveLoop() {
             sum += v * v;
         }
         var rms = Math.sqrt(sum / td.length);
+        if (rms > vsPeakRms) vsPeakRms = rms;
         var fd = new Uint8Array(vsAnalyser.frequencyBinCount);
         vsAnalyser.getByteFrequencyData(fd);
-        var fe = 0;
-        for (var i = 0; i < fd.length; i++) fe += fd[i];
-        fe = (fe / fd.length) / 255;
-        var level = Math.min(1, rms * 1.5 + fe * 0.5);
-        vsSetWaveLevel(level);
+        // Focus on speech energy (~85 Hz - 3.5 kHz), not irrelevant low rumble
+        // or high-frequency hiss.
+        var binHz = (vsAudioCtx ? vsAudioCtx.sampleRate : 48000) / vsAnalyser.fftSize;
+        var lo = Math.max(1, Math.floor(85 / binHz));
+        var hi = Math.min(fd.length - 1, Math.ceil(3500 / binHz));
+        var energy = 0;
+        var count = 0;
+        for (var j = lo; j <= hi; j++) { energy += fd[j]; count++; }
+        var fe = count ? (energy / count) / 255 : 0;
+        // Combined vocal energy + noise-floor subtraction.
+        var raw = Math.min(1, rms * 1.9 + fe * 0.85);
+        var level = Math.max(0, raw - 0.015);
+        // Soft auto-gain: adaptive rolling peak (instant rise, slow decay) plus
+        // a sqrt curve so NORMAL speech reaches ~0.65-0.95, not just shouting.
+        var out = 0;
+        if (level > 0) {
+            vsPeak = Math.max(level, vsPeak * 0.995, 0.12);
+            var rel = Math.min(1, level / vsPeak);
+            out = Math.min(0.95, Math.pow(rel, 0.5) * 0.92 + 0.03);
+        }
+        vsUpdateWave(out, level <= 0);
     } catch (e) {}
     vsAnimFrame = requestAnimationFrame(vsVoiceWaveLoop);
 }
@@ -13124,13 +13250,19 @@ function vsBuildWaveBars() {
     if (!container) return;
     container.innerHTML = "";
     vsBars = [];
+    vsBarLevels = [];
+    vsBarIdle = [];
+    vsHistory = [];
+    vsPeak = 0.12;
+    vsIdlePhase = 0;
     for (var i = 0; i < vsBarCount; i++) {
         var bar = document.createElement("div");
         bar.className = "vm-vs-bar idle";
-        bar.style.height = "4px";
-        bar.style.width = "3px";
+        bar.style.transform = "scaleY(0.14)";
         container.appendChild(bar);
         vsBars.push(bar);
+        vsBarLevels.push(0.14);
+        vsBarIdle.push(true);
     }
 }
 function vsSetupVoiceAnalyser(stream) {
@@ -13152,8 +13284,43 @@ function vsVoiceMime() {
     if (typeof MediaRecorder === "undefined") return "";
     if (MediaRecorder.isTypeSupported("audio/webm;codecs=opus")) return "audio/webm;codecs=opus";
     if (MediaRecorder.isTypeSupported("audio/webm")) return "audio/webm";
+    if (MediaRecorder.isTypeSupported("audio/ogg;codecs=opus")) return "audio/ogg;codecs=opus";
     if (MediaRecorder.isTypeSupported("audio/mp4")) return "audio/mp4";
     return "";
+}
+function vsFileExt(mime) {
+    var m = String(mime || "").toLowerCase();
+    if (m.indexOf("mp4") !== -1) return "mp4";
+    if (m.indexOf("ogg") !== -1) return "ogg";
+    return "webm";
+}
+// Free the mic hardware. IMPORTANT: only ever called AFTER the recorder's
+// onstop has delivered its final dataavailable chunk (or on a hard cancel).
+function vsTearDownAudio() {
+    if (vsSource) { try { vsSource.disconnect(); } catch (e) {} vsSource = null; }
+    if (vsAnalyser) { try { vsAnalyser.disconnect(); } catch (e) {} vsAnalyser = null; }
+    if (vsAudioCtx) {
+        try { if (vsAudioCtx.state !== "closed") vsAudioCtx.close(); } catch (e) {}
+        vsAudioCtx = null;
+    }
+    if (vsStream) {
+        try { vsStream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+        vsStream = null;
+    }
+}
+function vsFinishUI() {
+    vsHideRecording();
+    vsTearDownAudio();
+    vsSetUIIdle();
+}
+// v51: prefer DSP that keeps natural speech, with a plain-audio fallback for
+// Android WebViews that reject these exact constraints.
+function vsAcquireMic() {
+    return navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: true, channelCount: 1 }
+    }).catch(function () {
+        return navigator.mediaDevices.getUserMedia({ audio: true });
+    });
 }
 function startVoiceRecording() {
     vsStopMedia(); // clean any leftover state (note: also resets vsRecording)
@@ -13164,6 +13331,9 @@ function startVoiceRecording() {
     vsAutoSend = false;
     vsTranscribing = false;
     vsStoppingForTranscribe = false;
+    vsPendingUpload = false;
+    vsUploadGuard = null;
+    vsMimeType = "";
     vsBuildWaveBars();
     vsShowRecording();
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -13172,15 +13342,17 @@ function startVoiceRecording() {
         _vmToast("Microphone capture isn't available in this browser.");
         return;
     }
-    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+    vsAcquireMic().then(function (stream) {
         if (!vsRecording) { try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {} return; }
         vsStream = stream;
         vsSetupVoiceAnalyser(stream);
         // Resume audio context immediately on the user gesture (Android Chrome/PWA requirement).
         try { if (vsAudioCtx && vsAudioCtx.state === "suspended") vsAudioCtx.resume(); } catch (e) {}
         var mime = vsVoiceMime();
+        var options = { audioBitsPerSecond: 128000 };
+        if (mime) options.mimeType = mime;
         try {
-            vsMediaRecorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+            vsMediaRecorder = new MediaRecorder(stream, options);
         } catch (e) {
             try { vsMediaRecorder = new MediaRecorder(stream); } catch (e2) {
                 vsHideRecording(); vsStopMedia();
@@ -13189,20 +13361,29 @@ function startVoiceRecording() {
                 return;
             }
         }
+        vsMimeType = vsMediaRecorder.mimeType || mime || "";
         vsMediaRecorder.ondataavailable = function (ev) {
             if (ev.data && ev.data.size) vsAudioChunks.push(ev.data);
         };
         vsMediaRecorder.onstop = function () {
-            if (vsStoppingForTranscribe) {
-                vsStoppingForTranscribe = false;
-                setTimeout(vsTranscribe, 50);
+            // The final dataavailable chunk has been delivered by this point —
+            // only now may we assemble/send audio and release the mic tracks.
+            if (vsUploadGuard) vsUploadGuard();
+            if (vsPendingUpload) {
+                vsPendingUpload = false;
+                vsFinishAndUpload();
+            } else {
+                vsTearDownAudio();
             }
+            vsMediaRecorder = null;
         };
         vsMediaRecorder.onerror = function () {
+            vsPendingUpload = false;
             vsCancelRecording();
             _vmToast("Audio recording failed. Try again.");
         };
-        vsMediaRecorder.start(200);
+        // 250ms chunks flush continuously instead of only at stop.
+        vsMediaRecorder.start(250);
         vsSetUIRecording();
     }).catch(function (err) {
         vsHideRecording(); vsStopMedia();
@@ -13217,55 +13398,69 @@ function vsStopRecording(autoSend) {
     vsTranscribing = true;
     vsStoppingForTranscribe = true;
     vsSetUITranscribing();
-    try { if (vsMediaRecorder && vsMediaRecorder.state !== "inactive") vsMediaRecorder.stop(); } catch (e) {}
-    // Guard: if onstop never fires, still transcribe after a short delay.
-    setTimeout(function () { if (vsStoppingForTranscribe) { vsStoppingForTranscribe = false; vsTranscribe(); } }, 300);
+    var rec = vsMediaRecorder;
+    if (!rec || rec.state === "inactive") { vsFinishAndUpload(); return; }
+    vsPendingUpload = true;
+    // Failsafe: if onstop never fires, still finish after a short delay.
+    vsUploadGuard = function () {
+        if (!vsUploadGuard) return;
+        vsUploadGuard = null;
+        if (!vsPendingUpload) return;
+        vsPendingUpload = false;
+        vsFinishAndUpload();
+    };
+    setTimeout(function () { if (vsUploadGuard) vsUploadGuard(); }, 450);
+    try { rec.stop(); } catch (e) { if (vsUploadGuard) vsUploadGuard(); }
 }
 function vsStopMedia() {
     vsRecording = false;
     vsTranscribing = false;
     vsStoppingForTranscribe = false;
+    vsPendingUpload = false;
+    vsUploadGuard = null;
     cancelAnimationFrame(vsAnimFrame);
     vsAnimFrame = null;
-    try { if (vsMediaRecorder) vsMediaRecorder.onstop = null; } catch (e) {}
-    try { if (vsMediaRecorder && vsMediaRecorder.state !== "inactive") vsMediaRecorder.stop(); } catch (e) {}
+    var rec = vsMediaRecorder;
     vsMediaRecorder = null;
     vsAudioChunks = [];
-    if (vsSource) { try { vsSource.disconnect(); } catch (e) {} vsSource = null; }
-    if (vsAnalyser) { try { vsAnalyser.disconnect(); } catch (e) {} vsAnalyser = null; }
-    if (vsAudioCtx) {
-        try { if (vsAudioCtx.state !== "closed") vsAudioCtx.close(); } catch (e) {}
-        vsAudioCtx = null;
-    }
-    if (vsStream) {
-        try { vsStream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
-        vsStream = null;
+    if (rec && rec.state !== "inactive") {
+        // onstop owns teardown: never stop tracks before the final chunk lands.
+        try { rec.stop(); } catch (e) { vsTearDownAudio(); }
+        setTimeout(vsTearDownAudio, 600); // hardware failsafe if onstop never fires
+    } else {
+        vsTearDownAudio();
     }
 }
-function vsTranscribe() {
-    if (!vsAudioChunks || !vsAudioChunks.length) {
-        vsHideRecording(); vsStopMedia(); vsSetUIIdle();
-        _vmToast("No audio was captured. Try speaking closer to the mic.");
+function vsFinishAndUpload() {
+    var chunks = vsAudioChunks || [];
+    var mimeType = vsMimeType || "audio/webm";
+    var blob = chunks.length ? new Blob(chunks, { type: mimeType }) : new Blob([], { type: mimeType });
+    var durationMs = Date.now() - (vsRecStartTs || Date.now());
+    var peakRms = Number((vsPeakRms || 0).toFixed(4));
+    // One clean log line for mobile remote debugging.
+    console.log('[VM Voice]', { mimeType: mimeType, size: blob.size, durationMs: durationMs, peakRms: peakRms });
+    if (blob.size < 1500) {
+        vsFinishUI();
+        _vmToast("Couldn't hear anything — try again");
         return;
     }
-    var blob = new Blob(vsAudioChunks, { type: "audio/webm" });
     var fd = new FormData();
-    fd.append("file", blob, "recording.webm");
+    fd.append("file", blob, "recording." + vsFileExt(mimeType));
     fd.append("preserve_slang", "true");
     fetch("/api/transcribe", { method: "POST", body: fd, credentials: "include" })
         .then(function (resp) {
-            if (!resp.ok) {
-                throw new Error("server " + resp.status);
-            }
-            return resp.json().catch(function () { return {}; });
+            return resp.json().catch(function () { return {}; }).then(function (json) {
+                if (!resp.ok && !(json && json.error)) throw new Error("server " + resp.status);
+                return json || {};
+            });
         })
         .then(function (json) {
-            vsHideRecording(); vsStopMedia(); vsSetUIIdle();
+            vsFinishUI();
             var input = vsEl("chatInput");
             var text = (json && json.text) ? String(json.text).trim() : "";
             var err = (json && json.error) ? String(json.error) : "";
             if (err || !text) {
-                _vmToast(err || "Transcription returned empty text. Try again.");
+                _vmToast(err || "Couldn't catch clear speech — please speak closer and try again.");
                 return;
             }
             if (input) {
@@ -13279,7 +13474,7 @@ function vsTranscribe() {
             }
         })
         .catch(function (err) {
-            vsHideRecording(); vsStopMedia(); vsSetUIIdle();
+            vsFinishUI();
             _vmToast("Transcription request failed: " + (err && err.message ? err.message : err));
         });
 }
@@ -13302,7 +13497,10 @@ function vsBootReset() {
     vsRecording = false;
     vsTranscribing = false;
     var composer = vsEl("composer");
-    if (composer) composer.classList.remove("vm-voice-active");
+    if (composer) {
+        composer.classList.remove("vm-voice-active");
+        composer.classList.remove("vm-voice-transcribing");
+    }
     var row = vsEl("vmVoiceRow");
     var normal = vsEl("composerRow");
     if (row) { row.style.display = ""; row.style.visibility = ""; }
