@@ -6462,9 +6462,170 @@ def dev_pings():
     return jsonify({"status": "success", "pings": get_provider_pings()})
 
 
+# ── ValleyMind v48: multilingual / code-switching transcription helpers ──
+_WHISPER_PROMPT = (
+    "Natural mixed-language speech combining English, Igbo, Nigerian Pidgin "
+    "(broken), Ghanaian Pidgin, and West African slang. Keep exact spoken "
+    "spelling; do not translate to formal English. Common terms: abeg, how far, "
+    "dey, don, abi, wahala, sapa, japa, no be, oya, omo, shey, wetin, wan, go, "
+    "dem, chale, charley, ei, herh, kwadwo, no wahala, kedu, biko, nwanne, "
+    "dalụ, ọ dị mma, ọ bụ, ị na-eme, ewo, chei, gị, m, ha."
+)
+
+_SILENCE_HALLUCINATIONS = (
+    "thank you.", "thanks for watching.", "thanks for watching!", "you", "um",
+    "uh", "hmm", "mm", "bye.", "thank you for watching.",
+)
+
+
+def _strip_silence_hallucinations(text, duration=None):
+    """Remove common Whisper silence hallucinations and repeated short loops."""
+    if not text:
+        return text
+    t = " ".join(text.split()).strip()
+    low = t.lower()
+    # Short audio that only produced a canned silence phrase -> treat as empty.
+    if (duration is None or duration < 3.0) and low in _SILENCE_HALLUCINATIONS:
+        return ""
+    # Collapse repeated identical short segments (e.g. "thank you. thank you.").
+    words = t.split()
+    if len(words) >= 4 and len(words) <= 40:
+        half = len(words) // 2
+        if words[:half] == words[half: half * 2]:
+            t = " ".join(words[:half])
+    return t.strip()
+
+
+def _groq_base(config):
+    return str(config.groq_base_url or "https://api.groq.com").rstrip("/")
+
+
+def _groq_whisper_transcribe(audio_data, filename, content_type, model="whisper-large-v3"):
+    """Stage 1: Groq Whisper with auto-detect (no language override).
+
+    Returns the transcript text (silence hallucinations stripped). Raises on
+    HTTP/transport failure so the caller can fall back to turbo or Gemini.
+    """
+    config = get_config()
+    key = str(config.groq_api_key or "").strip()
+    if not key:
+        raise RuntimeError("Groq API key not configured")
+    base = _groq_base(config)
+    url = f"{base}/openai/v1/audio/transcriptions"
+    data = {
+        "model": model,
+        "temperature": "0",
+        "response_format": "verbose_json",
+        "prompt": _WHISPER_PROMPT,
+    }
+    # Intentionally NO "language" parameter: Whisper must auto-detect so
+    # Igbo, Pidgin, Ghanaian slang and English code-switching are preserved.
+    files = {"file": (filename or "recording.webm", audio_data, content_type or "audio/webm")}
+    resp = requests.post(
+        url,
+        headers={"Authorization": f"Bearer {key}"},
+        data=data,
+        files=files,
+        timeout=60,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError("Groq Whisper HTTP " + str(resp.status_code) + ": " + resp.text[:200])
+    j = resp.json() or {}
+    text = str(j.get("text", "")).strip()
+    duration = None
+    try:
+        duration = float(j.get("duration")) if j.get("duration") is not None else None
+    except (TypeError, ValueError):
+        duration = None
+    return _strip_silence_hallucinations(text, duration)
+
+
+def _groq_polish_transcript(text):
+    """Stage 2: slang-preserving orthography polish via a fast Groq chat model.
+
+    Never blocks transcription: the caller catches failures and returns the
+    raw Whisper text. Strict 4-5s timeout.
+    """
+    config = get_config()
+    key = str(config.groq_api_key or "").strip()
+    if not key:
+        raise RuntimeError("Groq API key not configured")
+    model = str(config.groq_model or "llama-3.1-8b-instant").strip() or "llama-3.1-8b-instant"
+    base = _groq_base(config)
+    url = f"{base}/openai/v1/chat/completions"
+    system = (
+        "You clean up speech-to-text transcripts from a West African speaker who "
+        "freely mixes English, Igbo, Nigerian Pidgin, Ghanaian slang, and general "
+        "slang in the same sentence. Rules: 1) NEVER translate any word into "
+        "standard English. 2) Keep every slang/Pidgin word verbatim (dey, don, "
+        "abi, no be, wan, wetin, omo, chale, abeg, wahala, etc.). 3) Fix obvious "
+        "phonetic spelling mistakes for Igbo words/phrases (using standard Igbo "
+        "spelling and diacritics like ọ, ụ, ị, ṅ where clear). 4) Fix only light "
+        "punctuation and capitalization. 5) Output ONLY the cleaned transcript "
+        "text—no quotes, no explanations."
+    )
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": text},
+        ],
+        "temperature": 0,
+        "max_completion_tokens": 512,
+    }
+    resp = requests.post(
+        url,
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        json=payload,
+        timeout=5,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError("Groq polish HTTP " + str(resp.status_code))
+    data = resp.json() or {}
+    choices = data.get("choices") or []
+    if not choices:
+        return ""
+    return str((choices[0].get("message") or {}).get("content", "")).strip()
+
+
+def _gemini_native_audio_transcribe(audio_data, filename, content_type):
+    """Fallback: Gemini native audio transcription (base64 inline_data)."""
+    config = get_config()
+    key = str(config.gemini_api_key or "").strip()
+    if not key:
+        raise RuntimeError("Gemini API key not configured")
+    model = str(config.gemini_model or "gemini-2.0-flash").strip()
+    base = str(config.gemini_base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+    b64 = base64.b64encode(audio_data).decode("ascii")
+    mime = content_type or "audio/webm"
+    prompt = (
+        "Transcribe this audio verbatim. The speaker freely mixes English, Igbo, "
+        "Nigerian Pidgin, Ghanaian Pidgin/slang, and general slang. Keep exact "
+        "spoken spelling; do NOT translate anything into formal English. Preserve "
+        "Pidgin/Igbo/slang words as spoken. Output only the transcript text."
+    )
+    url = f"{base}/models/{model}:generateContent?key={key}"
+    payload = {
+        "contents": [{
+            "parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": mime, "data": b64}},
+            ]
+        }],
+        "generationConfig": {"maxOutputTokens": 512, "temperature": 0},
+    }
+    resp = requests.post(url, json=payload, timeout=25)
+    if resp.status_code != 200:
+        raise RuntimeError("Gemini native audio HTTP " + str(resp.status_code) + ": " + resp.text[:200])
+    data = resp.json() or {}
+    parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+    text = "".join(str(p.get("text", "")) for p in parts)
+    return text.strip()
+
+
 @app.route("/api/transcribe", methods=["POST"])
 def api_transcribe():
-    """Transcribe an uploaded audio blob via Groq Whisper (whisper-large-v3-turbo)."""
+    """Multilingual / code-switching speech-to-text (Igbo, Pidgin, slang, English)."""
     user_id, error = _require_login()
     if error:
         return jsonify({"status": "error", "message": "Authentication required"}), 401
@@ -6472,22 +6633,50 @@ def api_transcribe():
         file = request.files.get("file") or request.files.get("audio")
         if not file or not file.filename:
             return jsonify({"ok": False, "error": "No audio file provided"}), 400
-        key = str(getattr(get_config(), "groq_api_key", "") or os.getenv("GROQ_API_KEY", "") or "").strip()
-        if not key:
-            return jsonify({"ok": False, "error": "Groq API key not configured"}), 500
+        preserve_slang = str(
+            request.form.get("preserve_slang", request.form.get("mode", "true"))
+        ).lower() not in ("0", "false", "no", "")
         audio_data = file.read()
-        files = {"file": (file.filename, audio_data, file.content_type or "audio/webm")}
-        data = {"model": "whisper-large-v3-turbo"}
-        resp = requests.post(
-            "https://api.groq.com/openai/v1/audio/transcriptions",
-            headers={"Authorization": f"Bearer {key}"},
-            data=data,
-            files=files,
-            timeout=60,
-        )
-        if resp.status_code == 200:
-            return jsonify({"ok": True, "text": (resp.json() or {}).get("text", "")})
-        return jsonify({"ok": False, "error": "Transcription failed: " + str(resp.status_code)}), 502
+        if not audio_data or len(audio_data) < 200:
+            return jsonify({"ok": False, "error": "Audio blob is empty or too small (likely silence)."}), 400
+        cfg = get_config()
+        groq_key = str(cfg.groq_api_key or "").strip()
+        gemini_key = str(cfg.gemini_api_key or "").strip()
+        text = ""
+
+        # ── Stage 1: Groq Whisper (auto-detect, code-switch friendly) ──
+        if groq_key:
+            try:
+                text = _groq_whisper_transcribe(audio_data, file.filename, file.content_type)
+            except Exception as exc:
+                text = ""
+                print("[TRANSCRIBE] whisper-large-v3 failed:", str(exc)[:200])
+        if not text and groq_key:
+            try:
+                text = _groq_whisper_transcribe(audio_data, file.filename, file.content_type, model="whisper-large-v3-turbo")
+            except Exception as exc:
+                print("[TRANSCRIBE] whisper-large-v3-turbo failed:", str(exc)[:200])
+
+        # ── Stage 2: optional slang-preserving orthography polish ──
+        if text and preserve_slang and groq_key:
+            try:
+                polished = _groq_polish_transcript(text)
+                if polished:
+                    text = polished
+            except Exception as exc:
+                # Never block transcription on polish failure: keep raw Whisper text.
+                print("[TRANSCRIBE] polish failed:", str(exc)[:200])
+
+        # ── Fallback: Gemini native audio ──
+        if (not text) and gemini_key:
+            try:
+                text = _gemini_native_audio_transcribe(audio_data, file.filename, file.content_type)
+            except Exception as exc:
+                print("[TRANSCRIBE] gemini native audio failed:", str(exc)[:200])
+
+        if not text:
+            return jsonify({"ok": False, "error": "Transcription returned no text."}), 502
+        return jsonify({"ok": True, "text": text})
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)[:500]}), 500
 

@@ -977,6 +977,14 @@
   .studio-avatar-img { width:100%; height:100%; object-fit:cover; object-position:top center; display:block; }
   @keyframes micPulse { 0%,100%{ box-shadow:0 0 0 0 rgba(239,68,68,0.45); } 50%{ box-shadow:0 0 0 7px rgba(239,68,68,0); } }
   #micBtn.mic-listening { animation: micPulse 1.2s ease-out infinite; color:#ef4444 !important; }
+  /* Voice pill waveform bars (ValleyMind v48) */
+  #vmVoiceWaveform .vm-vp-bar {
+    width: 3px; min-width: 3px; max-width: 4px; border-radius: 2px;
+    background: #fff; opacity: 0.9; flex: 0 0 auto; display: block;
+    transform-origin: bottom; transition: height 0.06s ease;
+  }
+  #vmVoiceWaveform .vm-vp-bar.rest { height: 4px; opacity: 0.55; }
+  #vmVoicePill button:disabled { opacity: 0.55; cursor: not-allowed; filter: grayscale(0.6); }
   .studio-stage-meta { flex:1; min-width:0; }
   .studio-persona { color:#f1f5f9; font-size:14px; font-weight:700; font-family:'Inter',sans-serif; }
   .studio-role { color:#64748b; font-size:11px; text-transform:uppercase; letter-spacing:0.12em; font-family:'Space Grotesk',sans-serif; margin-top:2px; }
@@ -4078,19 +4086,30 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
               </button>
             </div>
 
-            <!-- INLINE DICTATION BAR (two rows): shown while voice input is active.
-                 Top row streams recognized words into #msgInput in real time.
-                 Bottom row: cancel (✕), live waveform, stop (■), stop & send (↑). -->
-            <div id="vmDictationBar" style="display:none;margin-top:8px;border:1px solid rgba(0,212,255,0.25);border-radius:12px;background:#0b1220;padding:10px 12px;font-family:'Inter',sans-serif;">
-              <div id="vmDictationTranscript" style="color:#e2e8f0;font-size:13px;min-height:20px;word-break:break-word;"></div>
-              <div style="display:flex;align-items:center;gap:8px;margin-top:6px;">
-                <button type="button" id="vmDictCancel" style="flex:0 0 auto;width:30px;height:30px;border-radius:50%;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);color:#f1f5f9;cursor:pointer;font-size:16px;display:flex;align-items:center;justify-content:center;">✕</button>
-                <div id="vmDictWaveform" style="flex:1;height:24px;background:#020617;border:1px solid rgba(255,255,255,0.08);border-radius:8px;display:flex;align-items:center;justify-content:center;color:#64748b;font-size:11px;">—</div>
-                <button type="button" id="vmDictStop" style="flex:0 0 auto;width:32px;height:32px;border-radius:50%;background:#ef4444;border:none;color:#fff;cursor:pointer;font-size:16px;display:flex;align-items:center;justify-content:center;">■</button>
-                <button type="button" id="vmDictSend" style="flex:0 0 auto;width:32px;height:32px;border-radius:50%;background:#00d4ff;border:none;color:#003642;cursor:pointer;font-weight:800;display:flex;align-items:center;justify-content:center;font-size:14px;">↑</button>
-              </div>
-            </div>
           </div><!-- /composerBtnRow -->
+          </div><!-- /composerRow -->
+
+          <!-- VOICE PILL: single dark floating pill replacing the colliding
+               two-row dictation bar while voice recording is active.
+               Shown instead of the normal composer row (#composerRow). -->
+          <div id="vmVoicePill" style="display:none;position:fixed;left:50%;bottom:116px;transform:translateX(-50%);z-index:10000;">
+            <div id="vmVoicePillInner" style="display:flex;align-items:center;gap:10px;inline-size:max-content;max-width:92vw;border-radius:9999px;background:#0b111d;border:1px solid rgba(255,255,255,0.12);box-shadow:0 12px 34px rgba(0,0,0,0.6);padding:9px 14px;font-family:'Inter',sans-serif;">
+              <!-- Cancel: left -->
+              <button type="button" id="vmVoiceCancel" style="flex:0 0 auto;width:28px;height:28px;border-radius:50%;background:rgba(255,255,255,0.07);border:1px solid rgba(255,255,255,0.12);color:#e2e8f0;cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:17px;line-height:1;">✕</button>
+
+              <!-- Status text (shown only while transcribing) -->
+              <span id="vmVoiceStatus" style="flex:0 0 auto;display:none;font-size:12px;color:#94a3b8;margin:0 6px;">Transcribing…</span>
+
+              <!-- Center: 20 thin white waveform bars driven by AnalyserNode -->
+              <div id="vmVoiceWaveform" style="flex:0 0 auto;display:flex;align-items:flex-end;gap:3px;height:26px;min-width:170px;margin:0 4px;"></div>
+
+              <!-- Right-inner: Stop (outlined rounded-square) -->
+              <button type="button" id="vmVoiceStop" style="flex:0 0 auto;width:34px;height:34px;border-radius:10px;background:transparent;border:1px solid rgba(255,255,255,0.35);color:#e2e8f0;cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:16px;line-height:1;">□</button>
+
+              <!-- Far-right: Send (bright blue circle, up arrow) -->
+              <button type="button" id="vmVoiceSend" style="flex:0 0 auto;width:34px;height:34px;border-radius:50%;background:#00d4ff;border:none;color:#003642;cursor:pointer;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:15px;line-height:1;box-shadow:0 0 14px rgba(0,212,255,0.45);">↑</button>
+            </div>
+          </div>
         </div><!-- /composer -->
       </div>
     </div>
@@ -12884,33 +12903,290 @@ async function tryTranscribeRecording() {
     resetMicState();
 }
 
-function toggleVoice() {
-    if (!speechRecognitionSupported()) {
-        alert("Voice input isn't supported in this browser. Chrome, Edge, or Android Chrome work best.");
+// ─── ValleyMind v48: floating dark pill voice recorder (MediaRecorder + AnalyserNode) ───
+var _vpRecording = false;      // true while the pill recorder is active
+var _vpAutoSend = false;       // true = stop+transcribe then auto-send
+var _vpTranscribing = false;   // true while /api/transcribe is in flight
+var _vpStopping = false;       // true when stop() was called to transcribe (not cancel)
+var _vpMediaRecorder = null;
+var _vpAudioChunks = [];
+var _vpStream = null;
+var _vpAudioCtx = null;
+var _vpAnalyser = null;
+var _vpSource = null;
+var _vpAnimFrame = null;
+var _vpBars = [];              // bar element nodes
+var _vpBarCount = 20;
+
+function vpEl(id) { return document.getElementById(id); }
+
+function vpShowPill() {
+    var pill = vpEl("vmVoicePill");
+    var row = vpEl("composerRow");
+    if (pill) pill.style.display = "flex";
+    if (row) row.style.display = "none";
+    vpUIIdle();
+    vpWireButtons();
+}
+function vpWireButtons() {
+    var cancel = vpEl("vmVoiceCancel");
+    var stop = vpEl("vmVoiceStop");
+    var send = vpEl("vmVoiceSend");
+    if (cancel && !cancel._vpWired) { cancel._vpWired = true; cancel.onclick = function (e) { e.preventDefault(); voicePillCancel(); }; }
+    if (stop && !stop._vpWired) { stop._vpWired = true; stop.onclick = function (e) { e.preventDefault(); stopVoicePillRecording(false); }; }
+    if (send && !send._vpWired) { send._vpWired = true; send.onclick = function (e) { e.preventDefault(); stopVoicePillRecording(true); }; }
+}
+function voicePillCancel() {
+    if (!_vpRecording) return;
+    _vpRecording = false;
+    vpHidePill(); stopVoicePillMedia(); vpUIIdle();
+}
+function vpHidePill() {
+    var pill = vpEl("vmVoicePill");
+    var row = vpEl("composerRow");
+    if (pill) pill.style.display = "none";
+    if (row) row.style.display = "";
+}
+function vpUIIdle() {
+    _vpTranscribing = false;
+    var status = vpEl("vmVoiceStatus");
+    var stop = vpEl("vmVoiceStop");
+    var send = vpEl("vmVoiceSend");
+    var cancel = vpEl("vmVoiceCancel");
+    if (status) status.style.display = "none";
+    if (stop) { stop.disabled = false; stop.style.opacity = "1"; }
+    if (send) { send.disabled = false; send.style.opacity = "1"; }
+    if (cancel) { cancel.disabled = false; cancel.style.opacity = "1"; }
+    vpSetWaveLevel(0);
+}
+function vpUIRecording() {
+    var status = vpEl("vmVoiceStatus");
+    if (status) status.style.display = "none";
+    vpSetWaveLevel(0);
+    // start the analyser animation loop
+    cancelAnimationFrame(_vpAnimFrame);
+    _vpAnimFrame = requestAnimationFrame(voiceWaveLoop);
+}
+function vpUITranscribing() {
+    _vpTranscribing = true;
+    var status = vpEl("vmVoiceStatus");
+    var stop = vpEl("vmVoiceStop");
+    var send = vpEl("vmVoiceSend");
+    if (status) { status.style.display = "inline"; status.textContent = "Transcribing…"; }
+    if (stop) { stop.disabled = true; stop.style.opacity = "0.55"; }
+    if (send) { send.disabled = true; send.style.opacity = "0.55"; }
+    cancelAnimationFrame(_vpAnimFrame);
+    _vpAnimFrame = null;
+    vpSetWaveLevel(0);
+}
+function vpSetWaveLevel(level) {
+    if (!_vpBars || !_vpBars.length) return;
+    // level: 0..1 ; resting ~4px, speaking up to ~22px
+    for (var i = 0; i < _vpBars.length; i++) {
+        var bar = _vpBars[i];
+        var base = 4;
+        var max = 22;
+        // add slight per-bar variation so the wave looks organic
+        var vary = 0.5 + 0.5 * Math.sin(i * 0.9 + Date.now() * 0.002);
+        var h = base + (max - base) * Math.min(1, Math.max(0, level)) * vary;
+        bar.style.height = h + "px";
+        bar.style.opacity = level > 0.05 ? 0.95 : 0.55;
+    }
+}
+function voiceWaveLoop() {
+    if (!_vpAnalyser || !_vpRecording) return;
+    try {
+        var buf = new Uint8Array(_vpAnalyser.frequencyBinCount);
+        _vpAnalyser.getByteFrequencyData(buf);
+        var bins = buf.length;
+        var level = 0;
+        if (_vpBars.length) {
+            var step = Math.max(1, Math.floor(bins / _vpBars.length));
+            var total = 0;
+            for (var i = 0; i < _vpBars.length; i++) {
+                var idx = Math.min(bins - 1, i * step);
+                total += buf[idx] || 0;
+            }
+            level = (total / _vpBars.length) / 255;
+        }
+        vpSetWaveLevel(level);
+    } catch (e) {}
+    _vpAnimFrame = requestAnimationFrame(voiceWaveLoop);
+}
+function buildVoiceWaveBars() {
+    var container = vpEl("vmVoiceWaveform");
+    if (!container) return;
+    container.innerHTML = "";
+    _vpBars = [];
+    for (var i = 0; i < _vpBarCount; i++) {
+        var bar = document.createElement("div");
+        bar.className = "vm-vp-bar rest";
+        bar.style.height = "4px";
+        bar.style.width = "3px";
+        container.appendChild(bar);
+        _vpBars.push(bar);
+    }
+}
+function setupVoiceAnalyser(stream) {
+    try {
+        if (_vpAudioCtx) { try { _vpAudioCtx.close(); } catch (e) {} }
+        var Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return;
+        _vpAudioCtx = new Ctx();
+        _vpAnalyser = _vpAudioCtx.createAnalyser();
+        _vpAnalyser.fftSize = 256;
+        _vpAnalyser.smoothingTimeConstant = 0.4;
+        _vpSource = _vpAudioCtx.createMediaStreamSource(stream);
+        _vpSource.connect(_vpAnalyser);
+        if (_vpAudioCtx.state === "suspended") {
+            try { _vpAudioCtx.resume(); } catch (e) {}
+        }
+    } catch (e) { _vpAnalyser = null; _vpSource = null; _vpAudioCtx = null; }
+}
+function voicePillMime() {
+    if (typeof MediaRecorder === "undefined") return "";
+    if (MediaRecorder.isTypeSupported("audio/webm;codecs=opus")) return "audio/webm;codecs=opus";
+    if (MediaRecorder.isTypeSupported("audio/webm")) return "audio/webm";
+    if (MediaRecorder.isTypeSupported("audio/mp4")) return "audio/mp4";
+    return "";
+}
+function startVoicePillRecording() {
+    stopVoicePillMedia(); // clean any leftover state
+    _vpAudioChunks = [];
+    _vpAutoSend = false;
+    _vpTranscribing = false;
+    buildVoiceWaveBars();
+    vpShowPill();
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        vpHidePill();
+        _vmToast("Microphone capture isn't available in this browser.");
         return;
     }
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+        if (!_vpRecording) { try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {} return; }
+        _vpStream = stream;
+        setupVoiceAnalyser(stream);
+        var mime = voicePillMime();
+        try {
+            _vpMediaRecorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+        } catch (e) {
+            try { _vpMediaRecorder = new MediaRecorder(stream); } catch (e2) {
+                vpHidePill(); stopVoicePillMedia();
+                _vmToast("Could not start the audio recorder.");
+                return;
+            }
+        }
+        _vpMediaRecorder.ondataavailable = function (ev) {
+            if (ev.data && ev.data.size) _vpAudioChunks.push(ev.data);
+        };
+        _vpMediaRecorder.onstop = function () {
+            // MediaRecorder has flushed its final chunk. If we stopped to
+            // transcribe (Stop/Send), transcribe now; if this was a cancel,
+            // _vpStopping is false so nothing happens.
+            if (_vpStopping) {
+                _vpStopping = false;
+                setTimeout(voicePillTranscribe, 50);
+            }
+        };
+        _vpMediaRecorder.onerror = function () {
+            // recording failed; cancel cleanly and surface a readable error
+            voicePillCancel();
+            _vmToast("Audio recording failed. Try again.");
+        };
+        _vpMediaRecorder.onstop = function () {
+            // final chunks already collected via ondataavailable; handled by stopVoicePillRecording
+        };
+        _vpMediaRecorder.start(200);
+        vpUIRecording();
+    }).catch(function (err) {
+        vpHidePill(); stopVoicePillMedia();
+        _vmToast("Microphone access denied or unavailable. " + (err && err.message ? err.message : ""));
+    });
+}
+function stopVoicePillRecording(autoSend) {
+    if (!_vpRecording) return;
+    _vpAutoSend = !!autoSend;
+    _vpRecording = false;
+    _vpStopping = true;          // tell onstop() to transcribe once flushed
+    vpUITranscribing();
+    try { if (_vpMediaRecorder && _vpMediaRecorder.state !== "inactive") _vpMediaRecorder.stop(); } catch (e) {}
+}
+function stopVoicePillMedia() {
+    _vpRecording = false;
+    _vpTranscribing = false;
+    _vpStopping = false;         // cancel: do not transcribe on stop
+    cancelAnimationFrame(_vpAnimFrame);
+    _vpAnimFrame = null;
+    try { if (_vpMediaRecorder) _vpMediaRecorder.onstop = null; } catch (e) {}
+    try { if (_vpMediaRecorder && _vpMediaRecorder.state !== "inactive") _vpMediaRecorder.stop(); } catch (e) {}
+    _vpMediaRecorder = null;
+    _vpAudioChunks = [];
+    if (_vpSource) { try { _vpSource.disconnect(); } catch (e) {} _vpSource = null; }
+    if (_vpAnalyser) { try { _vpAnalyser.disconnect(); } catch (e) {} _vpAnalyser = null; }
+    if (_vpAudioCtx) { try { _vpAudioCtx.close(); } catch (e) {} _vpAudioCtx = null; }
+    if (_vpStream) {
+        try { _vpStream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+        _vpStream = null;
+    }
+}
+function voicePillTranscribe() {
+    if (!_vpAudioChunks || !_vpAudioChunks.length) {
+        // No audio captured at all: restore composer cleanly.
+        vpHidePill(); stopVoicePillMedia(); vpUIIdle();
+        _vmToast("No audio was captured. Try speaking closer to the mic.");
+        return;
+    }
+    var blob = new Blob(_vpAudioChunks, { type: "audio/webm" });
+    var fd = new FormData();
+    fd.append("file", blob, "recording.webm");
+    fd.append("preserve_slang", "true");
+    fetch("/api/transcribe", { method: "POST", body: fd, credentials: "include" })
+        .then(function (resp) {
+            if (!resp.ok) {
+                throw new Error("server " + resp.status);
+            }
+            return resp.json().catch(function () { return {}; });
+        })
+        .then(function (json) {
+            var input = vpEl("chatInput");
+            var text = (json && json.text) ? String(json.text).trim() : "";
+            var err = (json && json.error) ? String(json.error) : "";
+            vpHidePill(); stopVoicePillMedia(); vpUIIdle();
+            if (err || !text) {
+                _vmToast(err || "Transcription returned empty text. Try again.");
+                return;
+            }
+            if (input) {
+                input.value = text;
+                if (typeof autoGrowInput === "function") autoGrowInput();
+                input.scrollTop = input.scrollHeight;
+                try { input.setSelectionRange(input.value.length, input.value.length); } catch (e) {}
+            }
+            if (_vpAutoSend && text) {
+                try { window.send(); } catch (e) { _vmToast("Transcribed, but send failed."); }
+            }
+        })
+        .catch(function (err) {
+            vpHidePill(); stopVoicePillMedia(); vpUIIdle();
+            _vmToast("Transcription request failed: " + (err && err.message ? err.message : err));
+        });
+}
+function toggleVoice() {
     // Unlock playback on this tap so the reply plays its assigned Qwen voice
     // rather than being blocked (and falling back to the device's own voice).
     unlockPersonaAudio();
-    if (_listening) {
-        // Second tap while recording: stop and convert buffer -> append to textarea.
-        _userWantsMic = false;
-        if (_sttRestartTimer) { clearTimeout(_sttRestartTimer); _sttRestartTimer = null; }
-        if (_sttWatchdogTimer) { clearTimeout(_sttWatchdogTimer); _sttWatchdogTimer = null; }
-        stopAndConvert();
+    if (_vpRecording) {
+        stopVoicePillRecording(false);
         return;
     }
-    // First tap: start recording, userWantsMic = true. Fresh buffer.
-    _sttCommitted = "";
-    _sttInterim = "";
-    _sttRestartCount = 0;
-    _sttLastError = "";
-    _userWantsMic = true;
-    _dictating = true;
-    showDictationBar();
-    startDictationRecorder();
-    startListening();
+    _vpRecording = true;
+    startVoicePillRecording();
 }
+
+// expose for inline HTML handlers
+window.startVoicePillRecording = startVoicePillRecording;
+window.stopVoicePillRecording = stopVoicePillRecording;
+window.stopVoicePillMedia = stopVoicePillMedia;
 
 function startListening() {
     if (_listening || !speechRecognitionSupported()) return;
