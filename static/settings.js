@@ -3874,6 +3874,134 @@ window.VMRichRender = (function () {
       return '<vm-copybox>' + content + '</vm-copybox>';
     });
 
+    // Extract vm-card fenced JSON blocks before marked. Closed blocks render to
+    // compact cards; an unclosed trailing fence (live stream) becomes a safe
+    // "Preparing card?" placeholder so raw JSON never flashes into the bubble.
+    var vmCardStore = [];
+    function _vmEsc(v) { return escapeHtml(String(v == null ? "" : v)); }
+    function _vmIconSvg(kind) {
+      var icons = {
+        reminder: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22a2 2 0 0 0 2-2H10a2 2 0 0 0 2 2Z"/><path d="M18 16v-5a6 6 0 1 0-12 0v5l-2 2h16Z"/></svg>',
+        warning: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>',
+        takeaway: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 14.9 8.9 21 10 16.5 14.4 17.8 20.5 12 17 6.2 20.5 7.5 14.4 3 10 9.1 8.9z"/></svg>',
+        copy: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>',
+        message: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>'
+      };
+      return icons[kind] || icons.takeaway;
+    }
+    function _vmInitials(name) {
+      var parts = String(name || "").trim().split(/\s+/).filter(Boolean);
+      var out = ((parts[0] || "?").charAt(0) + (parts[1] ? parts[1].charAt(0) : (parts[0] || "").charAt(1) || "")).toUpperCase();
+      return _vmEsc(out || "?");
+    }
+    function _vmRenderVmCard(obj) {
+      if (!obj || typeof obj !== "object") return "";
+      var type = String(obj.type || "");
+      if (type === "entity_group") {
+        var items = Array.isArray(obj.items) ? obj.items.slice(0, 8) : [];
+        if (!items.length) return "";
+        var cards = items.map(function (it) {
+          it = it || {};
+          var name = _vmEsc(it.name || "Unknown");
+          var subtitle = _vmEsc(it.subtitle || "");
+          var desc = _vmEsc(it.description || "");
+          var q = String(it.image_query || it.name || "").trim();
+          var h = String(it.subtitle || "").trim();
+          return '<div class="vm-card-entity" data-vm-image-query="' + _vmEsc(q) + '" data-vm-image-hint="' + _vmEsc(h) + '">' +
+            '<div class="vm-card-entity-media">' +
+              '<div class="vm-card-entity-fallback" aria-hidden="true">' + _vmInitials(it.name) + '</div>' +
+              '<img class="vm-card-entity-img" alt="' + name + '" loading="lazy" decoding="async" />' +
+            '</div>' +
+            '<div class="vm-card-entity-body">' +
+              '<div class="vm-card-entity-name">' + name + '</div>' +
+              (subtitle ? '<div class="vm-card-entity-sub">' + subtitle + '</div>' : '') +
+              (desc ? '<div class="vm-card-entity-desc">' + desc + '</div>' : '') +
+            '</div>' +
+          '</div>';
+        }).join("");
+        return '<div class="vm-card vm-card-entity-group" data-vm-card="entity_group">' + cards + '</div>';
+      }
+      if (type === "info_card") {
+        var title = _vmEsc(obj.title || "Info");
+        var badge = _vmEsc(obj.badge || "");
+        var body = _vmEsc(obj.body || "");
+        var footer = _vmEsc(obj.footer || "");
+        return '<div class="vm-card vm-card-info" data-vm-card="info_card">' +
+          '<div class="vm-card-info-head">' +
+            '<div class="vm-card-info-title">' + title + '</div>' +
+            (badge ? '<span class="vm-card-info-badge">' + badge + '</span>' : '') +
+          '</div>' +
+          (body ? '<div class="vm-card-info-body">' + body + '</div>' : '') +
+          (footer ? '<div class="vm-card-info-footer">' + footer + '</div>' : '') +
+        '</div>';
+      }
+      if (type === "highlight_card") {
+        var tone = String(obj.tone || "takeaway").toLowerCase();
+        if (tone !== "reminder" && tone !== "warning" && tone !== "takeaway") tone = "takeaway";
+        var hTitle = _vmEsc(obj.title || (tone === "reminder" ? "Reminder" : tone === "warning" ? "Warning" : "Key takeaway"));
+        var hBody = _vmEsc(obj.body || "");
+        return '<div class="vm-card vm-card-highlight vm-tone-' + tone + '" data-vm-card="highlight_card">' +
+          '<div class="vm-card-highlight-head">' + _vmIconSvg(tone) + '<span class="vm-card-highlight-title">' + hTitle + '</span></div>' +
+          (hBody ? '<div class="vm-card-highlight-body">' + hBody + '</div>' : '') +
+        '</div>';
+      }
+      if (type === "comparison_card") {
+        var cTitle = _vmEsc(obj.title || "Comparison");
+        var cItems = Array.isArray(obj.items) ? obj.items.slice(0, 4) : [];
+        if (!cItems.length) return "";
+        var cols = cItems.map(function (it) {
+          it = it || {};
+          var name = _vmEsc(it.name || "Option");
+          var subtitle = _vmEsc(it.subtitle || "");
+          var points = Array.isArray(it.points) ? it.points.slice(0, 6) : [];
+          var lis = points.map(function (p) { return '<li>' + _vmEsc(p) + '</li>'; }).join("");
+          return '<div class="vm-card-compare-item">' +
+            '<div class="vm-card-compare-name">' + name + '</div>' +
+            (subtitle ? '<div class="vm-card-compare-sub">' + subtitle + '</div>' : '') +
+            (lis ? '<ul class="vm-card-compare-points">' + lis + '</ul>' : '') +
+          '</div>';
+        }).join("");
+        return '<div class="vm-card vm-card-comparison" data-vm-card="comparison_card">' +
+          '<div class="vm-card-comparison-title">' + cTitle + '</div>' +
+          '<div class="vm-card-comparison-grid">' + cols + '</div>' +
+        '</div>';
+      }
+      if (type === "message_card") {
+        var label = _vmEsc(obj.label || "Message");
+        var body = _vmEsc(obj.body || "");
+        var raw = String(obj.body || "");
+        return '<div class="vm-card vm-card-message" data-vm-card="message_card">' +
+          '<div class="vm-card-message-head">' +
+            '<div class="vm-card-message-label">' + _vmIconSvg("message") + '<span>' + label + '</span></div>' +
+            '<button type="button" class="vm-card-copy-btn" data-copy-text="' + _vmEsc(raw).replace(/"/g, "&quot;") + '">' + _vmIconSvg("copy") + '<span class="vm-card-copy-label">Copy</span></button>' +
+          '</div>' +
+          '<div class="vm-card-message-body">' + body + '</div>' +
+        '</div>';
+      }
+      return "";
+    }
+    function _vmCardToken(html) {
+      var idx = vmCardStore.length;
+      vmCardStore.push(html);
+      return "\n\n\uFFF6V" + idx + "\uFFF6V\n\n";
+    }
+    // Closed ```vm-card fences
+    t = t.replace(/```vm-card\s*([\s\S]*?)```/gi, function (m, body) {
+      var raw = String(body || "").trim();
+      try {
+        var obj = JSON.parse(raw);
+        var html = _vmRenderVmCard(obj);
+        if (html) return _vmCardToken(html);
+      } catch (e) { /* fall through to readable fallback */ }
+      // Parse failed after close: keep content readable (never blank).
+      var fallback = _vmEsc(raw).replace(/\n/g, "<br>");
+      return _vmCardToken('<div class="vm-card vm-card-fallback" data-vm-card="fallback"><div class="vm-card-fallback-label">Card</div><div class="vm-card-fallback-body">' + fallback + '</div></div>');
+    });
+    // Unclosed trailing ```vm-card fence (streaming) -> pulsing placeholder.
+    t = t.replace(/```vm-card[\s\S]*$/i, function () {
+      return _vmCardToken('<div class="vm-card vm-card-pending" data-vm-card="pending" aria-live="polite"><span class="vm-card-pending-dot"></span><span class="vm-card-pending-dot"></span><span class="vm-card-pending-dot"></span><span class="vm-card-pending-text">Preparing card\u2026</span></div>');
+    });
+
     // Extract stage-3 elements before marked processes the text.
     t = _stage3Extract(t);
     var citeStore = [];
@@ -3919,6 +4047,12 @@ window.VMRichRender = (function () {
     var safe = sanitizeHtml(html);
     // vm-fix19 item 10: strip stray unrendered markdown markers (not in code)
     try { safe = _stripStrayMarkdown(safe); } catch (e) {}
+    // Restore vm-card blocks (rendered post-sanitize; our own escaped HTML).
+    if (vmCardStore.length) {
+      safe = safe.replace(/\uFFF6V(\d+)\uFFF6V/g, function (m, idx) {
+        return vmCardStore[+idx] || "";
+      });
+    }
     // Restore structured entity rows as one grouped logo-left card list.
     if (entityParts.items.length) {
       var firstEntity = true;
@@ -3931,11 +4065,52 @@ window.VMRichRender = (function () {
     return safe;
   }
 
+  var _vmImageCache = (window.__vmEntityImageCache = window.__vmEntityImageCache || new Map());
+  function hydrateVmCards(rootEl) {
+    if (!rootEl || !rootEl.querySelectorAll) return;
+    var nodes = rootEl.querySelectorAll('.vm-card-entity[data-vm-image-query]');
+    for (var i = 0; i < nodes.length; i++) {
+      (function (node) {
+        if (!node || node.getAttribute('data-vm-image-done') === '1') return;
+        var q = String(node.getAttribute('data-vm-image-query') || '').trim();
+        if (!q) { node.setAttribute('data-vm-image-done', '1'); return; }
+        var hint = String(node.getAttribute('data-vm-image-hint') || '').trim();
+        var key = (q + '|' + hint).toLowerCase();
+        var img = node.querySelector('.vm-card-entity-img');
+        if (!img) { node.setAttribute('data-vm-image-done', '1'); return; }
+        function apply(url) {
+          node.setAttribute('data-vm-image-done', '1');
+          if (!url || typeof url !== 'string' || url.indexOf('https://') !== 0) return;
+          img.onload = function () { node.classList.add('has-image'); };
+          img.onerror = function () { node.classList.remove('has-image'); img.removeAttribute('src'); };
+          img.src = url;
+          if (img.complete && img.naturalWidth > 0) node.classList.add('has-image');
+        }
+        if (_vmImageCache.has(key)) { apply(_vmImageCache.get(key)); return; }
+        var inflight = _vmImageCache.get('__p__' + key);
+        if (inflight && typeof inflight.then === 'function') { inflight.then(apply).catch(function () { apply(null); }); return; }
+        node.setAttribute('data-vm-image-done', '1'); // mark early to prevent streaming re-render spam
+        var p = fetch('/api/entity-image?q=' + encodeURIComponent(q) + '&hint=' + encodeURIComponent(hint), { credentials: 'same-origin' })
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (d) {
+            var url = d && typeof d.url === 'string' && d.url.indexOf('https://') === 0 ? d.url : null;
+            _vmImageCache.set(key, url);
+            _vmImageCache.delete('__p__' + key);
+            return url;
+          })
+          .catch(function () { _vmImageCache.set(key, null); _vmImageCache.delete('__p__' + key); return null; });
+        _vmImageCache.set('__p__' + key, p);
+        p.then(apply);
+      })(nodes[i]);
+    }
+  }
+
   return {
     render: render,
     renderEntityLogoList: renderEntityLogoList,
     hydrateCitePills: hydrateCitePills,
     hydrateEntityCards: hydrateEntityCards,
+    hydrateVmCards: hydrateVmCards,
     findSourceForCitation: findSourceForCitation,
     decodeEntities: decodeEntities,
     sourceSlug: sourceSlug
@@ -4334,7 +4509,8 @@ window.VMEnrichAssistantReply = function (bub, fullText, sourceMetadata, sources
     // so raw ** * # - symbols never appear unrendered. Only truly plain
     // short answers with no markdown markers stay as plain text.
     var hasMd = /\*\*|\*[^*]|^#{1,6}\s|^[-*+]\s|^\d+\.\s|```|~~~|\|.*\|.*\n.*\|[-: ]|^>\s|\[.+\]\(.+\)|^---+$/m.test(t);
-    var hasEntity = /\[\[(?:ENTITY|CARD):/i.test(t);
+    var hasEntity = /\[\[(?:ENTITY|CARD):/i.test(t) || /```vm-card/i.test(t);
+    var hasVmCard = /```vm-card/i.test(t);
     var hasCitation = /【[^】]+】|\[[A-Za-z][A-Za-z0-9 .&'\-]{1,40}\](?!\()/m.test(t);
     if (fmt === "plain" && !hasMd && !hasEntity && !hasCitation) return;
     var pillSources = (Array.isArray(sourceMetadata) && sourceMetadata.length)
@@ -4354,6 +4530,11 @@ window.VMEnrichAssistantReply = function (bub, fullText, sourceMetadata, sources
     // and links in place so a late logo payload is never missed.
     if (pillSources.length && typeof window.VMRichRender.hydrateEntityCards === "function") {
       window.VMRichRender.hydrateEntityCards(bub, pillSources);
+    }
+
+    // Hydrate vm-card entity thumbnails (client-cached, no spam during re-renders).
+    if ((hasVmCard || (bub.querySelector && bub.querySelector('.vm-card-entity[data-vm-image-query]'))) && typeof window.VMRichRender.hydrateVmCards === "function") {
+      window.VMRichRender.hydrateVmCards(bub);
     }
     // Wrap tables for horizontal scrolling on mobile/desktop without dropping content.
     window.VMWrapReplyTables(bub);

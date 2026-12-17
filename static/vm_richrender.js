@@ -607,8 +607,20 @@
           return;
         }
         var copyId = attr(node, "data-copy-id");
+        var copyTextAttr = attr(node, "data-copy-text");
         var downloadUrl = attr(node, "data-download-url");
         var regeneratePrompt = attr(node, "data-regenerate-prompt");
+        if (copyTextAttr && !copyId) {
+          event.preventDefault();
+          var btn = node;
+          var textToCopy = copyTextAttr;
+          copyText(textToCopy).then(function (ok) {
+            var label = btn.querySelector ? btn.querySelector('.vm-card-copy-label') : null;
+            if (label) label.textContent = ok ? 'Copied' : 'Copy failed';
+            setTimeout(function(){ if(label) label.textContent = 'Copy'; }, 1400);
+          });
+          return;
+        }
         if (copyId || downloadUrl || regeneratePrompt) {
           if (!node.__vmRichActionBound) {
             bindActions(node.parentNode || document);
@@ -628,6 +640,7 @@
     var originalSelect = selector.select;
     selector.select = function (text) {
       if (text && /\[\[(?:IMAGE_CARD|FILE_CARD|COPY_BOX|BADGE|THUMB_GRID):/i.test(String(text))) return "rich";
+      if (text && /```vm-card/i.test(String(text))) return "rich";
       return originalSelect.call(selector, text);
     };
   }

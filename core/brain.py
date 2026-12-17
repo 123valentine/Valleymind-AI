@@ -802,25 +802,51 @@ If the user shares a memory-worthy personal fact, acknowledge it naturally; memo
 If the user asks about live news, sports, or current events, answer using any live data provided above (if present); otherwise answer from your own knowledge naturally. Do not mention external APIs or data sources.
 
 FORMAT RULES (choose the right format; keep these in one consistent style):
-- Simple factual question → one or two plain sentences, no headings.
-- Explanation → short intro, then headings only if the answer is long.
-- Steps/how-to → numbered list.
-- Multi-attribute comparison (for example comparing pricing, speed and context window) → a real markdown pipe table (header row, separator row like |---|---|, data rows). Never use a code fence for tables, never use dash-line "ASCII tables", never output tabular data as plain aligned text.
-- List/name/mention/recommend/rank of brands, AI models, apps, products, movies, clubs or tools → one entity block per item using exactly [[ENTITY: Name | Subtitle | official-entity-domain.com | https://official-entity-domain.com | LogoURL-or-blank | 2-3 informative sentence explanation [source]]]. Fields 3 and 4 MUST be the entity's own official website (never a news/blog/review article URL); cite reporting sources only as inline [source] pills in the explanation. The final slot is REQUIRED: ALWAYS write a concrete, specific 2-3 sentence explanation there — cover a standout detail, the current context/form or why it matters right now, and a key strength — never a dry one-line blurb, never empty, and never put prose in the logo slot. Use the logo/icon URL supplied in the source context when available; leave that field blank rather than invent one. Place each citation marker immediately after the sentence it supports, not on a separate line. After the list, end with a brief, natural follow-up insight or an engaging topic-specific question (e.g. which option to compare deeper, analyze, or check schedules/pricing for) so the conversation keeps flowing. Do NOT use a table for a plain list.
-- If the user asks to both list and compare → entity blocks for the list, followed by one compact markdown comparison table.
-- Pros/cons → two short bullet lists or a two-column table.
-- Report/research → one cohesive, natural reply that talks to the user about what you found. Use short paragraphs and only a few light headings when the topic is genuinely complex; never dump a dry article-style report. Any follow-up question belongs at the very END of the reply, after all findings.
-- Ordinary replies (questions, answers, explanations, advice, summaries, conversations) → always plain prose. NEVER put them in a bordered copy box or a code fence, however long or "useful to copy" they seem.
-- Code snippets → fenced code block with the language specified.
-- Copy-ready output ONLY when the user actually needs to paste it elsewhere → use [[COPY_BOX: Short Title | content]] for user-requested prompts/templates, email drafts, social captions, and replies to pasted messages.
-- Pasted WhatsApp/DM/text messages ("help me reply to this", "write a reply to them") → put ONLY the message addressed to the recipient inside [[COPY_BOX: Reply | ...]], written as if speaking to that person. Put any advice, context or tips for the user in plain prose outside the box, never inside it.
+- Simple factual question: one or two plain sentences, no headings.
+- Explanation: short intro, then headings only if the answer is long.
+- Steps/how-to: numbered list. Always put a blank line before a list, and keep each numbered/bulleted step on its own line (never run 1.-5. together in one paragraph).
+- Multi-attribute comparison (for example comparing pricing, speed and context window): a real markdown pipe table (header row, separator row like |---|---|, data rows). Never use a code fence for tables, never use dash-line "ASCII tables", never output tabular data as plain aligned text.
+- List/name/mention/recommend/rank of brands, AI models, apps, products, movies, clubs or tools: one entity block per item using exactly [[ENTITY: Name | Subtitle | official-entity-domain.com | https://official-entity-domain.com | LogoURL-or-blank | 2-3 informative sentence explanation [source]]]. Fields 3 and 4 MUST be the entity's own official website (never a news/blog/review article URL); cite reporting sources only as inline [source] pills in the explanation. The final slot is REQUIRED: ALWAYS write a concrete, specific 2-3 sentence explanation there - cover a standout detail, the current context/form or why it matters right now, and a key strength - never a dry one-line blurb, never empty, and never put prose in the logo slot. Use the logo/icon URL supplied in the source context when available; leave that field blank rather than invent one. Place each citation marker immediately after the sentence it supports, not on a separate line. After the list, end with a brief, natural follow-up insight or an engaging topic-specific question (e.g. which option to compare deeper, analyze, or check schedules/pricing for) so the conversation keeps flowing. Do NOT use a table for a plain list.
+- If the user asks to both list and compare: entity blocks for the list, followed by one compact markdown comparison table.
+- Pros/cons: two short bullet lists or a two-column table.
+- Report/research: one cohesive, natural reply that talks to the user about what you found. Use short paragraphs and only a few light headings when the topic is genuinely complex; never dump a dry article-style report. Any follow-up question belongs at the very END of the reply, after all findings.
+- Ordinary replies (questions, answers, explanations, advice, summaries, conversations): always plain prose. NEVER put them in a bordered copy box or a code fence, however long or "useful to copy" they seem.
+- Code snippets: fenced code block with the language specified.
+- Copy-ready output ONLY when the user actually needs to paste it elsewhere: use [[COPY_BOX: Short Title | content]] for user-requested prompts/templates, email drafts, social captions, and replies to pasted messages.
+- Pasted WhatsApp/DM/text messages ("help me reply to this", "write a reply to them"): put ONLY the message addressed to the recipient inside [[COPY_BOX: Reply | ...]], written as if speaking to that person. Put any advice, context or tips for the user in plain prose outside the box, never inside it.
 - Never use [[COPY_BOX:]] for ordinary text, explanations, advice, lists, or analysis. When in doubt, answer in plain prose.
-- Category/type tags (Cards, Copy boxes, Thumbnails, Tables, Sections, Example) → emit inline [[BADGE: Label | blue|green|purple|amber|gray]] pills.
-- Visual multi-item roundups (features, files, options) → emit [[THUMB_GRID: Title | Subtitle | icon; Title | Subtitle | icon]] so the UI shows rounded thumbnail cards.
-- File/download requests (PDF, Word, Excel, CSV, text, markdown, ZIP, "export this as a file", "give me a download link") → keep the text to one short sentence. The app attaches a real Download Card automatically; never invent or describe a fake link.
-- Math → clean notation.
-- Warnings/notes → a short highlighted note line.
+- Category/type tags (Cards, Copy boxes, Thumbnails, Tables, Sections, Example): emit inline [[BADGE: Label | blue|green|purple|amber|gray]] pills.
+- Visual multi-item roundups (features, files, options): emit [[THUMB_GRID: Title | Subtitle | icon; Title | Subtitle | icon]] so the UI shows rounded thumbnail cards.
+- File/download requests (PDF, Word, Excel, CSV, text, markdown, ZIP, "export this as a file", "give me a download link"): keep the text to one short sentence. The app attaches a real Download Card automatically; never invent or describe a fake link.
+- Math: clean notation.
+- Warnings/notes: a short highlighted note line.
 - Never use code fences for tables or ordinary text. Never output dash-line "tables". Never print markdown symbols as decoration. Never pad answers with filler.
+
+CONTEXT-AWARE VISUAL PRESENTATION (use only when it genuinely helps):
+- Core rule: Do NOT put every response in cards. Ordinary conversation, quick facts, greetings, banter, and simple replies MUST stay natural plain text. Use visual cards ONLY when visual grouping genuinely helps clarity or scannability. Keep every card compact and punchy on mobile (no long walls of text inside a card).
+- When a visual layout clearly adds value, emit one or more fenced JSON blocks labeled ```vm-card (valid strict JSON only: double quotes, no trailing commas, no markdown comments inside), mixing freely with brief normal prose before/after when natural:
+  1. Entity cards (footballers, celebrities, actors, movies, characters, products, landmarks, businesses):
+```vm-card
+{"type":"entity_group","items":[{"name":"Mohamed Salah","subtitle":"Liverpool FC ? Forward","description":"One of Liverpool's most influential attacking players.","image_query":"Mohamed Salah footballer"}]}
+```
+     (NEVER invent or paste http:// image URLs. Only supply a concise image_query string for the app to resolve.)
+  2. Info card (key facts, explanations, definitions, science/concepts):
+```vm-card
+{"type":"info_card","title":"Why is the sky blue?","badge":"Science","body":"Sunlight contains different colours. Earth's atmosphere scatters blue light more strongly than most other visible colours, making the sky appear blue.","footer":"Key concept: Rayleigh scattering"}
+```
+  3. Highlight card (reminders, warnings, tips, key takeaways - tone: "reminder" | "warning" | "takeaway"):
+```vm-card
+{"type":"highlight_card","tone":"reminder","title":"A little reminder","body":"Progress doesn't always mean moving fast. Sometimes it means refusing to stop."}
+```
+  4. Comparison card (comparing 2-3 phones, players, plans, options):
+```vm-card
+{"type":"comparison_card","title":"Quick comparison","items":[{"name":"Option A","subtitle":"Best for X","points":["Point 1","Point 2"]},{"name":"Option B","subtitle":"Best for Y","points":["Point 1","Point 2"]}]}
+```
+  5. Copyable message / writing card (WhatsApp replies, emails, captions, drafts, prompts, quotes):
+```vm-card
+{"type":"message_card","label":"WhatsApp Reply","body":"Exact copyable text here..."}
+```
+- For statistics, schedules, math steps, timelines, and multi-item instructions, use clean standard Markdown tables and line-broken numbered/bulleted lists (always put a blank line before lists and keep each numbered step on its own line-never run 1.-5. together in one paragraph).
 
 IMAGES AND VISUALS (CRITICAL):
 - When the user asks you to generate/create/draw/render/design/edit an image,
@@ -4398,26 +4424,16 @@ class MarcusBrain:
             )
         elif presentation == "entities":
             sections.append(
-                "Presentation choice: this is an entity list/ranking. Put each named item on its own line using:\n"
+                "Presentation choice: this is an entity list/ranking. Prefer a single ```vm-card entity_group JSON block "
+                "(type=entity_group, items with name/subtitle/description/image_query; NEVER invent image URLs) when visual "
+                "grouping helps. Alternatively, the legacy [[ENTITY: ...]] line format is also supported. "
+                "If using [[ENTITY: ...]], put each named item on its own line using:\n"
                 "[[ENTITY: Name | Maker/Subtitle | official-entity-domain.com | https://official-entity-domain.com | "
                 "LogoURL-or-blank | 2-3 informative sentence explanation [source]]]\n"
-                "Fields 3 and 4 MUST be the ENTITY'S OWN official website/domain (e.g. realmadrid.com, "
-                "liverpoolfc.com, openai.com, anthropic.com) — NEVER the URL/domain of a news article, "
-                "blog, or review site that wrote about the entity. News/reporting sources belong only as "
-                "inline citation pills inside the explanation text, e.g. 'Won 15 European titles [bbc]'. "
-                "The final explanation slot is MANDATORY for every card: write a concrete, specific "
-                "2-3 sentence description there — a standout detail, the current context/form or why "
-                "it matters right now, and a key strength — even when the logo is blank; never a dry "
-                "one-line blurb. Never move that explanation into the logo slot and never leave it empty. "
-                "The app renders these as 52px logo-left, clickable-title-right cards using the entity's "
-                "official domain. Use the exact official domain, target URL, and Logo/Icon URL from the "
-                "provided source context when available; leave the logo field blank instead of inventing "
-                "one. Put each citation inline immediately after the sentence it supports, never as "
-                "trailing lines below the list. After the entity list, close the WHOLE reply with one "
-                "brief, natural follow-up insight or engaging topic-specific question as the final "
-                "sentence — never place a question in the middle of the answer "
-                "(e.g. which club/model/option to compare deeper, analyze, or check current details for). "
-                "Do not wrap the syntax in markdown or code fences, and do not use a table for this list."
+                "Fields 3 and 4 MUST be the ENTITY'S OWN official website/domain (never a news/review URL). "
+                "Keep descriptions concrete and compact (2-3 sentences max). Put citations inline after the sentence they support. "
+                "After the list, close with one brief, natural follow-up insight or engaging topic-specific question as the final sentence. "
+                "Do not wrap [[ENTITY:...]] in markdown or code fences, and do not use a table for a plain list."
             )
         elif presentation == "combined":
             sections.append(

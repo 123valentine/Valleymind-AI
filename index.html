@@ -2927,9 +2927,74 @@
      bubble is shrink-to-fit and a wide table widens the whole message. */
   .assistant-message .bubble.ai-rich.has-table{ width:100%; max-width:100%; min-width:0; }
   /* Rich response tables: keep complete, readable, and horizontally scrollable on narrow screens */
-  .bubble .vm-table-wrap{width:100%;max-width:100%;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;margin:10px 0;border-radius:10px;}
-  .bubble .vm-table-wrap table{margin:0 !important;min-width:0;max-width:none;width:100%;display:table;}
-  .bubble .vm-table-wrap th,.bubble .vm-table-wrap td{white-space:normal;overflow-wrap:break-word;word-break:normal;}
+  .bubble .vm-table-wrap{width:100%;max-width:100%;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;margin:10px 0;border-radius:10px;border:1px solid rgba(255,255,255,0.08);}
+  .bubble .vm-table-wrap table{margin:0 !important;min-width:0;max-width:none;width:100%;display:table;border-collapse:collapse;}
+  .bubble .vm-table-wrap th,.bubble .vm-table-wrap td{white-space:normal;overflow-wrap:break-word;word-break:normal;padding:10px 12px;border-bottom:1px solid rgba(255,255,255,0.08);vertical-align:top;}
+  .bubble .vm-table-wrap th{font-weight:700;color:#e2e8f0;background:rgba(255,255,255,0.03);border-bottom:1px solid rgba(255,255,255,0.16);}
+  .bubble .vm-table-wrap tr:last-child td{border-bottom:none;}
+  /* v52: list spacing + table defaults (fix collapsed numbered lists) */
+  .bubble ol,.bubble ul{margin:10px 0;padding-left:1.35em;}
+  .bubble li{margin:6px 0;line-height:1.55;}
+  .bubble li > p{margin:0.15em 0;}
+  .bubble table{border-collapse:collapse;width:100%;margin:10px 0;}
+  .bubble th,.bubble td{padding:10px 12px;border-bottom:1px solid rgba(255,255,255,0.08);vertical-align:top;text-align:left;}
+  .bubble th{font-weight:700;color:#e2e8f0;border-bottom:1px solid rgba(255,255,255,0.16);}
+  .bubble tr:last-child td{border-bottom:none;}
+
+  /* v52: Context-Aware Visual Presentation cards */
+  .vm-card{margin:10px 0;}
+  .vm-card-entity-group{display:grid;grid-template-columns:1fr;gap:10px;margin:10px 0;}
+  @media (min-width: 720px){.vm-card-entity-group{grid-template-columns:repeat(auto-fit,minmax(260px,1fr));}}
+  .vm-card-entity{display:flex;align-items:center;gap:14px;padding:12px;border-radius:16px;background:#141821;border:1px solid rgba(255,255,255,0.10);min-width:0;}
+  .vm-card-entity-media{width:72px;height:72px;flex:0 0 72px;border-radius:12px;overflow:hidden;position:relative;background:linear-gradient(180deg,#1e293b,#0f172a);border:1px solid rgba(255,255,255,0.08);}
+  .vm-card-entity-fallback{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font:700 20px/1 Inter,system-ui,sans-serif;color:#cbd5e1;letter-spacing:.02em;}
+  .vm-card-entity-img{position:absolute;inset:0;width:72px;height:72px;object-fit:cover;object-position:top center;display:block;opacity:0;transition:opacity .22s ease;}
+  .vm-card-entity.has-image .vm-card-entity-img{opacity:1;}
+  .vm-card-entity.has-image .vm-card-entity-fallback{opacity:0;}
+  .vm-card-entity-body{min-width:0;flex:1;}
+  .vm-card-entity-name{font:700 15px/1.25 Inter,system-ui,sans-serif;color:#f1f5f9;margin:0;}
+  .vm-card-entity-sub{font:500 12px/1.35 Inter,system-ui,sans-serif;color:#94a3b8;margin-top:3px;}
+  .vm-card-entity-desc{font:400 13px/1.5 Inter,system-ui,sans-serif;color:#cbd5e1;margin-top:6px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}
+
+  .vm-card-info,.vm-card-highlight,.vm-card-comparison,.vm-card-message,.vm-card-fallback{background:#141821;border:1px solid rgba(255,255,255,0.10);border-radius:16px;padding:14px 16px;}
+  .vm-card-info-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:8px;}
+  .vm-card-info-title,.vm-card-comparison-title,.vm-card-highlight-title{font:700 15px/1.3 Inter,system-ui,sans-serif;color:#f1f5f9;}
+  .vm-card-info-badge{flex:0 0 auto;padding:4px 10px;border-radius:999px;background:rgba(56,189,248,0.16);color:#7dd3fc;font:700 11px/1 Inter,system-ui,sans-serif;white-space:nowrap;}
+  .vm-card-info-body,.vm-card-highlight-body,.vm-card-fallback-body{font:400 14px/1.55 Inter,system-ui,sans-serif;color:#dbe4ee;white-space:pre-wrap;}
+  .vm-card-info-footer{margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.08);font:500 12px/1.45 Inter,system-ui,sans-serif;color:#94a3b8;}
+
+  .vm-card-highlight-head{display:flex;align-items:center;gap:8px;margin-bottom:8px;color:#7dd3fc;}
+  .vm-card-highlight.vm-tone-reminder{background:rgba(16,185,129,0.08);border-color:rgba(16,185,129,0.22);}
+  .vm-card-highlight.vm-tone-reminder .vm-card-highlight-head{color:#6ee7b7;}
+  .vm-card-highlight.vm-tone-warning{background:rgba(245,158,11,0.08);border-color:rgba(245,158,11,0.22);}
+  .vm-card-highlight.vm-tone-warning .vm-card-highlight-head{color:#fcd34d;}
+  .vm-card-highlight.vm-tone-takeaway{background:rgba(0,212,255,0.08);border-color:rgba(0,212,255,0.22);}
+  .vm-card-highlight.vm-tone-takeaway .vm-card-highlight-head{color:#7dd3fc;}
+
+  .vm-card-comparison-title{margin-bottom:10px;}
+  .vm-card-comparison-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;}
+  @media (max-width: 400px){.vm-card-comparison-grid{grid-template-columns:1fr;}}
+  .vm-card-compare-item{min-width:0;padding:10px 0;border-top:1px solid rgba(255,255,255,0.08);}
+  @media (min-width: 401px){.vm-card-compare-item{padding:0 10px;border-top:none;border-left:1px solid rgba(255,255,255,0.08);} .vm-card-compare-item:first-child{padding-left:0;border-left:none;}}
+  .vm-card-compare-name{font:700 14px/1.3 Inter,system-ui,sans-serif;color:#f1f5f9;}
+  .vm-card-compare-sub{font:500 12px/1.35 Inter,system-ui,sans-serif;color:#94a3b8;margin-top:3px;}
+  .vm-card-compare-points{margin:8px 0 0;padding-left:18px;color:#dbe4ee;}
+  .vm-card-compare-points li{margin:6px 0;font:400 13px/1.5 Inter,system-ui,sans-serif;}
+
+  .vm-card-message{padding:0;overflow:hidden;}
+  .vm-card-message-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;border-bottom:1px solid rgba(255,255,255,0.08);background:rgba(255,255,255,0.02);}
+  .vm-card-message-label{display:flex;align-items:center;gap:8px;font:600 13px/1.2 Inter,system-ui,sans-serif;color:#e2e8f0;min-width:0;}
+  .vm-card-copy-btn{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border-radius:10px;border:1px solid rgba(255,255,255,0.12);background:rgba(255,255,255,0.04);color:#cbd5e1;font:600 12px/1 Inter,system-ui,sans-serif;cursor:pointer;flex:0 0 auto;}
+  .vm-card-copy-btn:hover{background:rgba(255,255,255,0.08);color:#fff;}
+  .vm-card-message-body{padding:14px 16px;font:400 14px/1.6 Inter,system-ui,sans-serif;color:#e2e8f0;white-space:pre-wrap;max-height:360px;overflow-y:auto;}
+
+  .vm-card-pending{display:flex;align-items:center;gap:8px;padding:14px 16px;color:#94a3b8;font:500 13px/1.4 Inter,system-ui,sans-serif;}
+  .vm-card-pending-dot{width:7px;height:7px;border-radius:50%;background:#00d4ff;opacity:.35;animation:vmCardPulse 1s ease-in-out infinite;}
+  .vm-card-pending-dot:nth-child(2){animation-delay:.15s;}
+  .vm-card-pending-dot:nth-child(3){animation-delay:.3s;}
+  .vm-card-pending-text{margin-left:4px;}
+  @keyframes vmCardPulse{0%,100%{transform:translateY(0);opacity:.35;}50%{transform:translateY(-3px);opacity:1;}}
+  .vm-card-fallback-label{font:700 12px/1 Inter,system-ui,sans-serif;color:#94a3b8;margin-bottom:8px;text-transform:uppercase;letter-spacing:.04em;}
   /* Mobile: stack the composer vertically â€” text input on top, persona
      selector directly underneath, then the mic/send row. The textarea keeps
      full width and is never pushed sideways by the selector. */
@@ -9246,6 +9311,7 @@ function _vmSpeakableText(root) {
         ".thinking-indicator", "[data-thinking]", "[data-status-el]",
         "[data-no-tts]", "[aria-hidden='true']",
         ".vm-code-card-head", ".vm-code-card-copy", ".vm-copybox button",
+        ".vm-card-copy-btn", ".vm-card-pending",
         ".msg-toolbar", ".vm-sources-bar", "script", "style"
     ].join(",");
     try {
@@ -9254,8 +9320,66 @@ function _vmSpeakableText(root) {
             if (noise[i].parentNode) noise[i].parentNode.removeChild(noise[i]);
         }
     } catch (e) {}
+    // v52: turn visual vm-card blocks into natural prose for TTS.
+    try {
+        var vmCards = clone.querySelectorAll('.vm-card[data-vm-card]');
+        for (var c = vmCards.length - 1; c >= 0; c--) {
+            var card = vmCards[c];
+            var kind = card.getAttribute('data-vm-card') || '';
+            var lines = [];
+            function _t(sel) { var n = card.querySelector(sel); return n ? String(n.textContent || '').trim() : ''; }
+            function _all(sel) { var out = []; var ns = card.querySelectorAll(sel); for (var k = 0; k < ns.length; k++) { var v = String(ns[k].textContent || '').trim(); if (v) out.push(v); } return out; }
+            if (kind === 'entity_group') {
+                var ents = card.querySelectorAll('.vm-card-entity');
+                for (var e = 0; e < ents.length; e++) {
+                    var en = ents[e];
+                    var nm = (en.querySelector('.vm-card-entity-name') || {}).textContent || '';
+                    var sb = (en.querySelector('.vm-card-entity-sub') || {}).textContent || '';
+                    var ds = (en.querySelector('.vm-card-entity-desc') || {}).textContent || '';
+                    var line = String(nm).trim();
+                    if (String(sb).trim()) line += '. ' + String(sb).trim();
+                    if (String(ds).trim()) line += '. ' + String(ds).trim();
+                    if (line.trim()) lines.push(line.trim());
+                }
+            } else if (kind === 'info_card') {
+                if (_t('.vm-card-info-title')) lines.push(_t('.vm-card-info-title'));
+                if (_t('.vm-card-info-body')) lines.push(_t('.vm-card-info-body'));
+                if (_t('.vm-card-info-footer')) lines.push(_t('.vm-card-info-footer'));
+            } else if (kind === 'highlight_card') {
+                if (_t('.vm-card-highlight-title')) lines.push(_t('.vm-card-highlight-title'));
+                if (_t('.vm-card-highlight-body')) lines.push(_t('.vm-card-highlight-body'));
+            } else if (kind === 'comparison_card') {
+                if (_t('.vm-card-comparison-title')) lines.push(_t('.vm-card-comparison-title'));
+                var cols = card.querySelectorAll('.vm-card-compare-item');
+                for (var ci = 0; ci < cols.length; ci++) {
+                    var col = cols[ci];
+                    var cn = (col.querySelector('.vm-card-compare-name') || {}).textContent || '';
+                    var cs = (col.querySelector('.vm-card-compare-sub') || {}).textContent || '';
+                    var pts = [];
+                    var lis = col.querySelectorAll('.vm-card-compare-points li');
+                    for (var li = 0; li < lis.length; li++) { var pv = String(lis[li].textContent || '').trim(); if (pv) pts.push(pv); }
+                    var cl = String(cn).trim();
+                    if (String(cs).trim()) cl += ', ' + String(cs).trim();
+                    if (pts.length) cl += '. ' + pts.join('. ');
+                    if (cl.trim()) lines.push(cl.trim());
+                }
+            } else if (kind === 'message_card') {
+                var lbl = _t('.vm-card-message-label');
+                var mb = _t('.vm-card-message-body');
+                if (lbl) lines.push(lbl);
+                if (mb) lines.push(mb);
+            } else {
+                lines.push(String(card.textContent || '').trim());
+            }
+            var repl = document.createElement('div');
+            repl.textContent = lines.join('. ').replace(/\.\s*\./g, '.').trim();
+            if (card.parentNode) card.parentNode.replaceChild(repl, card);
+        }
+    } catch (e) {}
     var text = clone.innerText || clone.textContent || "";
     return String(text)
+        .replace(/```vm-card[\s\S]*?```/gi, " ")
+        .replace(/```vm-card[\s\S]*/gi, " ")
         .replace(/^\s*(?:Thinking|Researching|Searching(?: the web)?|Preparing|Generating|Checking|Looking up|Finding)(?:\s*(?:\.\.\.|\u2026))?\s*$/gim, "")
         .replace(/^\s*(?:Step\s*\d+(?:\s*(?:of|\/)\s*\d+)?|\d+\s*(?:of|\/)\s*\d+)\b[^\n]*$/gim, "")
         .replace(/\[\[(?:COPY_BOX|BADGE|ENTITY|CARD|IMAGE_CARD)[^\]]*\]\]/g, " ")
@@ -12230,7 +12354,8 @@ function VMEnsureLiveAssistantBubble(thinkingEl, regenCtx, turnId) {
 
 /* Buffer streamed [[CARD:]] / [[ENTITY:]] blocks until their closing ]] arrives.
    Complete blocks are withheld too: raw pipe syntax must never flash in the
-   message body. The final render turns them into formatted cards. */
+   message body. The final render turns them into formatted cards.
+   v52: also buffer unclosed ```vm-card fenced JSON so raw JSON never leaks. */
 function VMStreamCardSafeText(text) {
     var s = String(text == null ? "" : text);
     var marker = /\[\[(?:CARD|ENTITY|IMAGE_CARD):/gi;
@@ -12249,6 +12374,21 @@ function VMStreamCardSafeText(text) {
     for (var i = spans.length - 1; i >= 0; i--) {
         s = s.slice(0, spans[i][0]) + s.slice(spans[i][1]);
     }
+    // v52: hide an unclosed trailing ```vm-card fence (raw JSON) during stream.
+    var vmFence = s.search(/```vm-card/i);
+    if (vmFence !== -1) {
+        var rest = s.slice(vmFence);
+        // closed if there is another ``` after the opening line
+        var afterOpen = rest.indexOf('\n');
+        if (afterOpen !== -1) {
+            var closeFence = rest.indexOf('```', afterOpen + 1);
+            if (closeFence === -1) {
+                s = s.slice(0, vmFence).replace(/\s+$/, '');
+            }
+        } else {
+            s = s.slice(0, vmFence).replace(/\s+$/, '');
+        }
+    }
     return s;
 }
 /* Legacy name kept for any cached page that still calls the old helper. */
@@ -12262,6 +12402,19 @@ function VMSetLiveAssistantText(bubble, text) {
         span = document.createElement("span");
         span.className = "vm-stream-text";
         bubble.appendChild(span);
+    }
+    var raw = String(text == null ? "" : text);
+    // v52: if a vm-card fence is present (closed or unclosed), render through
+    // VMRichRender so the unclosed fence becomes a "Preparing card?" placeholder
+    // (never raw JSON) and closed cards appear during streaming.
+    if (/```vm-card/i.test(raw) && window.VMRichRender && typeof window.VMRichRender.render === "function") {
+        try {
+            span.innerHTML = window.VMRichRender.render(raw, []);
+            if (typeof window.VMRichRender.hydrateVmCards === "function") {
+                window.VMRichRender.hydrateVmCards(span);
+            }
+            return;
+        } catch (e) { /* fall back to plain text */ }
     }
     span.textContent = VMStreamCardSafeText(text);
 }

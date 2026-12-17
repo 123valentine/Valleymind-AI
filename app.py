@@ -6734,6 +6734,112 @@ def _gemini_native_audio_transcribe(audio_data, filename, content_type):
     return text
 
 
+# ?? v52: lightweight entity thumbnail lookup (Wikipedia, no API key) ??
+_ENTITY_IMAGE_CACHE = {}
+_ENTITY_IMAGE_CACHE_MAX = 256
+
+
+def _entity_image_lookup(query, hint=""):
+    """Resolve a small public thumbnail URL for an entity/person/place name."""
+    q = " ".join(str(query or "").split()).strip()
+    h = " ".join(str(hint or "").split()).strip()
+    if not q:
+        return None
+    key = (q.lower() + "|" + h.lower())[:220]
+    now = time.time()
+    cached = _ENTITY_IMAGE_CACHE.get(key)
+    if isinstance(cached, dict) and (now - float(cached.get("ts") or 0)) < 6 * 3600:
+        return cached.get("url")
+
+    def _cache(url):
+        _ENTITY_IMAGE_CACHE[key] = {"url": url, "ts": now}
+        if len(_ENTITY_IMAGE_CACHE) > _ENTITY_IMAGE_CACHE_MAX:
+            # drop oldest entries (simple FIFO by insertion order in Py3.7+)
+            for k in list(_ENTITY_IMAGE_CACHE.keys())[: max(0, len(_ENTITY_IMAGE_CACHE) - _ENTITY_IMAGE_CACHE_MAX)]:
+                _ENTITY_IMAGE_CACHE.pop(k, None)
+        return url
+
+    search_q = q if not h or h.lower() in q.lower() else (q + " " + h)
+    headers = {"User-Agent": "ValleyMind-AI/1.0 (entity thumbnail lookup)"}
+    url = None
+    try:
+        resp = requests.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": search_q,
+                "gsrlimit": 1,
+                "prop": "pageimages",
+                "piprop": "thumbnail",
+                "pithumbsize": 320,
+                "format": "json",
+                "origin": "*",
+            },
+            headers=headers,
+            timeout=4,
+        )
+        if resp.status_code == 200:
+            data = resp.json() or {}
+            pages = ((data.get("query") or {}).get("pages") or {})
+            # generator=search returns pages keyed by id; pick the first.
+            for page in pages.values():
+                thumb = (page.get("thumbnail") or {}).get("source")
+                if isinstance(thumb, str) and thumb.startswith("https://"):
+                    url = thumb
+                    break
+    except Exception:
+        url = None
+
+    # Fallback: try exact title pageimages lookup (works well for canonical names).
+    if not url:
+        try:
+            resp = requests.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "titles": q,
+                    "prop": "pageimages",
+                    "piprop": "thumbnail",
+                    "pithumbsize": 320,
+                    "format": "json",
+                    "origin": "*",
+                },
+                headers=headers,
+                timeout=4,
+            )
+            if resp.status_code == 200:
+                data = resp.json() or {}
+                pages = ((data.get("query") or {}).get("pages") or {})
+                for page in pages.values():
+                    thumb = (page.get("thumbnail") or {}).get("source")
+                    if isinstance(thumb, str) and thumb.startswith("https://"):
+                        url = thumb
+                        break
+        except Exception:
+            url = None
+
+    if isinstance(url, str) and url.startswith("https://"):
+        return _cache(url)
+    return _cache(None)
+
+
+@app.route("/api/entity-image", methods=["GET"])
+def api_entity_image():
+    """Resolve a public entity thumbnail (cached, no key, never 500)."""
+    try:
+        q = (request.args.get("q") or "").strip()
+        hint = (request.args.get("hint") or request.args.get("subtitle") or "").strip()
+        if not q:
+            return jsonify({"url": None})
+        url = _entity_image_lookup(q, hint)
+        if isinstance(url, str) and url.startswith("https://"):
+            return jsonify({"url": url})
+        return jsonify({"url": None})
+    except Exception:
+        return jsonify({"url": None})
+
+
 @app.route("/api/transcribe", methods=["POST"])
 def api_transcribe():
     """Multilingual / code-switching speech-to-text (Igbo, Pidgin, slang, English)."""
