@@ -977,22 +977,43 @@
   .studio-avatar-img { width:100%; height:100%; object-fit:cover; object-position:top center; display:block; }
   @keyframes micPulse { 0%,100%{ box-shadow:0 0 0 0 rgba(239,68,68,0.45); } 50%{ box-shadow:0 0 0 7px rgba(239,68,68,0); } }
   #micBtn.mic-listening { animation: micPulse 1.2s ease-out infinite; color:#ef4444 !important; }
-  /* ValleyMind v49: in-composer voice recording row (replaces detached floating pill) */
+  /* ValleyMind v50: in-composer voice recording row (replaces detached floating pill).
+     Visibility is owned by ONE parent class — .vm-voice-active on #composer —
+     so there are zero !important wars: the default rule is plain `display:none`
+     (NO !important), and the .vm-voice-active rules below (higher specificity)
+     re-declare display. #vmVoiceRow is a direct sibling of #composerRow inside
+     the #composer wrapper. */
   #vmVoiceRow {
-    display: none !important;
+    display: none;
     flex-direction: row;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     width: 100%;
     padding: 4px 2px 0;
     box-sizing: border-box;
+  }
+  .vm-voice-active #composerRow { display: none; }
+  .vm-voice-active #vmVoiceRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    min-height: 48px;
+    padding: 6px 8px;
+    box-sizing: border-box;
+    visibility: visible;
+    opacity: 1;
   }
   #vmVoiceRow .vm-vs-cancel,
   #vmVoiceRow .vm-vs-stop,
   #vmVoiceRow .vm-vs-send {
     pointer-events: auto;
     position: relative;
-    z-index: 5;
+    z-index: 2;
+    flex-shrink: 0;
+    min-width: 36px;
+    min-height: 36px;
   }
   #vmVoiceWaveform {
     flex: 1;
@@ -1003,7 +1024,7 @@
     min-width: 0;
     padding: 0 10px;
     overflow: hidden;
-    height: 28px;
+    height: 32px;
   }
   #vmVoiceWaveform .vm-vs-bar {
     width: 3px; min-width: 3px; max-width: 4px; border-radius: 2px;
@@ -4129,8 +4150,8 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
                active, then swapped back to the normal composer row. -->
           <div id="vmVoiceRow">
             <div style="display:flex;align-items:center;gap:8px;width:100%;">
-              <!-- Cancel: left -->
-              <button type="button" id="vmVoiceCancel" class="vm-vs-cancel" style="flex:0 0 auto;width:34px;height:34px;border-radius:50%;background:rgba(255,255,255,0.07);border:1px solid rgba(255,255,255,0.12);color:#e2e8f0;cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:17px;line-height:1;">✕</button>
+              <!-- Cancel: left (text glyph ✕ renders instantly, no CDN needed) -->
+              <button type="button" id="vmVoiceCancel" class="vm-vs-cancel" style="flex:0 0 auto;width:36px;height:36px;border-radius:50%;background:rgba(255,255,255,0.07);border:1px solid rgba(255,255,255,0.12);color:#e2e8f0;cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:17px;line-height:1;">✕</button>
 
               <!-- Center: full-width real-time waveform bars -->
               <div id="vmVoiceWaveform"></div>
@@ -4138,12 +4159,14 @@ body[data-vm-companion="cloud"] #vmVrmCompanion { display: none !important; }
               <!-- Status text (shown only while transcribing; ✕ can still cancel) -->
               <span id="vmVoiceStatus" style="display:none;font-size:12px;color:#94a3b8;">Transcribing…</span>
 
-              <!-- Right-inner: Stop (outlined rounded-square) -->
-              <button type="button" id="vmVoiceStop" class="vm-vs-stop" style="flex:0 0 auto;width:34px;height:34px;border-radius:10px;background:transparent;border:1px solid rgba(255,255,255,0.35);color:#e2e8f0;cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:16px;line-height:1;">□</button>
+              <!-- Right-inner: Stop (outlined rounded-square, □ glyph renders instantly) -->
+              <button type="button" id="vmVoiceStop" class="vm-vs-stop" style="flex:0 0 auto;width:36px;height:36px;border-radius:10px;background:transparent;border:1px solid rgba(255,255,255,0.35);color:#e2e8f0;cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:16px;line-height:1;">□</button>
 
-              <!-- Far-right: Send (normal paper-plane icon, cyan/blue, same as #sendBtn) -->
+              <!-- Far-right: Send — crisp INLINE SVG paper-plane (exact Lucide
+                   "send" geometry used by #sendBtn) so the icon renders
+                   immediately even if the lucide CDN script is slow or offline. -->
               <button type="button" id="vmVoiceSend" class="vm-vs-send" style="flex:0 0 auto;width:36px;height:36px;border-radius:50%;background:#00d4ff;border:none;cursor:pointer;display:flex;align-items:center;justify-content:center;box-shadow:0 0 12px rgba(0,212,255,0.35);">
-                <i data-lucide="send" style="width:18px;height:18px;color:#003642;"></i>
+                <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:18px;height:18px;display:block;color:#003642;flex-shrink:0;"><path d="M10.03 15.76a3 3 0 0 0-1.8-1.8l-5.71-2.08a1 1 0 0 1 .1-1.8l17-7a1 1 0 0 1 1.3 1.3l-7 17a1 1 0 0 1-1.86-.04z"/><path d="M20.7 3.3 9.34 14.66"/></svg>
               </button>
             </div>
           </div>
@@ -12959,18 +12982,28 @@ var vsButtonsWired = false;
 
 function vsEl(id) { return document.getElementById(id); }
 
+// ValleyMind v50: visibility is owned by ONE class on the outer composer
+// wrapper (#composer). No inline style.display toggling on #vmVoiceRow /
+// #composerRow — the CSS rules for .vm-voice-active are the single source of
+// truth, so there are no !important wars and the composer can never collapse
+// into an empty slit.
 function vsShowRecording() {
+    var composer = vsEl("composer");
+    if (composer) composer.classList.add("vm-voice-active");
+    // Defensively clear any stale inline overrides so the class alone owns visibility.
     var row = vsEl("vmVoiceRow");
     var normal = vsEl("composerRow");
-    if (row) { row.style.display = "flex"; row.style.visibility = "visible"; }
-    if (normal) normal.style.display = "none";
+    if (row) { row.style.display = ""; row.style.visibility = ""; }
+    if (normal) normal.style.display = "";
     vsSetUIIdle();
     vsWireButtons();
 }
 function vsHideRecording() {
+    var composer = vsEl("composer");
+    if (composer) composer.classList.remove("vm-voice-active");
     var row = vsEl("vmVoiceRow");
     var normal = vsEl("composerRow");
-    if (row) { row.style.display = "none"; row.style.visibility = "hidden"; }
+    if (row) { row.style.display = ""; row.style.visibility = ""; }
     if (normal) normal.style.display = "";
 }
 function vsSetUIIdle() {
@@ -13006,9 +13039,11 @@ function vsCancelRecording() {
     vsSetUIIdle();
 }
 function vsHideRecording() {
+    var composer = vsEl("composer");
+    if (composer) composer.classList.remove("vm-voice-active");
     var row = vsEl("vmVoiceRow");
     var normal = vsEl("composerRow");
-    if (row) { row.style.display = "none"; row.style.visibility = "hidden"; }
+    if (row) { row.style.display = ""; row.style.visibility = ""; }
     if (normal) normal.style.display = "";
 }
 function vsSetUIIdle() {
@@ -13121,7 +13156,10 @@ function vsVoiceMime() {
     return "";
 }
 function startVoiceRecording() {
-    vsStopMedia(); // clean any leftover state
+    vsStopMedia(); // clean any leftover state (note: also resets vsRecording)
+    vsRecording = true; // re-assert: the stale-check inside getUserMedia().then()
+                        // below relies on vsRecording being true for a live session;
+                        // a cancel during permission prompt flips it back to false.
     vsAudioChunks = [];
     vsAutoSend = false;
     vsTranscribing = false;
@@ -13258,12 +13296,16 @@ function toggleVoice() {
 }
 
 // Boot-time guarantee: normal composer visible, recording mode OFF.
+// v50: remove the .vm-voice-active class (and clear stale inline overrides)
+// so the user is never trapped without the text box.
 function vsBootReset() {
     vsRecording = false;
     vsTranscribing = false;
+    var composer = vsEl("composer");
+    if (composer) composer.classList.remove("vm-voice-active");
     var row = vsEl("vmVoiceRow");
     var normal = vsEl("composerRow");
-    if (row) { row.style.display = "none"; row.style.visibility = "hidden"; }
+    if (row) { row.style.display = ""; row.style.visibility = ""; }
     if (normal) normal.style.display = "";
 }
 if (document.readyState === "loading") {
@@ -13274,6 +13316,12 @@ if (document.readyState === "loading") {
 // Stop recording cleanly if the tab is hidden while recording.
 window.addEventListener("visibilitychange", function () {
     if (document.hidden && vsRecording) vsCancelRecording();
+});
+// Escape always exits recording mode (recording OR transcribing) so the user
+// is never trapped with the text composer hidden. vsCancelRecording() removes
+// the .vm-voice-active class, restoring #composerRow.
+document.addEventListener("keydown", function (e) {
+    if (e && e.key === "Escape" && (vsRecording || vsTranscribing)) vsCancelRecording();
 });
 
 // expose for inline HTML handlers
