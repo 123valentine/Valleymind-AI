@@ -9291,7 +9291,15 @@ function _stopMsgAudio() {
     // Drop every lifecycle handler so a delayed pause/end event cannot stamp a
     // stale Pause icon back onto the button after we have stopped playback.
     try { if (el) { el.pause(); el.onplay = null; el.onplaying = null; el.onpause = null; el.onended = null; el.onerror = null; } } catch (e) {}
-    try { if (window.speechSynthesis) window.speechSynthesis.cancel(); } catch (e) {}
+    try {
+        if (window.speechSynthesis) {
+            // v53: invalidate chunked browser-speech sequence before cancel.
+            if (typeof _vmBrowserSpeakWithHooks === 'function') {
+                _vmBrowserSpeakWithHooks._token = (_vmBrowserSpeakWithHooks._token || 0) + 1;
+            }
+            window.speechSynthesis.cancel();
+        }
+    } catch (e) {}
     vmWaveform.assistantStop();
     try{window.vmWave&&vmWave.stop()}catch(e){}
     if (_msgAudioBtn) _setVoiceBtnState(_msgAudioBtn, 'idle');
@@ -9377,15 +9385,40 @@ function _vmSpeakableText(root) {
         }
     } catch (e) {}
     var text = clone.innerText || clone.textContent || "";
-    return String(text)
+    text = String(text)
         .replace(/```vm-card[\s\S]*?```/gi, " ")
         .replace(/```vm-card[\s\S]*/gi, " ")
+        .replace(/```[\s\S]*?```/g, " ") // fenced code blocks (skip raw code)
+        .replace(/`([^`]+)`/g, "$1")
+        .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
+        .replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1")
         .replace(/^\s*(?:Thinking|Researching|Searching(?: the web)?|Preparing|Generating|Checking|Looking up|Finding)(?:\s*(?:\.\.\.|\u2026))?\s*$/gim, "")
         .replace(/^\s*(?:Step\s*\d+(?:\s*(?:of|\/)\s*\d+)?|\d+\s*(?:of|\/)\s*\d+)\b[^\n]*$/gim, "")
         .replace(/\[\[(?:COPY_BOX|BADGE|ENTITY|CARD|IMAGE_CARD)[^\]]*\]\]/g, " ")
         .replace(/\[(?:ANIM|EMO):[^\]]*\]/g, " ")
+        .replace(/^#{1,6}\s+/gm, "")
+        .replace(/^\s*>\s?/gm, "")
+        .replace(/^\s*[-*+]\s+/gm, "")
+        .replace(/^\s*\d+\.\s+/gm, "")
+        .replace(/[*_~|]+/g, " ")
+        .replace(/https?:\/\/\S+/g, " ");
+    // v53: strip emoji/keycap/ZWJ/symbol glyphs so TTS never reads "keycap 1", "light bulb", etc.
+    try {
+        text = text
+            .replace(/[0-9#*]\uFE0F?\u20E3/g, " ") // keycaps 1?? etc.
+            .replace(/[\u{1F1E6}-\u{1F1FF}]{2}/gu, " ") // flags
+            .replace(/[\u{1F3FB}-\u{1F3FF}]/gu, " ") // skin tones
+            .replace(/\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?)*?/gu, " ");
+    } catch (e) {
+        // Fallback for older runtimes without Unicode property escapes.
+        text = text
+            .replace(/[0-9#*]\uFE0F?\u20E3/g, " ")
+            .replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, " ");
+    }
+    return String(text)
         .replace(/[ \t]{2,}/g, " ")
         .replace(/\n{3,}/g, "\n\n")
+        .replace(/\s+([,.!?;:])/g, "$1")
         .trim();
 }
 
@@ -9421,18 +9454,51 @@ window.toggleVoicePlayback = async function (btn) {
         : ((typeof currentPersona !== 'undefined' && currentPersona) ? String(currentPersona) : 'marcus');
 
     try {
-        var body = _vmTtsPayload(text, persona); // reads saved voice at press time; all 6 ids incl Piper
-        var res = await apiFetch('/api/tts', { method: 'POST', credentials: 'include', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body) });
-        var data = await res.json().catch(function () { return {}; });
-        if (_msgAudioBtn !== btn) return;
+        var speakText = text;
+        var hasIgbo = (typeof _vmDetectIgboTts === 'function') && _vmDetectIgboTts(text);
+        var browserHasIgboVoice = false;
+        try {
+            var _v = (window.speechSynthesis && window.speechSynthesis.getVoices) ? (window.speechSynthesis.getVoices() || []) : [];
+            browserHasIgboVoice = _v.some(function (vv) { var l = String(vv.lang || '').toLowerCase(); return l === 'ig' || l.indexOf('ig-') === 0 || l.indexOf('ig_') === 0; });
+        } catch (e) {}
+
+        // v53: Igbo pronunciation handling.
+        // - If browser has ig/ig-NG voice, prefer chunked browser speech so Igbo chunks
+        //   use the Igbo voice and English chunks use the normal persona voice.
+        // - If no ig browser voice, skip Igbo-diacritic lines/chunks and speak the
+        //   English gloss smoothly (avoid mangling through an English voice).
+        if (hasIgbo && browserHasIgboVoice) {
+            if (_msgAudioBtn !== btn) return;
+            var playing = await _vmBrowserSpeakWithHooks(speakText, persona, hooks);
+            if (_msgAudioBtn !== btn) return;
+            if (playing) { _setVoiceBtnState(btn, 'playing'); return; }
+            // fall through to server TTS as a last resort
+        } else if (hasIgbo && !browserHasIgboVoice) {
+            var glossLines = String(text).split(/\n+/).map(function (ln) { return ln.trim(); }).filter(function (ln) {
+                if (!ln) return false;
+                // Drop lines that contain Igbo diacritics (likely the Igbo phrase itself).
+                if (/[????????]/.test(ln)) return false;
+                return true;
+            });
+            if (glossLines.length) speakText = glossLines.join(' ').replace(/\s+/g, ' ').trim();
+            // If everything was Igbo and no gloss remained, keep text as-is but browser path
+            // will skip Igbo chunks; prefer server TTS only as generic fallback.
+        }
+
         var playing = false;
-        if (data && data.url && el) playing = await _vmPlayTtsAudio(data.url, hooks); // resolves the moment audio starts
-        if (!playing && _msgAudioBtn === btn) {
-            playing = await _vmEdgeFallbackPlay(text, persona, hooks);
+        if (!(hasIgbo && browserHasIgboVoice)) {
+            var body = _vmTtsPayload(speakText, persona); // reads saved voice at press time; all 6 ids incl Piper
+            var res = await apiFetch('/api/tts', { method: 'POST', credentials: 'include', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body) });
+            var data = await res.json().catch(function () { return {}; });
+            if (_msgAudioBtn !== btn) return;
+            if (data && data.url && el) playing = await _vmPlayTtsAudio(data.url, hooks); // resolves the moment audio starts
+            if (!playing && _msgAudioBtn === btn) {
+                playing = await _vmEdgeFallbackPlay(speakText, persona, hooks);
+            }
         }
         if (!playing && _msgAudioBtn === btn) {
             // Last resort: the device's own Web Speech voice (utterance hooks).
-            playing = await _vmBrowserSpeakWithHooks(text, persona, hooks);
+            playing = await _vmBrowserSpeakWithHooks(speakText, persona, hooks);
         }
         if (_msgAudioBtn !== btn) return;
         if (playing) {
@@ -12585,58 +12651,159 @@ function hideActivityIndicator() {
 
 function browserSpeak(text) {
     if (!("speechSynthesis" in window)) return;
-    window.speechSynthesis.cancel();
-    
-    const utterance = new SpeechSynthesisUtterance(text);
-    const voices = window.speechSynthesis.getVoices();
-    
-    let selectedVoice = voices.find(v => v.name.includes("Microsoft David"));
-    
-    if (!selectedVoice) {
-        selectedVoice = voices.find(v => v.name.toLowerCase().includes("male") && v.lang.startsWith("en"));
+    // v53: route through chunked browser TTS for Android/Chrome stability.
+    try {
+        _vmBrowserSpeakWithHooks(String(text || ""), (typeof currentPersona !== 'undefined' ? currentPersona : 'marcus'), {});
+    } catch (e) {
+        try { window.speechSynthesis.cancel(); } catch (_) {}
     }
-    if (!selectedVoice) {
-        selectedVoice = voices.find(v => v.name.includes("Google US English"));
-    }
-    if (!selectedVoice) {
-        selectedVoice = voices.find(v => v.lang.startsWith("en-"));
-    }
-    
-    if (selectedVoice) { utterance.voice = selectedVoice; }
-    
-    utterance.rate = 1.0;
-    utterance.pitch = 0.85;
-    
-    window.speechSynthesis.speak(utterance);
 }
 
 /* Web Speech API fallback that reports its lifecycle to the Speak button.
    Resolves on utterance.onstart so the spinner becomes a Pause icon the moment
-   the device voice actually begins, and restores Speaker on end/error. */
+   the device voice actually begins, and restores Speaker on end/error.
+   v53: splits long replies into ~160-200 char sentence chunks played sequentially
+   via onend to avoid Android/Chrome Web Speech mid-sentence cutoffs. */
+function _vmSplitTtsChunks(text) {
+    var raw = String(text || "").replace(/\s+/g, " ").trim();
+    if (!raw) return [];
+    // Split into sentence-like units first.
+    var units = raw.match(/[^.!?]+[.!?]+(?:["')\]]+)?|[^.!?]+$/g) || [raw];
+    var chunks = [];
+    var cur = "";
+    for (var i = 0; i < units.length; i++) {
+        var part = String(units[i] || "").trim();
+        if (!part) continue;
+        if (!cur) { cur = part; continue; }
+        if ((cur + " " + part).length <= 200) {
+            cur = cur + " " + part;
+        } else {
+            if (cur) chunks.push(cur);
+            cur = part;
+        }
+    }
+    if (cur) chunks.push(cur);
+    // Hard-split any oversized chunk on word boundaries.
+    var out = [];
+    for (var j = 0; j < chunks.length; j++) {
+        var c = chunks[j];
+        if (c.length <= 220) { out.push(c); continue; }
+        var words = c.split(/\s+/);
+        var buf = "";
+        for (var w = 0; w < words.length; w++) {
+            var word = words[w];
+            if (!buf) { buf = word; continue; }
+            if ((buf + " " + word).length > 190) { out.push(buf); buf = word; }
+            else { buf += " " + word; }
+        }
+        if (buf) out.push(buf);
+    }
+    return out.length ? out : [raw];
+}
+
+function _vmDetectIgboTts(text) {
+    // Detect Igbo diacritics or common tagged phrases.
+    if (/[????????]/.test(String(text || ""))) return true;
+    // Common Igbo words/phrases (best-effort, conservative).
+    return /\b(kedu|ndewo|biko|daal[u?]|nna|nne|chukwu|any?|any?|imeela|obodo|bia|gaa|nwanne)\b/i.test(String(text || ""));
+}
+
+function _vmPickBrowserVoice(voices, persona, langPref) {
+    var key = String(persona || '').toLowerCase();
+    var female = /elena|angelina|aria|jenny|female|samantha|zira/.test(key);
+    var list = voices || [];
+    function byLangPrefix(prefix) {
+        var p = String(prefix || '').toLowerCase();
+        if (!p) return null;
+        return list.find(function (v) { return String(v.lang || '').toLowerCase().indexOf(p) === 0; }) || null;
+    }
+    if (langPref) {
+        var langMatch = byLangPrefix(langPref);
+        if (langMatch) return langMatch;
+        // try base like "ig"
+        var base = String(langPref).toLowerCase().split(/[-_]/)[0];
+        if (base && base !== String(langPref).toLowerCase()) {
+            langMatch = byLangPrefix(base);
+            if (langMatch) return langMatch;
+        }
+    }
+    var pick = list.find(function (v) {
+        return female ? /female|zira|samantha|jenny|aria|google us english/i.test(v.name)
+                      : /david|male|google uk english male/i.test(v.name);
+    }) || list.find(function (v) { return /^en/i.test(v.lang || ''); });
+    return pick || null;
+}
+
 function _vmBrowserSpeakWithHooks(text, persona, hooks) {
     return new Promise(function (resolve) {
         var h = hooks || {};
         var settled = false;
+        var cancelled = false;
+        var token = (_vmBrowserSpeakWithHooks._token = (_vmBrowserSpeakWithHooks._token || 0) + 1);
         function fire(name) { try { if (h[name]) h[name](); } catch (e) {} }
         function done(ok) { if (!settled) { settled = true; resolve(!!ok); } }
         try {
             if (!window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') { done(false); return; }
             window.speechSynthesis.cancel();
-            var u = new SpeechSynthesisUtterance(String(text || ''));
+            var chunks = _vmSplitTtsChunks(String(text || ''));
+            if (!chunks.length) { done(false); return; }
             var voices = window.speechSynthesis.getVoices() || [];
-            var key = String(persona || '').toLowerCase();
-            var female = /elena|angelina|aria|jenny|female|samantha|zira/.test(key);
-            var pick = voices.find(function (v) {
-                return female ? /female|zira|samantha|jenny|aria|google us english/i.test(v.name)
-                              : /david|male|google uk english male/i.test(v.name);
-            }) || voices.find(function (v) { return /^en/i.test(v.lang || ''); });
-            if (pick) u.voice = pick;
-            u.rate = 1.0;
-            u.pitch = female ? 1.0 : 0.85;
-            u.onstart = function () { fire('onstart'); done(true); };
-            u.onend   = function () { fire('onend'); };
-            u.onerror = function () { fire('onerror'); done(false); };
-            window.speechSynthesis.speak(u);
+            var hasIgbo = !!(voices.find(function (v) { var l = String(v.lang || '').toLowerCase(); return l === 'ig' || l.indexOf('ig-') === 0 || l.indexOf('ig_') === 0; }));
+            var idx = 0;
+            var startedAny = false;
+
+            function speakNext() {
+                if (cancelled || token !== _vmBrowserSpeakWithHooks._token) { if (!startedAny) done(false); return; }
+                if (idx >= chunks.length) {
+                    if (!startedAny) { done(false); return; }
+                    fire('onend');
+                    return;
+                }
+                var chunk = String(chunks[idx++] || '').trim();
+                if (!chunk) { speakNext(); return; }
+
+                var isIgbo = _vmDetectIgboTts(chunk);
+                // v53: if Igbo diacritics/phrasing detected but no ig voice exists, avoid mangling
+                // through English Web Speech by skipping this chunk (server TTS/multilingual path
+                // is preferred earlier; this is the browser fallback).
+                if (isIgbo && !hasIgbo) {
+                    // Skip to next chunk smoothly.
+                    speakNext();
+                    return;
+                }
+
+                var u = new SpeechSynthesisUtterance(chunk);
+                var pick = _vmPickBrowserVoice(voices, persona, isIgbo ? 'ig' : '');
+                if (pick) {
+                    u.voice = pick;
+                    if (isIgbo && String(pick.lang || '').toLowerCase().indexOf('ig') === 0) {
+                        u.lang = pick.lang;
+                    }
+                } else if (isIgbo) {
+                    u.lang = 'ig-NG';
+                }
+                u.rate = 1.0;
+                u.pitch = /elena|angelina|aria|jenny|female|samantha|zira/i.test(String(persona || '')) ? 1.0 : 0.85;
+                u.onstart = function () {
+                    if (cancelled || token !== _vmBrowserSpeakWithHooks._token) { if (!startedAny) done(false); return; }
+                    if (!startedAny) { startedAny = true; fire('onstart'); done(true); }
+                };
+                u.onend = function () {
+                    if (cancelled || token !== _vmBrowserSpeakWithHooks._token) { if (!startedAny) done(false); return; }
+                    // Chain next chunk; small delay helps Android Chrome stability.
+                    setTimeout(speakNext, 40);
+                };
+                u.onerror = function () {
+                    if (cancelled || token !== _vmBrowserSpeakWithHooks._token) { if (!startedAny) done(false); return; }
+                    if (!startedAny) { fire('onerror'); done(false); return; }
+                    // If we already started, try to continue remaining chunks.
+                    setTimeout(speakNext, 40);
+                };
+                window.speechSynthesis.speak(u);
+            }
+
+            // Expose cancel hook via token check; _stopMsgAudio() cancels speechSynthesis.
+            speakNext();
         } catch (e) { done(false); }
     });
 }

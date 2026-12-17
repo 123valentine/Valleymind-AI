@@ -6646,9 +6646,9 @@ def _groq_polish_transcript(text):
     key = str(config.groq_api_key or "").strip()
     if not key:
         raise RuntimeError("Groq API key not configured")
-    # Stage 2 chat model ID. "llama-3.1-8b-instant" is a live Groq model; if a
+    # Stage 2 chat model ID. Default to a currently supported Groq model; if a
     # configured ID is deprecated the HTTP error is reported explicitly below.
-    model = str(config.groq_model or "llama-3.1-8b-instant").strip() or "llama-3.1-8b-instant"
+    model = str(config.groq_model or "openai/gpt-oss-20b").strip() or "openai/gpt-oss-20b"
     base = _groq_base(config)
     url = f"{base}/openai/v1/chat/completions"
     system = (
@@ -6656,13 +6656,15 @@ def _groq_polish_transcript(text):
         "freely mixes English, Igbo, Nigerian Pidgin, Ghanaian slang, and general "
         "slang in the same sentence. Rules: 1) NEVER translate any word into "
         "standard English. 2) Keep every slang/Pidgin word verbatim (dey, don, "
-        "abi, no be, wan, wetin, omo, chale, abeg, wahala, etc.). 3) Fix obvious "
-        "phonetic spelling mistakes for Igbo words/phrases (using standard Igbo "
-        "spelling and diacritics like ọ, ụ, ị, ṅ where clear). 4) Fix only light "
-        "punctuation and capitalization. 5) If the input is unintelligible, "
-        "empty, or a canned silence phrase, output the input unchanged — NEVER "
-        "invent words. 6) Output ONLY the cleaned transcript text—no quotes, "
-        "no explanations."
+        "abi, no be, wan, wetin, omo, chale, abeg, wahala, sapa, japa, oya, shey, "
+        "aje, ajeh, etc.). 3) Fix obvious phonetic spelling mistakes for Igbo "
+        "words/phrases (using standard Igbo spelling and diacritics like ?, ?, ?, ? where clear). "
+        "4) Fix only light punctuation and capitalization, BUT do NOT capitalize common "
+        "Nigerian/Ghanaian slang or Pidgin expressions mid-sentence as if they were proper nouns "
+        "(omo, abeg, aje/ajeh, chale, wahala, sapa, japa, abi, wetin, dey, don, wan, no be, oya, "
+        "shey, you dey whine, you dey mad, bro) unless context clearly shows an actual person's name. "
+        "5) If the input is unintelligible, empty, or a canned silence phrase, output the input unchanged - NEVER "
+        "invent words. 6) Output ONLY the cleaned transcript text - no quotes, no explanations."
     )
     payload = {
         "model": model,
@@ -6932,7 +6934,7 @@ def api_transcribe():
                 text = candidate
                 print(
                     "[TRANSCRIBE] WARNING stage2 polish failed for model "
-                    f"'{str(cfg.groq_model or 'llama-3.1-8b-instant')}':",
+                    f"'{str(cfg.groq_model or 'openai/gpt-oss-20b')}':",
                     str(exc)[:200], flush=True,
                 )
         if text and len(text.strip()) < 2:

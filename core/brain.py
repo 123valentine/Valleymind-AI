@@ -800,6 +800,7 @@ For huge multi-topic prompts, give a compact answer covering the main points, an
 If the user asks for simple words, avoid jargon. If they ask for a summary, prioritize the essentials.
 If the user shares a memory-worthy personal fact, acknowledge it naturally; memory extraction is handled separately.
 If the user asks about live news, sports, or current events, answer using any live data provided above (if present); otherwise answer from your own knowledge naturally. Do not mention external APIs or data sources.
+WEST AFRICAN SLANG IS NOT A NAME: Treat common Nigerian/Ghanaian slang and Pidgin expressions as conversational words by default, not as the user's name or a person's name. Examples: omo, aje/ajeh, abeg, chale, wahala, sapa, japa, abi, wetin, dey, don, wan, no be, oya, shey, bro, "you dey whine", "you dey mad". Never address the user by a misheard slang word (e.g. never say "Ajie" or "Aje" as a name). Only treat such a word as a name when the sentence clearly refers to a specific named individual (e.g. "my guy Omo called me").
 
 FORMAT RULES (choose the right format; keep these in one consistent style):
 - Simple factual question: one or two plain sentences, no headings.
@@ -2970,6 +2971,49 @@ def _reply_has_closing_followup(text: str) -> bool:
     ))
 
 
+def _dedupe_welcome_opener(reply: str, welcome_greeting: str | None = None) -> str:
+    # Remove a duplicate greeting opener when a welcome greeting was already shown.
+    text = str(reply or "").strip()
+    wg = str(welcome_greeting or "").strip()
+    if not text or not wg:
+        return text
+
+    # If model echoed the seeded welcome greeting at the start, strip that echo.
+    norm = re.sub(r"\s+", " ", text).strip()
+    wg_norm = re.sub(r"\s+", " ", wg).strip()
+    if wg_norm:
+        low = norm.lower()
+        wg_low = wg_norm.lower()
+        if low.startswith(wg_low):
+            rest = norm[len(wg_norm):].lstrip(" ,.!-\n\t")
+            if rest:
+                text = rest
+                norm = re.sub(r"\s+", " ", text).strip()
+
+    # If reply still starts with two greeting/openers back-to-back, keep one.
+    # e.g. "Omo! ... Hey, I hear you..." / "Hey Val! ... Hey Valentine! ..."
+    parts = re.split(r"(?<=[.!?])\s+|\n\s*", text.strip(), maxsplit=2)
+    if len(parts) >= 2:
+        p0 = parts[0].strip()
+        p1 = parts[1].strip()
+        greet_re = re.compile(
+            r"^(?:hey|hi|hello|yo|how far|wetin dey|omo|abeg|chale|aje+|na so|good\s+(?:morning|afternoon|evening)|i hear you|i'm here|i am here)\b",
+            re.IGNORECASE,
+        )
+        shortish = len(p0) <= 140 and len(p1) <= 160
+        if shortish and greet_re.search(p0) and greet_re.search(p1):
+            # Prefer the opener that matches the seeded greeting voice/language.
+            wg_low = wg_norm.lower()
+            p0_score = 1 if (wg_low and (p0.lower()[:20] in wg_low or wg_low[:20] in p0.lower())) else 0
+            p1_score = 1 if (wg_low and (p1.lower()[:20] in wg_low or wg_low[:20] in p1.lower())) else 0
+            drop = 0 if (p1_score > p0_score) else 1
+            kept = [p for i, p in enumerate(parts) if i != drop]
+            merged = " ".join([p for p in kept if p]).strip()
+            if merged:
+                text = merged
+    return text
+
+
 def _sanitize_reply_for_chat(reply: str, replacement: str = "") -> str:
     cleaned = str(reply or "").strip()
     if not cleaned:
@@ -4457,6 +4501,15 @@ class MarcusBrain:
                 "Description]] renders identically to [[ENTITY: ...]]. Either form is valid."
             )
 
+        if welcome_greeting:
+            sections.append(
+                "WELCOME GREETING ALREADY SHOWN: The UI already displayed this exact greeting to the user: "
+                + repr(str(welcome_greeting).strip()[:240])
+                + ". Do NOT repeat it, do NOT add a second greeting/opener, and do NOT start with phrases like "
+                "'Hey, I hear you', 'Hey there', or another hello. Reply directly to the user's message in the same "
+                "language/voice as that greeting (match Pidgin/English tone naturally), as one cohesive response."
+            )
+
         system_with_context = "\n".join(sections)
         messages = [{"role": "system", "content": system_with_context}]
 
@@ -5307,6 +5360,8 @@ class MarcusBrain:
             self.last_response_meta = envelope.get("meta") or self._metadata(False, True, "local")
             self.last_response_meta["sources"] = list(getattr(self, "_pending_sources", []) or [])
             raw_reply = str(envelope.get("reply") or "").strip()
+            if welcome_greeting:
+                raw_reply = _dedupe_welcome_opener(raw_reply, welcome_greeting)
             reply = _sanitize_reply_for_chat(strip_animation_tags(raw_reply), "") if raw_reply else FALLBACK_RESPONSE
             supplied_anim = envelope.get("animation")
             self.last_animation = (
@@ -5987,6 +6042,8 @@ class MarcusBrain:
                 # tokens cannot be retracted, so a corrected final reply is sent
                 # to the client below and replaces the live bubble exactly once.
                 _cleaned_reply = _clean_research_artifacts(full_reply)
+                if welcome_greeting:
+                    _cleaned_reply = _dedupe_welcome_opener(_cleaned_reply, welcome_greeting)
                 _reply_corrected = _cleaned_reply != full_reply
                 if _reply_corrected:
                     full_reply = _cleaned_reply
