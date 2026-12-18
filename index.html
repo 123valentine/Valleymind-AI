@@ -9330,14 +9330,37 @@ function _voiceIcon(btn, name) {
     _setVoiceBtnState(btn, name === 'pause' ? 'playing' : (name === 'loader-2' ? 'loading' : 'idle'));
 }
 
+/* v55: one token domain for every TTS engine. DOM re-renders and image loads
+   never touch it; only an explicit Play/Stop or a new outbound message does. */
+var _vmServerTtsToken = 0;
+var _vmActiveServerTtsCancel = null;
+
+/* Compact, secret-free diagnostics for the full-message TTS queue. */
+function _vmTtsLog(event, detail) {
+    try {
+        if (detail === undefined) console.log("[VM TTS] " + event);
+        else console.log("[VM TTS] " + event, detail);
+    } catch (e) {}
+}
+function _vmTtsStopped(reason) { _vmTtsLog("stopped (" + String(reason || "stopped") + ")"); }
+function _vmCancelServerTts(reason) {
+    if (!_vmActiveServerTtsCancel) return false;
+    var cancel = _vmActiveServerTtsCancel;
+    _vmActiveServerTtsCancel = null;
+    try { cancel(reason || "stopped"); } catch (e) {}
+    return true;
+}
+
 function _stopMsgAudio() {
     var el = getPersonaPlayer();
+    // Resolve any in-flight audio chunk before its handlers are detached.
+    _vmCancelServerTts("user stop");
     // Drop every lifecycle handler so a delayed pause/end event cannot stamp a
     // stale Pause icon back onto the button after we have stopped playback.
     try { if (el) { el.pause(); el.onplay = null; el.onplaying = null; el.onpause = null; el.onended = null; el.onerror = null; } } catch (e) {}
     try {
         if (window.speechSynthesis) {
-            // v54: invalidate the sequence and release every utterance ref and
+            // v54/v55: invalidate the sequence and release every utterance ref and
             // watchdog before cancel, so a stale onend cannot resume chunk 2.
             if (typeof _vmClearAllActiveTts === 'function') _vmClearAllActiveTts();
             if (typeof _vmBrowserSpeakWithHooks === 'function') {
@@ -9346,6 +9369,7 @@ function _stopMsgAudio() {
             window.speechSynthesis.cancel();
         }
     } catch (e) {}
+    _vmServerTtsToken = (_vmServerTtsToken || 0) + 1;
     vmWaveform.assistantStop();
     try{window.vmWave&&vmWave.stop()}catch(e){}
     if (_msgAudioBtn) _setVoiceBtnState(_msgAudioBtn, 'idle');
@@ -9501,6 +9525,8 @@ window.toggleVoicePlayback = async function (btn) {
 
     try {
         var speakText = text;
+        var browserAttempted = false;
+        var played = false;
         var hasIgbo = (typeof _vmDetectIgboTts === 'function') && _vmDetectIgboTts(text);
         var browserHasIgboVoice = false;
         try {
@@ -9515,6 +9541,7 @@ window.toggleVoicePlayback = async function (btn) {
         //   English gloss smoothly (avoid mangling through an English voice).
         if (hasIgbo && browserHasIgboVoice) {
             if (_msgAudioBtn !== btn) return;
+            browserAttempted = true;
             var playing = await _vmBrowserSpeakWithHooks(speakText, persona, hooks);
             if (_msgAudioBtn !== btn) return;
             if (playing) { _setVoiceBtnState(btn, 'playing'); return; }
@@ -9522,8 +9549,10 @@ window.toggleVoicePlayback = async function (btn) {
         } else if (hasIgbo && !browserHasIgboVoice) {
             var glossLines = String(text).split(/\n+/).map(function (ln) { return ln.trim(); }).filter(function (ln) {
                 if (!ln) return false;
-                // Drop lines that contain Igbo diacritics (likely the Igbo phrase itself).
-                if (/[????????]/.test(ln)) return false;
+                // Drop only genuine Igbo diacritics (ị/ụ/ọ/ṅ...), never '?' or
+                // ordinary English punctuation. The old corrupted character class
+                // matched every question mark and silently removed whole lines.
+                if (/[\u1E00-\u1EFF\u0300-\u036F]/.test(ln)) return false;
                 return true;
             });
             if (glossLines.length) speakText = glossLines.join(' ').replace(/\s+/g, ' ').trim();
@@ -9531,23 +9560,22 @@ window.toggleVoicePlayback = async function (btn) {
             // will skip Igbo chunks; prefer server TTS only as generic fallback.
         }
 
-        var playing = false;
         if (!(hasIgbo && browserHasIgboVoice)) {
-            var body = _vmTtsPayload(speakText, persona); // reads saved voice at press time; all 6 ids incl Piper
-            var res = await apiFetch('/api/tts', { method: 'POST', credentials: 'include', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body) });
-            var data = await res.json().catch(function () { return {}; });
-            if (_msgAudioBtn !== btn) return;
-            if (data && data.url && el) playing = await _vmPlayTtsAudio(data.url, hooks); // resolves the moment audio starts
-            if (!playing && _msgAudioBtn === btn) {
-                playing = await _vmEdgeFallbackPlay(speakText, persona, hooks);
-            }
+            // v55: send every chunk under the provider cap and play them all in
+            // order. The old single /api/tts call cut everything after ~1200 chars.
+            played = await _vmSpeakServerChunks(speakText, persona, hooks, {
+                sourceLen: String((bubble && bubble.textContent) || text || "").length,
+                mode: hasIgbo ? "server-igbo-gloss" : "server"
+            });
         }
-        if (!playing && _msgAudioBtn === btn) {
-            // Last resort: the device's own Web Speech voice (utterance hooks).
-            playing = await _vmBrowserSpeakWithHooks(speakText, persona, hooks);
+        if (!played && !browserAttempted && _msgAudioBtn === btn) {
+            // Last resort: the device's own Web Speech voice. v55 reads every
+            // speakable chunk with Android-safe gaps and a stall-only watchdog.
+            browserAttempted = true;
+            played = await _vmBrowserSpeakWithHooks(speakText, persona, hooks);
         }
         if (_msgAudioBtn !== btn) return;
-        if (playing) {
+        if (played) {
             // onplay/onplaying (or utterance.onstart) already flipped the icon to
             // Pause; this just guarantees the final state.
             _setVoiceBtnState(btn, 'playing');
@@ -12708,12 +12736,15 @@ function browserSpeak(text) {
 /* Web Speech API fallback that reports its lifecycle to the Speak button.
    Resolves on utterance.onstart so the spinner becomes a Pause icon the moment
    the device voice actually begins, and restores Speaker on end/error.
-   v53: splits long replies into ~160-200 char sentence chunks played sequentially
-   via onend to avoid Android/Chrome Web Speech mid-sentence cutoffs. */
-function _vmSplitTtsChunks(text) {
+   v54/v55: splits long replies into ~110-140 char sentence/clause chunks played
+   sequentially via onend to avoid Android/Chrome Web Speech mid-sentence cutoffs.
+   `maxLen` (chars) caps each chunk; ~130 default keeps every chunk short enough
+   that Android Chrome cannot drop the queued remainder after onend. */
+function _vmSplitTtsChunks(text, maxLen) {
     // v54: paragraph breaks must stay as clean chunk boundaries. Collapsing
     // all newlines into spaces let one utterance run across paragraphs and
     // Android Chrome could drop the queued remainder after onend.
+    var max = Math.max(60, parseInt(maxLen, 10) || 130);
     var source = String(text || "").replace(/\r/g, "");
     var raw = source.replace(/\n+/g, function (match, offset, whole) {
         return /[.!?…]["')\]]?$/.test(whole.slice(0, offset).trim()) ? " " : ". ";
@@ -12727,7 +12758,7 @@ function _vmSplitTtsChunks(text) {
         var part = String(units[i] || "").trim();
         if (!part) continue;
         if (!cur) { cur = part; continue; }
-        if ((cur + " " + part).length <= 200) {
+        if ((cur + " " + part).length <= max) {
             cur = cur + " " + part;
         } else {
             if (cur) chunks.push(cur);
@@ -12735,17 +12766,17 @@ function _vmSplitTtsChunks(text) {
         }
     }
     if (cur) chunks.push(cur);
-    // Hard-split any oversized chunk on word boundaries.
+    // Hard-split any oversized chunk on word boundaries so no chunk exceeds max.
     var out = [];
     for (var j = 0; j < chunks.length; j++) {
         var c = chunks[j];
-        if (c.length <= 220) { out.push(c); continue; }
+        if (c.length <= max) { out.push(c); continue; }
         var words = c.split(/\s+/);
         var buf = "";
         for (var w = 0; w < words.length; w++) {
             var word = words[w];
             if (!buf) { buf = word; continue; }
-            if ((buf + " " + word).length > 190) { out.push(buf); buf = word; }
+            if ((buf + " " + word).length > max) { out.push(buf); buf = word; }
             else { buf += " " + word; }
         }
         if (buf) out.push(buf);
@@ -12755,9 +12786,11 @@ function _vmSplitTtsChunks(text) {
 
 function _vmDetectIgboTts(text) {
     // Detect Igbo diacritics or common tagged phrases.
-    if (/[????????]/.test(String(text || ""))) return true;
+    // Only genuine Igbo diacritics (ị ụ ọ ṅ ṣ etc. in U+1E00–U+1EFF, plus
+    // combining marks U+0300–U+036F) — never plain '?' or English punctuation.
+    if (/[\u1E00-\u1EFF\u0300-\u036F]/.test(String(text || ""))) return true;
     // Common Igbo words/phrases (best-effort, conservative).
-    return /\b(kedu|ndewo|biko|daal[u?]|nna|nne|chukwu|any?|any?|imeela|obodo|bia|gaa|nwanne)\b/i.test(String(text || ""));
+    return /\b(kedu|ndewo|biko|daal[u?]|nna|nne|chukwu|imeela|obodo|bia|gaa|nwanne)\b/i.test(String(text || ""));
 }
 
 function _vmPickBrowserVoice(voices, persona, langPref) {
@@ -12867,8 +12900,8 @@ function _vmBrowserSpeakWithHooks(text, persona, hooks) {
                     if (u.__vmTtsDone) return; // watchdog/onend can both fire
                     u.__vmTtsDone = true;
                     _vmClearActiveTts(u);
-                    // Small delay helps Android Chrome stability between chunks.
-                    setTimeout(speakNext, 40);
+                    // v55: 60-100ms gap between chunks (was 40ms — too short for Android Chrome).
+                    setTimeout(speakNext, 80);
                 }
                 u.onend = function () {
                     if (cancelled || token !== _vmBrowserSpeakWithHooks._token) {
@@ -12897,6 +12930,11 @@ function _vmBrowserSpeakWithHooks(text, persona, hooks) {
                         _vmClearActiveTts(u);
                         return;
                     }
+                    // v55: never interrupt a chunk that is still genuinely speaking.
+                    if (window.speechSynthesis && window.speechSynthesis.speaking && !window.speechSynthesis.paused) {
+                        u.__vmWatchdog = null; // let real onend advance the queue
+                        return;
+                    }
                     // Android swallowed onend: skip this chunk safely.
                     try { window.speechSynthesis.cancel(); } catch (e) {}
                     _vmAdvanceFrom(u);
@@ -12905,8 +12943,9 @@ function _vmBrowserSpeakWithHooks(text, persona, hooks) {
                 window.speechSynthesis.speak(u);
             }
 
-            // Expose cancel hook via token check; _stopMsgAudio() cancels speechSynthesis.
-            speakNext();
+            // v55: 80-120ms delay after cancel() before chunk 0 so the synth is
+            // fully reset on Android Chrome before the first utterance speaks.
+            setTimeout(speakNext, 100);
         } catch (e) { done(false); }
     });
 }
@@ -12977,7 +13016,7 @@ function _savedVoiceProfile(persona) {
 function _vmTtsPayload(text, persona) {
     var p = String(persona || 'marcus');
     var vid = _vmSavedPersonaVoiceId(p);
-    var body = { text: String(text || "").slice(0, 1500), persona: p };
+    var body = { text: String(text || ""), persona: p }; // v55: full text; caller chunks server-side
     if (vid) body.voice = vid; // all 6 incl kristin_piper/ljspeech_piper
     try { var prof = _savedVoiceProfile(p); if (prof) body.profile = prof; } catch (e) {}
     return body;
@@ -13020,13 +13059,115 @@ function _vmPlayTtsAudio(url, hooks) {
         err();
     });
 }
+/* v55: read 100% of the message through the server engine. Qwen/edge/Piper each
+   cap a single synthesis at 1200 chars, so the full text is split into sub-cap
+   sentence chunks and every chunk is fetched and played in order. Resolves true
+   the moment the first chunk starts (Speak button -> Pause), false if nothing
+   played. Only a user cancel/stop kills the whole queue; per-chunk failures
+   skip that chunk so the rest of the message still gets read. */
+function _vmSpeakServerChunks(text, persona, hooks, opts) {
+    opts = opts || {};
+    return new Promise(function (resolve) {
+        var h = hooks || {};
+        var myToken = (_vmServerTtsToken = (_vmServerTtsToken || 0) + 1);
+        var chunks = _vmSplitTtsChunks(String(text || ""), 1000);
+        var started = false;
+        var settled = false;
+        var cancelFn = null;
+        var fnHolder = null;
+        function fire(name) { try { if (h[name]) h[name](); } catch (e) {} }
+        function setCancel(fn) { cancelFn = fn; _vmActiveServerTtsCancel = fn; }
+        function clearCancel() { cancelFn = null; if (_vmActiveServerTtsCancel === fnHolder) _vmActiveServerTtsCancel = null; }
+        function done(ok, reason) {
+            if (settled) return;
+            settled = true;
+            clearCancel();
+            if (ok) fire('onend');
+            _vmTtsLog((ok ? "finished" : "stopped") + " " + (opts.mode || "server") + (reason ? " (" + String(reason) + ")" : ""));
+            resolve(!!ok);
+        }
+        if (!chunks.length) { done(false, "empty"); return; }
+        _vmTtsLog("start " + (opts.mode || "server") + " " + chunks.length + " chunks (" + String(text || "").length + " chars)");
+        function playChunk(i) {
+            if (myToken !== _vmServerTtsToken) { done(started, "user stop"); return; }
+            if (i >= chunks.length) { done(started, "complete"); return; }
+            _vmTtsLog("chunk " + (i + 1) + "/" + chunks.length, chunks[i].length + " chars");
+            var cancelled = false;
+            fnHolder = { cancelled: false };
+            setCancel(function () {
+                cancelled = true; fnHolder.cancelled = true;
+                var el = getPersonaPlayer();
+                try { if (el) el.pause(); } catch (e) {}
+            });
+            var body = _vmTtsPayload(chunks[i], persona);
+            var fetchP;
+            try {
+                fetchP = apiFetch('/api/tts', { method: 'POST', credentials: 'include', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body), timeoutMs: 60000 });
+            } catch (e) {
+                clearCancel(); playChunk(i + 1); return;
+            }
+            fetchP.then(function (res) {
+                if (fnHolder.cancelled || myToken !== _vmServerTtsToken) return;
+                return res.json().catch(function () { return {}; });
+            }).then(function (data) {
+                clearCancel();
+                if (fnHolder.cancelled || myToken !== _vmServerTtsToken) { done(started, "user stop"); return; }
+                var url = (data && data.url) ? String(data.url) : "";
+                if (url) playAudioChunk(url, i);
+                else { // server returned no audio (budget cap etc.): skip chunk, keep reading
+                    playChunk(i + 1);
+                }
+            }).catch(function () {
+                clearCancel();
+                if (fnHolder.cancelled || myToken !== _vmServerTtsToken) { done(started, "user stop"); return; }
+                playChunk(i + 1); // per-chunk error skip: only user cancel stops the queue
+            });
+        }
+        function playAudioChunk(url, i) {
+            var el = getPersonaPlayer();
+            if (!el) { clearCancel(); playChunk(i + 1); return; }
+            var finished = false;
+            var settleWait = null;
+            var wait = new Promise(function (res) { settleWait = res; });
+            function cleanup() { try { el.onended = null; el.onerror = null; el.onplay = null; el.onplaying = null; el.onpause = null; } catch (e) {} }
+            function settle(how) { if (finished) return; finished = true; cleanup(); settleWait(how); }
+            function start() {
+                if (!started) {
+                    started = true; fire('onstart');
+                }
+            }
+            el.onplay = start; el.onplaying = start;
+            el.onended = function () { settle("ended"); };
+            el.onerror = function () { settle("error"); };
+            el.onpause = function () { if (!fnHolder.cancelled) fire('onpause'); };
+            if (el._voiceUrl && el._voiceUrl !== url) { try { URL.revokeObjectURL(el._voiceUrl); } catch (e) {} }
+            el._voiceUrl = url;
+            el.src = url;
+            var pr;
+            try { pr = el.play(); } catch (e) { settle("error"); return; }
+            if (pr && pr.catch) pr.catch(function () { settle("error"); });
+            wait.then(function (how) {
+                clearCancel();
+                if (fnHolder.cancelled || myToken !== _vmServerTtsToken) { done(started, "user stop"); return; }
+                if (how === "ended") {
+                    // v55: 60-100ms gap between server chunks so Android never clips the tail.
+                    setTimeout(function () { playChunk(i + 1); }, 80);
+                } else {
+                    playChunk(i + 1); // per-chunk error skip
+                }
+            });
+        }
+        // v55: 80-120ms delay after cancel() before chunk 0 so the synth is fully reset.
+        setTimeout(function () { playChunk(0); }, 100);
+    });
+}
 async function _vmEdgeFallbackPlay(text, persona, hooks) {
     try {
         var p = String(persona || 'marcus');
         var emap = { marcus: 'guy', angelina: 'jenny', elena: 'aria', companion: 'jenny' };
         var vid = _vmSavedPersonaVoiceId(p);
         var edgeVid = (vid && /^(guy|aria|jenny|christopher)$/.test(vid)) ? vid : (emap[p] || (p === 'companion' ? _vmDefaultCompanionVoiceId() : 'jenny'));
-        var res = await apiFetch("/api/tts", { method: "POST", credentials: "include", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ text: String(text||"").slice(0,1500), persona: p, voice: edgeVid }) });
+        var res = await apiFetch("/api/tts", { method: "POST", credentials: "include", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ text: String(text||""), persona: p, voice: edgeVid }) });
         var data = await res.json().catch(function () { return {}; });
         if (data && data.url) return await _vmPlayTtsAudio(data.url, hooks);
     } catch (e) {}
@@ -13039,17 +13180,17 @@ async function speakPersona(text, persona) {
     try { if (window.speechSynthesis) try { window.speechSynthesis.cancel(); } catch (e) {} } catch (e) {}
     var p = String(persona || (typeof currentPersona !== 'undefined' ? currentPersona : 'marcus') || 'marcus');
     try {
-        var body = _vmTtsPayload(text, p);
-        var res = await apiFetch("/api/tts", { method: "POST", credentials: "include", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body), timeoutMs: 60000 });
-        var data = await res.json().catch(function(){ return {}; });
-        if (data && data.url) {
-            var ok = await _vmPlayTtsAudio(data.url);
-            if (ok) { try { var el = getPersonaPlayer(); if (el) { vmWaveform.assistantStart(el); try{window.vmWave&&vmWave.start("ai", el)}catch(e){} el.addEventListener("ended", function _vmTtsEnd(){ try{vmWaveform.assistantStop(); window.vmWave&&vmWave.stop();}catch(e){} el.removeEventListener("ended",_vmTtsEnd); }, {once:true}); } } catch (e) {} return; }
-        }
+        // v55: read the FULL reply — every chunk under the server cap, in order.
+        // Old single /api/tts call sliced text at 1500 chars; now chunked so zero
+        // trailing text is lost. Waveform driven via hooks below.
+        var ok = await _vmSpeakServerChunks(text, p, {
+            onstart: function () { try { var el = getPersonaPlayer(); if (el) { vmWaveform.assistantStart(el); try{window.vmWave&&vmWave.start("ai", el)}catch(e){} } } catch (e) {} },
+            onend:   function () { try { vmWaveform.assistantStop(); try{window.vmWave&&vmWave.stop()}catch(e){} } catch (e) {} },
+            onpause: function () { try { vmWaveform.assistantStop(); try{window.vmWave&&vmWave.stop()}catch(e){} } catch (e) {} },
+            onerror: function () { try { vmWaveform.assistantStop(); try{window.vmWave&&vmWave.stop()}catch(e){} } catch (e) {} }
+        }, { mode: "persona" });
+        if (ok) return;
     } catch (e) { console.warn("Persona TTS error:", e); }
-    try { _vmToast("voice not available"); } catch (e) {}
-    var fell = await _vmEdgeFallbackPlay(text, p);
-    if (fell) { try { var el2 = getPersonaPlayer(); if (el2) { vmWaveform.assistantStart(el2); try{window.vmWave&&vmWave.start("ai", el2)}catch(e){} el2.addEventListener("ended", function _vmTtsEnd2(){ try{vmWaveform.assistantStop(); window.vmWave&&vmWave.stop();}catch(e){} el2.removeEventListener("ended",_vmTtsEnd2); }, {once:true}); } } catch (e) {} return; }
     try { _vmToast("voice not available"); } catch (e) {}
 }
 
