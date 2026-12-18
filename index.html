@@ -12445,8 +12445,16 @@ function VMEnsureLiveAssistantBubble(thinkingEl, regenCtx, turnId) {
     // A wrapper stamped for an earlier attempt must never receive text from the
     // current stream. Unstamped legacy wrappers stay eligible for compatibility.
     var belongsToTurn = function (candidate) {
-        return !!candidate && (!wantedTurn || !candidate.dataset ||
-            !candidate.dataset.vmTurnId || candidate.dataset.vmTurnId === wantedTurn);
+        if (!candidate) return false;
+        if (!candidate.dataset) return true; // legacy wrapper, no turn stamp
+        var candidateTurn = candidate.dataset.vmTurnId || "";
+        if (!wantedTurn) {
+            // Fresh turn with no explicit turnId: never steal a wrapper that
+            // already belongs to a previous turn (it carries a vmTurnId). Only
+            // a truly unstamped legacy wrapper may be reused.
+            return candidateTurn === "";
+        }
+        return candidateTurn === wantedTurn;
     };
 
     var wrapper = null;
@@ -12813,8 +12821,11 @@ function _vmPickBrowserVoice(voices, persona, langPref) {
         }
     }
     var pick = list.find(function (v) {
-        return female ? /female|zira|samantha|jenny|aria|google us english/i.test(v.name)
-                      : /david|male|google uk english male/i.test(v.name);
+        var name = String(v.name || '');
+        if (female) {
+            return /female|zira|samantha|jenny|aria|google us english|woman|girl/i.test(name);
+        }
+        return /david|male|google uk english male|guy|guy neural|mark|andrew/i.test(name);
     }) || list.find(function (v) { return /^en/i.test(v.lang || ''); });
     return pick || null;
 }
@@ -13104,22 +13115,36 @@ function _vmSpeakServerChunks(text, persona, hooks, opts) {
             try {
                 fetchP = apiFetch('/api/tts', { method: 'POST', credentials: 'include', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body), timeoutMs: 60000 });
             } catch (e) {
-                clearCancel(); playChunk(i + 1); return;
+                clearCancel();
+                var _vVoice = String(body && body.voice ? body.voice : "");
+                _vmTtsLog("server chunk failed: status=0 err=" + String(e && e.message ? e.message : String(e)) + " provider=qwen_tts voice=" + _vVoice + " chunk=" + String(i + 1));
+                playChunk(i + 1); return;
             }
             fetchP.then(function (res) {
                 if (fnHolder.cancelled || myToken !== _vmServerTtsToken) return;
-                return res.json().catch(function () { return {}; });
-            }).then(function (data) {
+                var _status = res && res.status ? res.status : 0;
+                return res.json().catch(function () { return {}; }).then(function (data) {
+                    return { status: _status, data: data || {} };
+                });
+            }).then(function (result) {
                 clearCancel();
                 if (fnHolder.cancelled || myToken !== _vmServerTtsToken) { done(started, "user stop"); return; }
+                var _status = result.status;
+                var data = result.data || {};
                 var url = (data && data.url) ? String(data.url) : "";
-                if (url) playAudioChunk(url, i);
-                else { // server returned no audio (budget cap etc.): skip chunk, keep reading
+                var _errText = (data && (data.error || data.message || data.reason)) ? String(data.error || data.message || data.reason) : "";
+                var _vVoice = String(body && body.voice ? body.voice : "");
+                if (url) {
+                    playAudioChunk(url, i);
+                } else { // server returned no audio (budget cap / qwen unavailable / invalid voice): skip chunk, keep reading
+                    _vmTtsLog("server chunk failed: status=" + String(_status) + " err=" + String(_errText || "(none)") + " provider=qwen_tts voice=" + _vVoice + " chunk=" + String(i + 1));
                     playChunk(i + 1);
                 }
-            }).catch(function () {
+            }).catch(function (e) {
                 clearCancel();
                 if (fnHolder.cancelled || myToken !== _vmServerTtsToken) { done(started, "user stop"); return; }
+                var _vVoice = String(body && body.voice ? body.voice : "");
+                _vmTtsLog("server chunk failed: status=0 err=" + String(e && e.message ? e.message : String(e)) + " provider=qwen_tts voice=" + _vVoice + " chunk=" + String(i + 1));
                 playChunk(i + 1); // per-chunk error skip: only user cancel stops the queue
             });
         }
@@ -13563,11 +13588,15 @@ async function tryTranscribeRecording() {
     var fd = new FormData();
     fd.append("file", blob, "recording.webm");
     var text = "";
+    var _ttsErr = "";
     try {
         var resp = await fetch("/api/transcribe", { method: "POST", body: fd, credentials: "include" });
         var json = await resp.json().catch(function () { return {}; });
-        text = json && json.text ? String(json.text).trim() : "";
-    } catch (e) {}
+        var _bodyErr = (json && (json.error || json.message)) ? String(json.error || json.message) : "";
+        if (!resp.ok) { _ttsErr = "server " + String(resp.status) + (_bodyErr ? ": " + _bodyErr : ""); }
+        else { text = json && json.text ? String(json.text).trim() : ""; }
+    } catch (e) { _ttsErr = "Transcription request failed: " + (e && e.message ? e.message : String(e)); }
+    if (_ttsErr) { try { _vmToast(_ttsErr); } catch (e2) {} resetMicState(); _dictSendOnStop = false; return; }
     if (input) {
         input.value = text;
         if (typeof autoGrowInput === "function") autoGrowInput();
@@ -14014,7 +14043,10 @@ function vsFinishAndUpload() {
     fetch("/api/transcribe", { method: "POST", body: fd, credentials: "include" })
         .then(function (resp) {
             return resp.json().catch(function () { return {}; }).then(function (json) {
-                if (!resp.ok && !(json && json.error)) throw new Error("server " + resp.status);
+                var _bodyErr = (json && (json.error || json.message)) ? String(json.error || json.message) : "";
+                if (!resp.ok) {
+                    throw new Error("server " + String(resp.status) + (_bodyErr ? ": " + _bodyErr : ""));
+                }
                 return json || {};
             });
         })
@@ -20617,14 +20649,16 @@ window.send = async function () {
             }
             console.warn("[stream] auto-retry attempt " + (_vmStreamAttempt + 1) + "/" + _vmStreamRetryMax);
             // Clean up partial UI only if no user-visible answer content was rendered.
+            // Keep the `thinking` indicator mounted across retries: it must stay
+            // visible until the first real reply token renders or the turn errors
+            // out. Do NOT remove it here, or the user sees no status while a
+            // retry stream is still in flight.
             try {
                 if (statusIndicator && statusIndicator.parentNode) statusIndicator.remove();
             } catch(e){}
             statusIndicator = null;
             try { if (thinking && thinking._vmActivity && _vmLegacyActivityAllowed()) thinking._vmActivity.abort("Request interrupted"); } catch(e){}
-            if (!fullReply && !bubbleEl) {
-                try { removeThinkingIndicator(thinking); } catch(e){}
-            }
+            // NOTE: deliberately NOT calling removeThinkingIndicator(thinking) here.
             // fresh controller for retry
             try { if (_sendAbortController) _sendAbortController.abort(); } catch(e){}
             _sendAbortController = new AbortController();

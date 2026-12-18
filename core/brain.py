@@ -1344,6 +1344,31 @@ _FORCED_SEARCH_CHAT_EXCLUDE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# v56: evergreen / general-advice / study / how-to / lifestyle topics must
+# never be forced into the live-search pipeline just because they happen to
+# contain a freshness word ("new", "recent", "latest", "today") plus an action
+# word ("best", "top", "recommend", "how to", ...). These are timeless,
+# non-current-affairs questions. Current-affairs subjects (movies, sports,
+# prices, news, products) and explicit lookups are intentionally NOT listed
+# here so they still force search when a freshness/action word is present.
+_EVERGREEN_NON_SEARCH_RE = re.compile(
+    r"\b(?:study|studies|studying|study habit|study habits|study technique|"
+    r"study techniques|study tip|study tips|study plan|study routine|study "
+    r"method|study strategy|study strategies|study guide|how to study|how to "
+    r"learn|how to write|how to improve|study better|study more|study "
+    r"effectively|study efficiently|study smarter|study skills|evergreen|"
+    r"tutorial|tutorials|guide|guides|technique|techniques|method|methods|"
+    r"routine|routines|habit|habits|advice|guidance|recommendation|"
+    r"recommendations|suggestion|suggestions|idea|ideas|trick|tricks|hack|"
+    r"hacks|beginner|beginners|basics|fundamentals|introduction|learn|"
+    r"learning|master|mastering|improvement|productivity|time management|"
+    r"writing|essay|essays|resume|cover letter|curriculum vitae|cv|cooking|"
+    r"recipe|recipes|fitness|workout|workouts|exercise|exercises|diet|diets|"
+    r"nutrition|sleep|meditation|mindfulness|wellness|self help|self-help|"
+    r"parenting|gardening|diy|do it yourself|craft|crafts)\b",
+    re.IGNORECASE,
+)
+
 # v54: greetings, emotional venting and personal check-ins must never be routed
 # to the web-search pipeline. Previously the word "today" or a bare "?" inside
 # a warm message was enough to force intent="search" and show "Researched ·
@@ -1428,6 +1453,12 @@ def _needs_forced_live_search(message: str) -> bool:
     if _SPORTS_COMPARISON_RE.search(text) and _FORCED_SEARCH_SUBJECT_RE.search(text):
         return True
     if not _FORCED_SEARCH_FRESHNESS_RE.search(text):
+        return False
+    # v56: evergreen / general-advice / study / how-to topics never become
+    # forced live searches just because they contain a freshness word plus an
+    # action word. Only genuine current-affairs subjects (movies, sports, prices,
+    # news, products) and explicit lookups still force search.
+    if _EVERGREEN_NON_SEARCH_RE.search(text) and not _EXPLICIT_LOOKUP_RE.search(text):
         return False
     # Casual chatter was already excluded above. Anything with a current-time
     # signal plus a factual subject/action is a real live question (e.g.
@@ -1677,6 +1708,35 @@ def _filter_query_images(items, query: str, active_topic: str = "") -> list:
     return filtered
 
 
+def _filter_search_relevance(items, query: str, active_topic: str = "") -> list:
+    """Drop search sources whose title/domain/snippet share no keyword with the
+    user's query or the active conversation topic.
+
+    Lightweight relevance sanity filter: prevents unrelated acronym/SEO-spam
+    snippets from being injected into the LLM prompt (live_ctx) or cited as
+    sources. Short/vague queries are kept unfiltered so real lookups are not
+    over-dropped.
+    """
+    if not items:
+        return []
+    keywords = _topic_keywords(active_topic, query)
+    if not keywords:
+        # Short/vague query: cannot judge relevance reliably; keep all results.
+        return list(items)
+    keyword_set = set(keywords)
+    filtered = []
+    for item in (items or []):
+        if not isinstance(item, dict):
+            filtered.append(item)
+            continue
+        domain = str(item.get("domain") or item.get("name") or "").lower()
+        title = str(item.get("title") or "").lower()
+        snippet = str(item.get("snippet") or item.get("excerpt") or "").lower()
+        haystack = f"{title} {domain} {snippet}"
+        if any(token in haystack for token in keyword_set):
+            filtered.append(item)
+        # Topically unrelated result: drop it so it is not injected or cited.
+    return filtered if filtered else list(items)
 
 
 
@@ -5462,7 +5522,15 @@ class MarcusBrain:
                             self._pending_sources, search_message,
                             active_topic=active_topic,
                         )
+                        # v56: relevance sanity filter — drop unrelated
+                        # acronym/SEO-spam sources before they are injected into
+                        # the prompt or cited.
+                        self._pending_sources = _filter_search_relevance(
+                            self._pending_sources, search_message,
+                            active_topic=active_topic,
+                        )
                         print(f"[SOURCE INTEL] Non-stream research: {len(evidence_package.evidence)} evidence items, "
+                              f"{len(self._pending_sources)} relevant sources, "
                               f"confidence={evidence_package.confidence}")
                         _emit_activity("web_research", "reading_pages", detail=f"{len(self._pending_sources)} sources")
                         _emit_activity("web_research", "checking_info")
@@ -5474,6 +5542,13 @@ class MarcusBrain:
                         if live_ctx:
                             self._pending_sources = _filter_query_images(
                                 get_last_search_sources(), search_message,
+                                active_topic=active_topic,
+                            )
+                            # v56: relevance sanity filter — drop unrelated
+                            # acronym/SEO-spam sources before they are injected
+                            # into the prompt or cited.
+                            self._pending_sources = _filter_search_relevance(
+                                self._pending_sources, search_message,
                                 active_topic=active_topic,
                             )
                         else:
@@ -5909,7 +5984,15 @@ class MarcusBrain:
                         self._pending_sources, search_message,
                         active_topic=active_topic,
                     )
+                    # v56: relevance sanity filter — drop unrelated
+                    # acronym/SEO-spam sources before they are injected into
+                    # the prompt or cited.
+                    self._pending_sources = _filter_search_relevance(
+                        self._pending_sources, search_message,
+                        active_topic=active_topic,
+                    )
                     print(f"[STREAM RESEARCH] {len(evidence_package.evidence)} evidence items, "
+                          f"{len(self._pending_sources)} relevant sources, "
                           f"confidence={evidence_package.confidence}, "
                           f"searched={evidence_package.total_searched}")
                     yield {"thinking_process": {"step": "reviewing", "label": f"Reviewing {len(self._pending_sources)} sources..."}}
@@ -5926,6 +6009,13 @@ class MarcusBrain:
                             live_ctx = result
                             self._pending_sources = _filter_query_images(
                                 get_last_search_sources(), search_message,
+                                active_topic=active_topic,
+                            )
+                            # v56: relevance sanity filter — drop unrelated
+                            # acronym/SEO-spam sources before they are injected
+                            # into the prompt or cited.
+                            self._pending_sources = _filter_search_relevance(
+                                self._pending_sources, search_message,
                                 active_topic=active_topic,
                             )
                         elif result:

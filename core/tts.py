@@ -93,7 +93,7 @@ def speak_marcus(text: str, voice: str = DEFAULT_VOICE) -> dict:
 # twice. Spend is both gated and recorded against the shared studio budget cap.
 
 PERSONA_VOICES = {
-    "marcus":   os.getenv("TTS_VOICE_MARCUS", "Elias"),
+    "marcus":   os.getenv("TTS_VOICE_MARCUS", "Ethan"),
     "elena":    os.getenv("TTS_VOICE_ELENA", "Chelsie"),
     "angelina": os.getenv("TTS_VOICE_ANGELINA", "Katerina"),
 }
