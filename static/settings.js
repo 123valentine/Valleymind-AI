@@ -1077,29 +1077,32 @@ var VM_COMPANION_PERMS = [
 
 // ΓöÇΓöÇ Persona voice catalogue ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 // The four speaking personas of the Round Table / companion. Each keeps its own
-// independently selectable voice. The EXISTING server voice stays the default
-// and the fallback: nothing here changes the Qwen default playback path (see
-// /api/tts and rtSpeakTurn in index.html). The two female local Piper voices
-// are offered as OPT-IN, non-default previews so the user can compare them
-// against the current voice before any default is ever switched.
+// independently selectable voice. The local downloaded Piper engine is the
+// permanent #1 TTS priority, so the three downloaded local voices (Joe = male,
+// Kristin = female #1, LJSpeech = female #2) are now the DEFAULT voices for
+// Marcus / Angelina / Elena. Every voice below is playable through /api/tts;
+// Piper ids route to the local offline engine, everything else routes to the
+// existing default engine (never silently to Qwen/Edge when a local voice is
+// selected).
 //
 // `id` is what gets stored; `label` is what the user reads; `server` is the
 // existing online reference voice id (used only for the reference preview);
-// `piper` is the local model id (only present on the two new opt-in voices).
+// `piper` is the local model id (routes to the local Piper engine).
 var VM_PERSONA_VOICES = {
   personas: [
-    { key: "marcus", label: "Marcus", defaultVoice: "guy" },
-    { key: "elena", label: "Elena", defaultVoice: "aria" },
-    { key: "angelina", label: "Angelina", defaultVoice: "jenny" },
+    { key: "marcus", label: "Marcus", defaultVoice: "joe_piper" },
+    { key: "elena", label: "Elena", defaultVoice: "ljspeech_piper" },
+    { key: "angelina", label: "Angelina", defaultVoice: "kristin_piper" },
     { key: "companion", label: "Companion", defaultVoice: "jenny" },
   ],
   voices: [
-    { id: "guy", label: "Guy", gender: "male", server: "en-US-GuyNeural", default: true, preset: "deep" },
-    { id: "aria", label: "Aria", gender: "female", server: "en-US-AriaNeural", default: true, preset: "warm" },
-    { id: "jenny", label: "Jenny", gender: "female", server: "en-US-JennyNeural", default: true, preset: "bright" },
-    { id: "christopher", label: "Christopher", gender: "male", server: "en-US-ChristopherNeural", default: true, preset: "fresh" },
-    { id: "kristin_piper", label: "Kristin (local, opt-in preview)", gender: "female", piper: "en_US-kristin-medium", default: false, preset: "warm" },
-    { id: "ljspeech_piper", label: "LJSpeech (local, opt-in preview)", gender: "female", piper: "en_US-ljspeech-medium", default: false, preset: "fresh" },
+    { id: "guy", label: "Guy", gender: "male", server: "en-US-GuyNeural", default: false, preset: "deep" },
+    { id: "aria", label: "Aria", gender: "female", server: "en-US-AriaNeural", default: false, preset: "warm" },
+    { id: "jenny", label: "Jenny", gender: "female", server: "en-US-JennyNeural", default: false, preset: "bright" },
+    { id: "christopher", label: "Christopher", gender: "male", server: "en-US-ChristopherNeural", default: false, preset: "fresh" },
+    { id: "joe_piper", label: "Joe (local)", gender: "male", piper: "en_US-joe-medium", default: true, preset: "deep" },
+    { id: "kristin_piper", label: "Kristin (local)", gender: "female", piper: "en_US-kristin-medium", default: true, preset: "warm" },
+    { id: "ljspeech_piper", label: "LJSpeech (local)", gender: "female", piper: "en_US-ljspeech-medium", default: true, preset: "fresh" },
   ],
 };
 
@@ -1151,11 +1154,51 @@ function _vmDefaultCompanionPersonaVoice() {
   return "jenny";
 }
 
+// Voice ids that route to the local downloaded Piper engine. Anything else
+// (Edge/Guy/Aria/Jenny/Christopher or legacy Qwen ids like Elias/Ethan/
+// Katerina/Chelsie) is stale for the local-first engine.
+function _vmLocalVoiceIds() {
+  var ids = {};
+  for (var i = 0; i < VM_PERSONA_VOICES.voices.length; i++) {
+    var v = VM_PERSONA_VOICES.voices[i];
+    if (v.piper) ids[v.id] = true;
+  }
+  return ids;
+}
+
+function _vmDefaultVoiceFor(personaKey) {
+  for (var i = 0; i < VM_PERSONA_VOICES.personas.length; i++) {
+    var per = VM_PERSONA_VOICES.personas[i];
+    if (per.key === personaKey) return per.defaultVoice || "";
+  }
+  return "";
+}
+
+// v57 stale-voice migration: if a saved voice preference holds a stale or
+// invalid non-local id (old Edge/Qwen id or a missing id), migrate it back to
+// that persona's default local voice. Never overwrites a valid user-chosen
+// local voice id. Persists the cleaned map back to localStorage.
+function _vmMigratePersonaVoices(map) {
+  var local = _vmLocalVoiceIds();
+  var changed = false;
+  for (var i = 0; i < VM_PERSONA_VOICES.personas.length; i++) {
+    var per = VM_PERSONA_VOICES.personas[i];
+    var cur = String(map[per.key] || "");
+    if (cur && !local[cur]) {
+      map[per.key] = _vmDefaultVoiceFor(per.key);
+      changed = true;
+    }
+  }
+  if (changed) _writePersonaVoices(map);
+  return changed;
+}
+
 function _vmNormalizePersonaVoices(map) {
   var out = {};
   if (map && typeof map === "object") {
     try { out = JSON.parse(JSON.stringify(map)); } catch (e) { out = map; }
   }
+  _vmMigratePersonaVoices(out);
   if (!out.companion) out.companion = _vmDefaultCompanionPersonaVoice();
   return out;
 }

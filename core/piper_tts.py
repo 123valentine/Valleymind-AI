@@ -39,18 +39,43 @@ from core.tts import TTS_FOLDER, _clean_text, _serve_url
 
 
 # ── Allowlist ──────────────────────────────────────────────────────────────
-# Voice id (what settings store) -> model basename on disk. Only these two are
-# supported for now; both are already-downloaded female models. Marcus is never
-# auto-assigned a female voice — the caller must explicitly select one, and no
-# male model is bundled.
+# Voice id (what settings store) -> model basename on disk. Only these are
+# supported for now; a client can never name a path, a URL, or an arbitrary
+# model. All three models are already downloaded locally:
+#   joe_piper      -> en_US-joe-medium      (male)
+#   kristin_piper  -> en_US-kristin-medium  (female)
+#   ljspeech_piper -> en_US-ljspeech-medium (female)
+# Model files live in PIPER_MODEL_DIR (default memory_data/piper). They are
+# NOT bundled in the repo and must be present on disk for synthesis to work.
 PIPER_VOICES: dict[str, str] = {
-    "kristin_piper": "en_US-kristin-medium",
+    "joe_piper":      "en_US-joe-medium",
+    "kristin_piper":  "en_US-kristin-medium",
     "ljspeech_piper": "en_US-ljspeech-medium",
 }
 
 # Where the .onnx + .onnx.json live. Overridable so tests can point at any
-# directory; production default is inside the app's own data folder.
-PIPER_MODEL_DIR = Path(os.getenv("PIPER_MODEL_DIR") or (PROJECT_ROOT / "memory_data" / "piper"))
+# directory. Production default is inside the app's own data folder
+# (memory_data/piper). The already-downloaded models were staged by the
+# developer into the opencode temp dir (local-only, gitignored, NOT bundled in
+# the repo); if that is the only place they exist, fall back to it so synthesis
+# works out of the box. Which directory is in use is logged on first load.
+def _resolve_piper_model_dir() -> Path:
+    env_dir = os.getenv("PIPER_MODEL_DIR")
+    if env_dir:
+        return Path(env_dir)
+    default_dir = PROJECT_ROOT / "memory_data" / "piper"
+    if any(default_dir.glob("en_US-*-medium.onnx")):
+        return default_dir
+    # Local-only stage dir used during development; never committed to git.
+    stage_dir = Path(os.getenv("LOCALAPPDATA", "") or "") / "Temp" / "opencode" / "piper_stage1"
+    if not stage_dir.exists():
+        stage_dir = Path("/tmp/opencode/piper_stage1")
+    if any(stage_dir.glob("en_US-*-medium.onnx")):
+        return stage_dir
+    return default_dir
+
+
+PIPER_MODEL_DIR = _resolve_piper_model_dir()
 
 PIPER_ENGINE = "piper_local"
 PIPER_MAX_CHARS = int(os.getenv("PIPER_MAX_CHARS", "1200"))

@@ -52,11 +52,18 @@ def _present_in(m: Path, voice_id: str) -> bool:
 
 # ── allowlist / validation ─────────────────────────────────────────────────
 
-def test_allowlist_is_exactly_the_two_female_models():
+def test_allowlist_is_the_three_downloaded_local_voices():
+    # v57: the local Piper engine is the permanent #1 TTS priority with three
+    # downloaded voices: Joe (male) for Marcus, Kristin (female #1) for Angelina,
+    # LJSpeech (female #2) for Elena.
     assert piper_tts.PIPER_VOICES == {
+        "joe_piper": "en_US-joe-medium",
         "kristin_piper": "en_US-kristin-medium",
         "ljspeech_piper": "en_US-ljspeech-medium",
     }
+    # Exactly one male + two distinct female voices, all distinct model files.
+    assert len(piper_tts.PIPER_VOICES) == 3
+    assert len(set(piper_tts.PIPER_VOICES.values())) == 3
 
 
 def test_invalid_and_unsupported_voice_ids_rejected():

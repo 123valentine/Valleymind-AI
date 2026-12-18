@@ -99,7 +99,7 @@
   .vm-switch input:focus-visible + .vm-switch-track { box-shadow: 0 0 0 2px rgba(0,212,255,0.45); }
 </style>
 <script src="/static/companion_presentation.js?v=1"></script>
-<script src="/static/settings.js?v=25"></script>
+<script src="/static/settings.js?v=26"></script>
 <script src="/static/vm_richrender.js?v=1"></script>
 <script src="/static/pref_setup_model.js?v=3"></script>
 <script src="/static/onboarding.js?v=3"></script>
@@ -13070,6 +13070,16 @@ function _vmPlayTtsAudio(url, hooks) {
         err();
     });
 }
+/* Map a voice id to the engine that /api/tts will use for it, for diagnostics.
+   Piper voice ids (joe_piper / kristin_piper / ljspeech_piper) route to the
+   local Piper engine; everything else routes to Qwen/edge/browser. */
+var _vmPIPER_VOICE_IDS = { joe_piper: 1, kristin_piper: 1, ljspeech_piper: 1 };
+function _vmTtsEngineName(voiceId) {
+    var v = String(voiceId || "").toLowerCase();
+    if (_vmPIPER_VOICE_IDS[v]) return "piper_local";
+    return "qwen_tts";
+}
+
 /* v55: read 100% of the message through the server engine. Qwen/edge/Piper each
    cap a single synthesis at 1200 chars, so the full text is split into sub-cap
    sentence chunks and every chunk is fetched and played in order. Resolves true
@@ -13098,7 +13108,7 @@ function _vmSpeakServerChunks(text, persona, hooks, opts) {
             resolve(!!ok);
         }
         if (!chunks.length) { done(false, "empty"); return; }
-        _vmTtsLog("start " + (opts.mode || "server") + " " + chunks.length + " chunks (" + String(text || "").length + " chars)");
+        _vmTtsLog("start " + (opts.mode || "server") + " engine=" + _vmTtsEngineName(body && body.voice ? body.voice : "") + " persona=" + String(persona || "") + " " + chunks.length + " chunks (" + String(text || "").length + " chars)");
         function playChunk(i) {
             if (myToken !== _vmServerTtsToken) { done(started, "user stop"); return; }
             if (i >= chunks.length) { done(started, "complete"); return; }
@@ -13117,7 +13127,7 @@ function _vmSpeakServerChunks(text, persona, hooks, opts) {
             } catch (e) {
                 clearCancel();
                 var _vVoice = String(body && body.voice ? body.voice : "");
-                _vmTtsLog("server chunk failed: status=0 err=" + String(e && e.message ? e.message : String(e)) + " provider=qwen_tts voice=" + _vVoice + " chunk=" + String(i + 1));
+                _vmTtsLog("server chunk failed: status=0 err=" + String(e && e.message ? e.message : String(e)) + " engine=" + _vmTtsEngineName(_vVoice) + " persona=" + String(persona || "") + " voice=" + _vVoice + " chunk=" + String(i + 1));
                 playChunk(i + 1); return;
             }
             fetchP.then(function (res) {
@@ -13134,17 +13144,18 @@ function _vmSpeakServerChunks(text, persona, hooks, opts) {
                 var url = (data && data.url) ? String(data.url) : "";
                 var _errText = (data && (data.error || data.message || data.reason)) ? String(data.error || data.message || data.reason) : "";
                 var _vVoice = String(body && body.voice ? body.voice : "");
+                var _engine = (data && data.engine) ? String(data.engine) : _vmTtsEngineName(_vVoice);
                 if (url) {
                     playAudioChunk(url, i);
                 } else { // server returned no audio (budget cap / qwen unavailable / invalid voice): skip chunk, keep reading
-                    _vmTtsLog("server chunk failed: status=" + String(_status) + " err=" + String(_errText || "(none)") + " provider=qwen_tts voice=" + _vVoice + " chunk=" + String(i + 1));
+                    _vmTtsLog("server chunk failed: status=" + String(_status) + " err=" + String(_errText || "(none)") + " engine=" + _engine + " persona=" + String(persona || "") + " voice=" + _vVoice + " chunk=" + String(i + 1));
                     playChunk(i + 1);
                 }
             }).catch(function (e) {
                 clearCancel();
                 if (fnHolder.cancelled || myToken !== _vmServerTtsToken) { done(started, "user stop"); return; }
                 var _vVoice = String(body && body.voice ? body.voice : "");
-                _vmTtsLog("server chunk failed: status=0 err=" + String(e && e.message ? e.message : String(e)) + " provider=qwen_tts voice=" + _vVoice + " chunk=" + String(i + 1));
+                _vmTtsLog("server chunk failed: status=0 err=" + String(e && e.message ? e.message : String(e)) + " engine=" + _vmTtsEngineName(_vVoice) + " persona=" + String(persona || "") + " voice=" + _vVoice + " chunk=" + String(i + 1));
                 playChunk(i + 1); // per-chunk error skip: only user cancel stops the queue
             });
         }

@@ -93,9 +93,9 @@ def speak_marcus(text: str, voice: str = DEFAULT_VOICE) -> dict:
 # twice. Spend is both gated and recorded against the shared studio budget cap.
 
 PERSONA_VOICES = {
-    "marcus":   os.getenv("TTS_VOICE_MARCUS", "Ethan"),
-    "elena":    os.getenv("TTS_VOICE_ELENA", "Chelsie"),
-    "angelina": os.getenv("TTS_VOICE_ANGELINA", "Katerina"),
+    "marcus":   os.getenv("TTS_VOICE_MARCUS", "joe_piper"),
+    "elena":    os.getenv("TTS_VOICE_ELENA", "ljspeech_piper"),
+    "angelina": os.getenv("TTS_VOICE_ANGELINA", "kristin_piper"),
 }
 QWEN_TTS_MODEL = os.getenv("QWEN_TTS_MODEL", "qwen3-tts-flash")
 _DASHSCOPE_BASE = os.getenv("DASHSCOPE_BASE", "https://dashscope-intl.aliyuncs.com").rstrip("/")
@@ -140,19 +140,41 @@ def _browser_fallback(reason: str, voice: str = "") -> dict:
 
 
 def synthesize_persona(text: str, persona: str = "marcus") -> dict:
-    """Speak *text* in *persona*'s fixed Qwen voice.
+    """Speak *text* in *persona*'s voice.
+
+    The local downloaded Piper engine is the permanent #1 priority: when the
+    persona's voice is a supported local Piper voice and its model files are on
+    disk, synthesis happens entirely offline through Piper. Qwen / Edge / browser
+    are only reached when no usable local voice exists for the persona, and that
+    fallback is logged explicitly (never silent).
 
     Returns a dict the frontend plays:
-      success  -> {engine:'qwen_tts', url, voice, cached, characters, cost}
+      success  -> {engine:'piper_local'|'qwen_tts', url, voice, cached, characters[, cost]}
       fallback -> {engine:'browser', reason}   (device speechSynthesis)
 
-    Caches audio in R2 (repeat lines are free) and both gates and records spend
-    against the shared studio budget cap.
+    Caches audio locally (repeat lines are free). The Qwen path below still
+    gates and records spend against the shared studio budget cap.
     """
     voice = voice_for_persona(persona)
     text = _clean_text(text)
     if not text:
         return {"enabled": False, "engine": "none", "reason": "empty text", "voice": voice}
+
+    # ── 1. LOCAL PIPER FIRST (permanent primary TTS engine) ──────────────
+    from core import piper_tts
+    if piper_tts.is_piper_voice(voice):
+        if piper_tts.voice_available() and piper_tts.model_files_present(voice):
+            result = piper_tts.synthesize_persona_local(text, persona, voice)
+            result["voice"] = voice
+            return result
+        # Local voice configured but model unavailable: log loudly, never
+        # silently jump to a paid/device engine as the primary voice.
+        print(f"[VM TTS] engine=piper_local persona={persona} voice={voice} "
+              f"status=unavailable err=local model not on disk "
+              f"(PIPER_MODEL_DIR={piper_tts.PIPER_MODEL_DIR})")
+        return _browser_fallback("local piper model unavailable", voice)
+
+    # ── 2. Qwen path (only when no local voice configured for persona) ──
     if not qwen_tts_available():
         return _browser_fallback("qwen tts not configured", voice)
 
