@@ -1328,12 +1328,14 @@ _FORCED_SEARCH_SUBJECT_RE = re.compile(
     r"\b(?:movies?|films?|shows?|series|animes?|games?|albums?|songs?|music|"
     r"news|headlines?|releases?|titles?|apps?|phones?|models?|ai|llms?|brands?|"
     r"products?|companies|clubs?|teams?|players?|prices?|stocks?|crypto|weather|"
-    r"scores?|results?|elections?|restaurants?|destinations?)\b",
+    r"scores?|results?|elections?|restaurants?|destinations?|"
+    r"troph(?:y|ies)|cups?|leagues?|championships?|goals?|stats?|statistics)\b",
     re.IGNORECASE,
 )
 _FORCED_SEARCH_ACTION_RE = re.compile(
     r"\b(?:list|name|names|mention|recommend|recommendations?|suggest|top|best|"
-    r"greatest|examples?|alternatives?|find|search|lookup|look\s+up|compare)\b",
+    r"greatest|examples?|alternatives?|find|search|lookup|look\s+up|compare|"
+    r"most|who\s+has|who\s+won|between|versus|vs)\b",
     re.IGNORECASE,
 )
 _FORCED_SEARCH_CHAT_EXCLUDE_RE = re.compile(
@@ -1342,18 +1344,98 @@ _FORCED_SEARCH_CHAT_EXCLUDE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# v54: greetings, emotional venting and personal check-ins must never be routed
+# to the web-search pipeline. Previously the word "today" or a bare "?" inside
+# a warm message was enough to force intent="search" and show "Researched ·
+# 8 sources" on "I hope today is going well ... we need money, bro".
+_CASUAL_GREETING_RE = re.compile(
+    r"\b(?:hello|hey|hi|howdy|good\s+(?:morning|afternoon|evening)|"
+    r"merry\s+christmas|happy\s+(?:birthday|new\s+year|christmas)|"
+    r"thinking\s+of\s+you|welcome\s+back|how\s+are\s+you|how'?s\s+it\s+going|"
+    r"what'?s\s+up|good\s+to\s+(?:see|hear)\s+(?:you|from\s+you))\b",
+    re.IGNORECASE,
+)
+_CASUAL_VENTING_RE = re.compile(
+    r"\b(?:i\s+(?:feel|am\s+feeling|hope|miss|trust|need|want)\b|"
+    r"we\s+(?:need|have\s+to|must)|you\s+(?:know|understand)|"
+    r"it'?s\s+(?:been|hard|tough)|see\s+(?:oh|omo)|"
+    r"bro|mate|fam|my\s+(?:friend|brother|sister)|"
+    r"thank\s+you|thanks|take\s+care|stay\s+safe)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_LOOKUP_RE = re.compile(
+    r"\b(?:look\s+(?:it|this|that)\s+up|look\s+up|search\s+(?:the\s+)?"
+    r"(?:web|internet|online)|google|check\s+online|find\s+out|tell\s+me\s+about|"
+    r"what\s+is|who\s+is|what'?s\s+the\s+(?:latest|current|price|score|time)|"
+    r"how\s+much)\b",
+    re.IGNORECASE,
+)
+
+# Sports/stat comparisons ("who has the most trophy") are verifiable. Voice
+# dictation is typo-prone, so correct only unambiguous player names when the
+# surrounding comparison makes the intent clear.
+_SPORTS_COMPARISON_RE = re.compile(
+    r"\b(?:troph(?:y|ies)|cups?|goals?|stats?|statistics|championships?|"
+    r"most|who\s+has|who\s+won|between|compare|versus|vs)\b",
+    re.IGNORECASE,
+)
+_SPORTS_TYPO_CORRECTIONS = (
+    (re.compile(r"\bmiss\b", re.IGNORECASE), "Messi"),
+    (re.compile(r"\bronald\b", re.IGNORECASE), "Ronaldo"),
+)
+
+
+def _is_casual_non_search_message(message: str) -> bool:
+    """True for greetings, emotional venting and personal check-ins."""
+    text = str(message or "").strip()
+    if not text or _needs_explicit_live_search(text):
+        return False
+    if _SPORTS_COMPARISON_RE.search(text) and _FORCED_SEARCH_SUBJECT_RE.search(text):
+        return False
+    factual = bool(
+        _FORCED_SEARCH_SUBJECT_RE.search(text)
+        and (_FORCED_SEARCH_ACTION_RE.search(text) or _EXPLICIT_LOOKUP_RE.search(text))
+    )
+    if factual:
+        return False
+    if _CASUAL_GREETING_RE.search(text) or _CASUAL_VENTING_RE.search(text):
+        return True
+    core = re.sub(r"[^\w\s]", " ", text, flags=re.UNICODE)
+    core = re.sub(r"\s+", " ", core).strip().lower()
+    return len(core.split()) <= 6 and bool(_CASUAL_GREETING_RE.search(core))
+
+
+def _normalize_voice_sports_query(message: str) -> str:
+    """Resolve obvious dictation typos for unambiguous sports comparisons."""
+    text = str(message or "").strip()
+    if not text or not _SPORTS_COMPARISON_RE.search(text):
+        return text
+    for pattern, replacement in _SPORTS_TYPO_CORRECTIONS:
+        text = pattern.sub(replacement, text)
+    return text
+
 
 def _needs_forced_live_search(message: str) -> bool:
     """True when a direct factual/current question must trigger live search."""
     text = str(message or "").strip()
     if not text or _FORCED_SEARCH_CHAT_EXCLUDE_RE.match(text):
         return False
+    if _is_casual_non_search_message(text):
+        return False
+    if _needs_explicit_live_search(text):
+        return True
+    # Sports/stats comparisons are verifiable even without freshness wording.
+    if _SPORTS_COMPARISON_RE.search(text) and _FORCED_SEARCH_SUBJECT_RE.search(text):
+        return True
     if not _FORCED_SEARCH_FRESHNESS_RE.search(text):
         return False
+    # Casual chatter was already excluded above. Anything with a current-time
+    # signal plus a factual subject/action is a real live question (e.g.
+    # "What are the latest movies this year?"). A bare "?" alone is not enough.
     return bool(
-        _FORCED_SEARCH_ACTION_RE.search(text)
-        or _FORCED_SEARCH_SUBJECT_RE.search(text)
-        or re.search(r"[?？]", text)
+        _FORCED_SEARCH_SUBJECT_RE.search(text)
+        or _FORCED_SEARCH_ACTION_RE.search(text)
+        or _EXPLICIT_LOOKUP_RE.search(text)
     )
 
 
@@ -1408,6 +1490,35 @@ def _is_conversational_opinion_question(message: str) -> bool:
     """True for warm in-persona opinion asks that must not trigger research."""
     text = str(message or "").strip()
     return bool(text) and bool(_CONVERSATIONAL_OPINION_RE.search(text))
+
+
+def _apply_v54_routing_overrides(
+    message: str,
+    intent: str,
+    research_domain: str,
+    forced_live_search: bool,
+    conversational_opinion: bool = False,
+    reply_mode: bool = False,
+) -> tuple[str, str, bool, str]:
+    """Final safety gate on LLM intent classification.
+
+    Returns ``(intent, domain, forced_live_search, normalized_search_query)``.
+    The classifier can still label a venting message "search" because it saw
+    "today"; casual banter must win. Conversely, a clear sports comparison
+    must always reach TinyFish / API-SPORTS and may need dictation fixes.
+    """
+    text = str(message or "").strip()
+    if conversational_opinion or reply_mode:
+        return "none", research_domain, False, ""
+    if _is_casual_non_search_message(text):
+        print("[ROUTING] casual/personal message - suppressing web search")
+        return "none", "general", False, ""
+    if _SPORTS_COMPARISON_RE.search(text) and _FORCED_SEARCH_SUBJECT_RE.search(text):
+        normalized = _normalize_voice_sports_query(text)
+        if normalized != text:
+            print(f"[ROUTING] normalized voice sports query: {normalized[:140]}")
+        return "search", "sports", True, normalized
+    return intent, research_domain, bool(forced_live_search), ""
 
 
 def _wants_combined_presentation(message: str) -> bool:
@@ -1608,9 +1719,48 @@ def _classify_groq_status(status_code: int, detail: str = "") -> str:
         return "invalid model name"
     if status_code == 400:
         return "bad request"
+    if status_code == 413:
+        return "payload too large"
     if status_code >= 500:
         return "endpoint failure"
     return "request failure"
+
+
+_GROQ_MAX_MESSAGE_CHARS = 14000
+_GROQ_MAX_TOTAL_CHARS = 24000
+
+
+def _trim_messages_for_groq(messages: list) -> list:
+    """Bound the outgoing Groq payload so a long thread cannot trigger HTTP 413.
+
+    The system prompt is kept intact; the oldest non-system turns are dropped
+    first. Live context and history are already capped upstream, this is the
+    final guard before the HTTP request.
+    """
+    trimmed = []
+    for item in messages or []:
+        if not isinstance(item, dict):
+            continue
+        content = str(item.get("content") or "")
+        role = str(item.get("role") or "user")
+        if len(content) > _GROQ_MAX_MESSAGE_CHARS:
+            content = content[:_GROQ_MAX_MESSAGE_CHARS] + "\n...[trimmed for Groq payload cap]..."
+        trimmed.append({"role": role, "content": content})
+    total = sum(len(m["content"]) for m in trimmed)
+    first = 1 if trimmed and trimmed[0]["role"] == "system" else 0
+    while total > _GROQ_MAX_TOTAL_CHARS and len(trimmed) > first + 1:
+        total -= len(trimmed[first]["content"])
+        trimmed.pop(first)
+    return trimmed
+
+
+def _groq_payload_size(messages: list) -> tuple[int, int]:
+    chars = sum(len(str(m.get("content") or "")) for m in messages if isinstance(m, dict))
+    try:
+        tokens = _estimate_messages_tokens(messages)
+    except Exception:
+        tokens = -1
+    return chars, tokens
 
 
 def _log_groq_failure(label: str, status_code: int | None = None, detail: str = ""):
@@ -1637,9 +1787,15 @@ def _call_groq(messages: list, model_name: str, timeout: int = 40, timeout_retri
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
+    bounded_messages = _trim_messages_for_groq(messages)
+    payload_chars, payload_tokens = _groq_payload_size(bounded_messages)
+    print(
+        f"[GROQ PAYLOAD] messages={len(bounded_messages)} chars={payload_chars} "
+        f"approx_tokens={payload_tokens}"
+    )
     payload = {
         "model": model_name,
-        "messages": messages,
+        "messages": bounded_messages,
         "max_completion_tokens": CHAT_MAX_COMPLETION_TOKENS,
         "include_reasoning": False,
     }
@@ -1660,6 +1816,19 @@ def _call_groq(messages: list, model_name: str, timeout: int = 40, timeout_retri
             )
             if response.status_code == 200:
                 break
+            # 413 is a hard payload rejection: retrying the same body only
+            # wastes time. Log its approximate size and rotate immediately.
+            if response.status_code == 413:
+                detail = response.text[:500]
+                _log_groq_failure("Groq payload too large (rotating)", 413, detail)
+                print(
+                    f"[GROQ 413] approx_payload_chars={payload_chars} "
+                    f"approx_tokens={payload_tokens} messages={len(bounded_messages)}"
+                )
+                raise RuntimeError(
+                    f"Groq API HTTP 413 (payload {payload_chars} chars / "
+                    f"~{payload_tokens} tokens): {_short_error_detail(detail)}"
+                )
             # On 401/403, try fallback key once, then rotate
             if response.status_code in {401, 403}:
                 detail = response.text[:500]
@@ -2467,6 +2636,13 @@ def _call_gemini(
                             return text.strip()
         raise RuntimeError(f"Gemini API HTTP {response.status_code}: {_short_error_detail(detail)}")
 
+    # 503 is an upstream outage: never sleep on it. Fail immediately so the
+    # cluster keeps moving instead of stalling ~14.7s on a dead provider.
+    if response.status_code == 503:
+        detail = response.text[:500]
+        print(f"[GEMINI ERROR] upstream unavailable: HTTP 503 - rotating immediately: {_short_error_detail(detail)}")
+        raise RuntimeError(f"Gemini API HTTP 503: {_short_error_detail(detail)}")
+
     # 429: honor Retry-After (cap 25s), then rotate
     if response.status_code == 429:
         retry_after = _parse_retry_after(response, cap=25)
@@ -2671,9 +2847,11 @@ def _call_llm_cluster_impl(
         gemini_model = config.gemini_model or "gemini-2.0-flash"
         gemini_url = config.gemini_base_url or ""
         try:
+            # v54: a short Gemini budget keeps a single 503 from eating the
+            # whole request; the remaining provider-manager fallbacks follow.
             response = _call_gemini(
                 messages, gemini_model, gemini_key,
-                gemini_url, timeout, max_tokens=max_tokens,
+                gemini_url, min(int(timeout or 30), 8), max_tokens=max_tokens,
             )
             if response and response.strip():
                 return response, {"groq_used": False, "fallback_used": True, "fallback_source": "Gemini"}
@@ -5185,6 +5363,14 @@ class MarcusBrain:
             intent = research_info["intent"]
             research_domain = research_info.get("domain", "general")
             forced_live_search = _needs_forced_live_search(message)
+            # v54 final gate: casual banter never searches; sports comparisons
+            # always do (with obvious voice-dictation typos normalized).
+            intent, research_domain, forced_live_search, _v54_search_query = (
+                _apply_v54_routing_overrides(
+                    message, intent, research_domain, forced_live_search,
+                    conversational_opinion=conversational_opinion,
+                )
+            )
             if forced_live_search and not conversational_opinion:
                 # Never let a chat/none classification skip a direct 2026/news/list
                 # question. This forces the normal web_search -> research pipeline.
@@ -5227,7 +5413,10 @@ class MarcusBrain:
                 print(f"[LIVE PATH] intent '{intent}', domain='{research_domain}' — researching"
                       + (f" (directed: {directed_site})" if directed_site else "")
                       + (f" (contextual: {contextual_route.get('search_query', '')[:80]})" if contextual_route.get("needs_search") else ""))
-                search_message = directed_query if directed_site else message
+                search_message = (
+                    directed_query if directed_site
+                    else (_v54_search_query or message)
+                )
                 if not directed_site and contextual_route.get("needs_search") and contextual_route.get("search_query"):
                     search_message = contextual_route["search_query"]
                 elif not directed_site and _is_continuation_utterance(message) and msg_count_before > 0:
@@ -5564,6 +5753,15 @@ class MarcusBrain:
             self._reply_mode = research_info.get("reason") in ("reply-writing", "copy-box")
             reply_mode = self._reply_mode
             forced_live_search = _needs_forced_live_search(message)
+            # v54 final gate: casual banter never searches; sports comparisons
+            # always do (with obvious voice-dictation typos normalized).
+            intent, research_domain, forced_live_search, _v54_search_query = (
+                _apply_v54_routing_overrides(
+                    message, intent, research_domain, forced_live_search,
+                    conversational_opinion=conversational_opinion,
+                    reply_mode=reply_mode,
+                )
+            )
             if forced_live_search and not reply_mode and not conversational_opinion:
                 intent = "search"
                 if research_domain in ("", "general"):
@@ -5611,7 +5809,10 @@ class MarcusBrain:
                 print(f"[LIVE PATH] intent '{intent}', domain='{research_domain}' — researching"
                       + (f" (directed: {directed_site})" if directed_site else "")
                       + (f" (contextual: {contextual_route.get('search_query', '')[:80]})" if contextual_route.get("needs_search") else ""))
-                search_message = directed_query if directed_site else message
+                search_message = (
+                    directed_query if directed_site
+                    else (_v54_search_query or message)
+                )
                 if not directed_site and contextual_route.get("needs_search") and contextual_route.get("search_query"):
                     search_message = contextual_route["search_query"]
                 elif not directed_site and _is_continuation_utterance(message) and msg_count_before > 0:
@@ -6091,5 +6292,16 @@ class MarcusBrain:
             # ── Activity indicator completed via context manager ──────────
 
         except Exception as exc:
-            print(f"[CRITICAL] Unhandled error in stream_respond(): {exc}")
+            # v54: the old code logged and returned here. For a video turn the
+            # analysis tracker had already completed, so the client saw an SSE
+            # stream that ended with no tokens and stayed on "Sending...".
+            # Always emit a usable final answer instead of a silent return.
+            traceback.print_exc()
+            print(f"[CRITICAL] Unhandled error in stream_respond(): {_short_error_detail(str(exc))}")
+            if not str(locals().get("full_reply", "") or "").strip():
+                yield (
+                    "I finished watching the attached video, but hit a problem while "
+                    "writing up the breakdown. Please ask me once more and I'll summarize "
+                    "what I saw."
+                )
             return
