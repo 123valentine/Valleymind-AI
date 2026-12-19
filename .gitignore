@@ -4,6 +4,9 @@ env/
 env311/
 
 memory_data/
+# Piper models are downloaded at runtime / staged locally only — never in git.
+*.onnx
+*.onnx.json
 character/*/chats/
 static/generated/
 *.tmp

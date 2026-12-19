@@ -875,11 +875,13 @@ def normalize_persona(value: str) -> str:
 
 
 def _persona_voice_selection(user_id: str, persona: str) -> str:
-    """The saved local-Piper voice id for *persona*, or "" if none.
+    """Saved FREE voice id for *persona*: Piper or Edge, else "".
 
-    Read server-side from the authenticated user's cloud settings. Every value
-    is validated against the piper_tts allowlist here, so the route never trusts
-    a client-supplied voice id, path, or model URL.
+    Read server-side from the authenticated user's cloud settings. The value is
+    validated against the shared free-voice allowlist here, so the route never
+    trusts a client-supplied path/URL/model name and never wipes a valid Edge
+    assignment just because it isn't Piper. Legacy paid ids normalize to "" and
+    the free persona default is used instead (Qwen is opt-in only).
     """
     try:
         section = _get_section_settings(user_id, "cloud")
@@ -890,8 +892,8 @@ def _persona_voice_selection(user_id: str, persona: str) -> str:
     except Exception as exc:
         print(f"[TTS] could not read persona_voices: {exc}")
         return ""
-    from core import piper_tts
-    return voice_id if piper_tts.is_piper_voice(voice_id) else ""
+    from core.tts import normalize_voice_id
+    return normalize_voice_id(voice_id)
 
 
 def load_persona_brain(user_id: str, persona: str = "marcus"):
@@ -1272,59 +1274,27 @@ def api_tts():
     persona = normalize_persona(str(data.get("persona") or "marcus"))
     if not text:
         return jsonify({"status": "error", "message": "no text"}), 400
-    # Free path: the companion's four voice profiles are served by edge-tts with
-    # no cost. Opted into explicitly so the default (Qwen) behaviour is untouched.
+    # v58a: ONE free-first chain for preview and playback. The client may send a
+    # catalog voice id (Piper or Edge), but it is canonicalised here — never a
+    # path, URL, model file, or legacy paid id. The exact picked id is honoured.
     engine = str(data.get("engine") or "").strip().lower()
     profile = str(data.get("profile") or "").strip().lower()
-    # Explicit, allowlist-validated single-voice preview (used by the Voice tab's
-    # catalogue). The client may name a supported voice id, but its value is
-    # validated here — never a path, URL, or arbitrary model. Reference voices use
-    # the free edge engine; local Piper voices use the local engine (which falls
-    # back to free, never Qwen) via synthesize_persona_local.
     preview_voice = str(data.get("voice") or "").strip().lower()
+    from core.tts import normalize_voice_id, synthesize_free, synthesize_persona
     if preview_voice:
-        from core import piper_tts
-        if piper_tts.is_piper_voice(preview_voice):
-            from core.tts import synthesize_persona_local
-            result = synthesize_persona_local(text, persona, preview_voice)
-            return jsonify({"status": "success", **result})
-        from core.tts import FREE_VOICE_MAP, synthesize_free
-        _ref_profile = ""
-        # Check if it's a server voice ID
-        for _key, _vid in FREE_VOICE_MAP.items():
-            if _vid.lower() == preview_voice:
-                _ref_profile = _key
-                break
-        # Also check catalogue voice IDs
-        if not _ref_profile:
-            if preview_voice == "guy":
-                _ref_profile = "marcus"
-            elif preview_voice == "aria":
-                _ref_profile = "elena"
-            elif preview_voice == "jenny":
-                _ref_profile = "angelina"
-            elif preview_voice in ("christopher", "en-us-christopherneural"):
-                # Legacy Christopher references resolve to the female companion
-                # profile, never the old male default.
-                _ref_profile = "companion"
-        if _ref_profile:
-            result = synthesize_free(text, _ref_profile)
-            return jsonify({"status": "success", **result})
-        return jsonify({"status": "error", "message": "unsupported voice"}), 400
+        chosen = normalize_voice_id(preview_voice)
+        if not chosen:
+            return jsonify({"status": "error", "message": "unsupported voice"}), 400
+        result = synthesize_persona(text, persona, voice_override=chosen)
+        return jsonify({"status": "success", **result})
     if engine in ("free", "edge", "edge_tts", "edge_tts_free") or profile:
-        from core.tts import synthesize_free
         result = synthesize_free(text, profile or persona)
         return jsonify({"status": "success", **result})
-    # Per-persona local Piper: only when THIS user explicitly saved a supported
-    # Piper voice for THIS persona. Read server-side, allowlist-validated; never
-    # trusts the client. Falls back to the free engine (never Qwen) on failure.
-    piper_voice = _persona_voice_selection(user_id, persona)
-    if piper_voice:
-        from core.tts import synthesize_persona_local
-        result = synthesize_persona_local(text, persona, piper_voice)
-        return jsonify({"status": "success", **result})
-    from core.tts import synthesize_persona
-    result = synthesize_persona(text, persona)
+    # Normal persona playback: the server's saved selection wins (Piper or Edge),
+    # then the free cache -> Piper -> edge-tts -> browser cascade runs. Qwen can
+    # only be reached by an explicit legacy id plus TTS_QWEN_OPT_IN=1.
+    saved_voice = _persona_voice_selection(user_id, persona)
+    result = synthesize_persona(text, persona, voice_override=saved_voice)
     return jsonify({"status": "success", **result})
 
 

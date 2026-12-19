@@ -103,32 +103,118 @@ QWEN_TTS_URL = f"{_DASHSCOPE_BASE}/api/v1/services/aigc/multimodal-generation/ge
 # qwen3-tts-flash returns 24kHz WAV (verified against the API: RIFF, audio/x-wav).
 _TTS_EXT = "wav"
 _TTS_CT = "audio/wav"
-# Flash tier list price: $27.59 per 1,000,000 characters. Override via env if the
-# account's billed rate differs.
+# Paid Qwen is OFF by default. It is reached only when a user explicitly selects
+# a legacy Qwen voice AND TTS_QWEN_OPT_IN=1 AND the Alibaba key/R2 are available.
+# Every other path is free: R2 clip cache -> Piper -> edge-tts -> device speech.
 TTS_PRICE_PER_CHAR = float(os.getenv("QWEN_TTS_PRICE_PER_CHAR", "0.00002759"))
 TTS_MAX_CHARS = int(os.getenv("QWEN_TTS_MAX_CHARS", "1200"))
 _R2_TTS_PREFIX = "assets/tts"
+QWEN_OPT_IN_ENV = "TTS_QWEN_OPT_IN"
+QWEN_LEGACY_VOICES = frozenset({"elias", "ethan", "katerina", "chelsie"})
+EDGE_VOICE_BY_ID = {
+    "guy": "en-US-GuyNeural",
+    "aria": "en-US-AriaNeural",
+    "jenny": "en-US-JennyNeural",
+    "christopher": "en-US-ChristopherNeural",
+}
+EDGE_VOICE_IDS = frozenset(EDGE_VOICE_BY_ID)
+EDGE_NAME_TO_ID = {name.lower(): vid for vid, name in EDGE_VOICE_BY_ID.items()}
+# One cache namespace for every free engine: <hash>.wav (Piper) / <hash>.mp3
+# (edge-tts). This is what makes an R2 cache hit engine-independent and free.
+_CACHE_SALT = "vm-free-tts-v1"
 
 
 def voice_for_persona(persona: str) -> str:
     return PERSONA_VOICES.get((persona or "").strip().lower(), PERSONA_VOICES["marcus"])
 
 
-def qwen_tts_available() -> bool:
-    """Qwen TTS needs the Alibaba key AND R2 (the audio cache lives there).
+def is_edge_voice(voice_id: str) -> bool:
+    """True for a catalog Edge id OR its full en-US-...Neural name."""
+    v = str(voice_id or "").strip().lower()
+    return v in EDGE_VOICE_BY_ID or v in EDGE_NAME_TO_ID
 
-    Also gated by the central cost-control switch: with paid providers off we
-    fall back to the browser's speech synthesis instead of billing DashScope.
+
+def edge_voice_id(voice_id: str) -> str:
+    """Canonical catalog id ('guy', 'aria', ...) for an Edge id or full name."""
+    v = str(voice_id or "").strip().lower()
+    if v in EDGE_VOICE_BY_ID:
+        return v
+    return EDGE_NAME_TO_ID.get(v, "")
+
+
+def normalize_voice_id(voice_id: str) -> str:
+    """Return a supported free voice id, or '' for stale/paid/unknown ids.
+
+    Used by the server when reading saved persona_voices and when validating a
+    single-voice preview. A client can never name a path, URL, or model file.
     """
+    from core import piper_tts
+    v = str(voice_id or "").strip().lower()
+    if piper_tts.is_piper_voice(v) or v in EDGE_VOICE_BY_ID:
+        return v
+    return edge_voice_id(v)
+
+
+def qwen_opt_in_enabled() -> bool:
+    """Default OFF — no Alibaba call can happen until this is explicitly set."""
+    return os.getenv(QWEN_OPT_IN_ENV, "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def qwen_tts_available() -> bool:
+    """Opt-in paid path. Requires flag + Alibaba key + R2 + central cost switch."""
     from core.config import get_config
+    if not qwen_opt_in_enabled():
+        return False
     if provider_blocked("alibaba"):
         return False
     return bool(get_config().alibaba_api_key) and r2_storage.available()
 
 
 def _cache_name(voice: str, text: str) -> str:
+    """Legacy Qwen-only cache name (kept for previously paid cached clips)."""
     h = hashlib.sha256(f"{QWEN_TTS_MODEL}|{voice}|{text}".encode("utf-8")).hexdigest()
     return f"{h}.{_TTS_EXT}"
+
+
+def _tts_cache_name(voice: str, text: str, ext: str) -> str:
+    h = hashlib.sha256(f"{_CACHE_SALT}|{voice}|{text}".encode("utf-8")).hexdigest()
+    return f"{h}.{ext.lstrip('.')}"
+
+
+def _r2_tts_key(name: str) -> str:
+    return f"{_R2_TTS_PREFIX}/{name}"
+
+
+def _cached_clip(voice: str, text: str) -> dict | None:
+    """Return a free cached clip for this voice+text from local disk or R2."""
+    for ext, engine in (("wav", "piper_local"), ("mp3", FREE_ENGINE)):
+        name = _tts_cache_name(voice, text, ext)
+        path = TTS_FOLDER / name
+        if path.exists() and path.stat().st_size > 0:
+            return {"enabled": True, "engine": engine, "url": _serve_url(name),
+                    "voice": voice, "cached": True, "characters": 0}
+        try:
+            if r2_storage.available() and r2_storage.object_exists(_r2_tts_key(name)):
+                return {"enabled": True, "engine": engine, "url": _serve_url(name),
+                        "voice": voice, "cached": True, "characters": 0}
+        except Exception as exc:
+            print(f"[TTS] R2 cache lookup skipped for {name}: {exc}")
+    return None
+
+
+def _cache_to_r2(name: str, local_path: Path, content_type: str) -> bool:
+    """Best-effort R2 mirror of a free clip. Never fails the synthesis."""
+    try:
+        if not r2_storage.available():
+            return False
+        key = _r2_tts_key(name)
+        if r2_storage.object_exists(key):
+            return True
+        r2_storage.upload_bytes(key, local_path.read_bytes(), content_type)
+        return True
+    except Exception as exc:
+        print(f"[TTS] R2 cache upload skipped for {name}: {exc}")
+        return False
 
 
 def _serve_url(name: str) -> str:
@@ -139,99 +225,104 @@ def _browser_fallback(reason: str, voice: str = "") -> dict:
     return {"enabled": True, "engine": "browser", "url": "", "reason": reason, "voice": voice}
 
 
-def synthesize_persona(text: str, persona: str = "marcus") -> dict:
-    """Speak *text* in *persona*'s voice.
+def synthesize_persona(text: str, persona: str = "marcus", voice_override: str = "") -> dict:
+    """Speak *text* in *persona*'s voice — free-first, zero Alibaba by default.
 
-    The local downloaded Piper engine is the permanent #1 priority: when the
-    persona's voice is a supported local Piper voice and its model files are on
-    disk, synthesis happens entirely offline through Piper. Qwen / Edge / browser
-    are only reached when no usable local voice exists for the persona, and that
-    fallback is logged explicitly (never silent).
-
-    Returns a dict the frontend plays:
-      success  -> {engine:'piper_local'|'qwen_tts', url, voice, cached, characters[, cost]}
-      fallback -> {engine:'browser', reason}   (device speechSynthesis)
-
-    Caches audio locally (repeat lines are free). The Qwen path below still
-    gates and records spend against the shared studio budget cap.
+    Priority (no paid call unless explicitly opted in):
+      1. R2/local assets/tts clip cache  -> return immediately, zero synthesis
+      2. Piper (model fetched lazily from R2 / official source when missing)
+      3. edge-tts (free, zero-RAM neural backup for each persona)
+      4. browser speechSynthesis (last resort)
+    Paid Qwen is reachable ONLY for an explicitly selected legacy Qwen voice
+    with TTS_QWEN_OPT_IN=1, a valid Alibaba key, and R2 available.
     """
-    voice = voice_for_persona(persona)
+    key = (persona or "").strip().lower() or "marcus"
+    voice = str(voice_override or "").strip().lower() or voice_for_persona(key)
     text = _clean_text(text)
     if not text:
         return {"enabled": False, "engine": "none", "reason": "empty text", "voice": voice}
 
-    # ── 1. LOCAL PIPER FIRST (permanent primary TTS engine) ──────────────
+    # ── 1. Free cache hit: local disk OR R2, no synthesis and no cost ─────
+    cached = _cached_clip(voice, text)
+    if cached:
+        return cached
+
     from core import piper_tts
+
+    # ── 2. Piper, then free edge fallback ────────────────────────────────
     if piper_tts.is_piper_voice(voice):
-        if piper_tts.voice_available() and piper_tts.model_files_present(voice):
-            result = piper_tts.synthesize_persona_local(text, persona, voice)
-            result["voice"] = voice
+        result = piper_tts.synthesize_piper(text, voice)
+        result["voice"] = voice
+        if result.get("enabled"):
             return result
-        # Local voice configured but model unavailable: log loudly, never
-        # silently jump to a paid/device engine as the primary voice.
-        print(f"[VM TTS] engine=piper_local persona={persona} voice={voice} "
-              f"status=unavailable err=local model not on disk "
-              f"(PIPER_MODEL_DIR={piper_tts.PIPER_MODEL_DIR})")
-        return _browser_fallback("local piper model unavailable", voice)
+        print(f"[VM TTS] engine=piper_local persona={key} voice={voice} "
+              f"status=unavailable err={result.get('reason', 'unknown')} "
+              f"(PIPER_MODEL_DIR={piper_tts.PIPER_MODEL_DIR}) -> free edge fallback")
+        free = synthesize_free(text, key, voice=free_voice_for_profile(key))
+        if free.get("enabled"):
+            free["fallback_from"] = "piper_local"
+            free["voice"] = voice
+            return free
+        return _browser_fallback("piper and edge tts unavailable", voice)
 
-    # ── 2. Qwen path (only when no local voice configured for persona) ──
-    if not qwen_tts_available():
-        return _browser_fallback("qwen tts not configured", voice)
+    # ── 3. Explicit free Edge voice assignment (exact picked id) ────────
+    if voice in EDGE_VOICE_BY_ID:
+        exact_name = EDGE_VOICE_BY_ID[voice]
+        free = synthesize_free(text, key, voice=exact_name)
+        if free.get("enabled"):
+            free["voice"] = voice
+            free["edge_voice"] = exact_name
+            return free
+        return _browser_fallback("edge tts unavailable", voice)
 
-    text = text[:TTS_MAX_CHARS]
-    name = _cache_name(voice, text)
-    r2_key = f"{_R2_TTS_PREFIX}/{name}"
-    local_path = TTS_FOLDER / name
-
-    # 1. Cache hit — no API call, no cost.
-    if local_path.exists() and local_path.stat().st_size > 0:
-        return {"enabled": True, "engine": "qwen_tts", "url": _serve_url(name),
-                "voice": voice, "cached": True, "characters": 0, "cost": 0.0}
-    try:
-        if r2_storage.object_exists(r2_key):
+    # ── 4. Paid path: opt-in flag + explicit legacy voice + key + R2 ─────
+    if voice in QWEN_LEGACY_VOICES and qwen_tts_available():
+        paid_text = text[:TTS_MAX_CHARS]
+        name = _cache_name(voice, paid_text)
+        r2_key = _r2_tts_key(name)
+        local_path = TTS_FOLDER / name
+        if local_path.exists() and local_path.stat().st_size > 0:
             return {"enabled": True, "engine": "qwen_tts", "url": _serve_url(name),
                     "voice": voice, "cached": True, "characters": 0, "cost": 0.0}
-    except Exception:
-        pass
-
-    # 2. Budget gate — shared with video generation.
-    chars = len(text)
-    cost = round(chars * TTS_PRICE_PER_CHAR, 6)
-    try:
-        import core.studio_jobs as sj
-        if sj.remaining_budget() < cost:
-            return _browser_fallback("tts budget cap reached", voice)
-    except Exception as exc:
-        print(f"[TTS] budget check skipped: {exc}")
-
-    # 3. Synthesise + fetch the audio bytes.
-    audio = _qwen_synth(text, voice)
-    if not audio:
-        return _browser_fallback("qwen tts failed", voice)
-
-    # 4. Cache: R2 primary; local disk only as a transient serve fallback.
-    cached_ok = False
-    try:
-        r2_storage.upload_bytes(r2_key, audio, _TTS_CT)
-        cached_ok = True
-    except Exception as exc:
-        print(f"[TTS] R2 cache upload failed: {exc}")
-    if not cached_ok:
+        try:
+            if r2_storage.object_exists(r2_key):
+                return {"enabled": True, "engine": "qwen_tts", "url": _serve_url(name),
+                        "voice": voice, "cached": True, "characters": 0, "cost": 0.0}
+        except Exception:
+            pass
+        chars = len(paid_text)
+        cost = round(chars * TTS_PRICE_PER_CHAR, 6)
+        try:
+            import core.studio_jobs as sj
+            if sj.remaining_budget() < cost:
+                return _browser_fallback("tts budget cap reached", voice)
+        except Exception as exc:
+            print(f"[TTS] budget check skipped: {exc}")
+        audio = _qwen_synth(paid_text, voice)
+        if not audio:
+            return _browser_fallback("qwen tts failed", voice)
         try:
             TTS_FOLDER.mkdir(parents=True, exist_ok=True)
             local_path.write_bytes(audio)
         except Exception as exc:
             print(f"[TTS] local cache write failed: {exc}")
+        try:
+            r2_storage.upload_bytes(r2_key, audio, _TTS_CT)
+        except Exception as exc:
+            print(f"[TTS] R2 cache upload failed: {exc}")
+        try:
+            import core.studio_jobs as sj
+            sj.add_spend(cost)
+        except Exception as exc:
+            print(f"[TTS] spend record skipped: {exc}")
+        return {"enabled": True, "engine": "qwen_tts", "url": _serve_url(name),
+                "voice": voice, "cached": False, "characters": chars, "cost": cost}
 
-    # 5. Record spend against the shared cap.
-    try:
-        import core.studio_jobs as sj
-        sj.add_spend(cost)
-    except Exception as exc:
-        print(f"[TTS] spend record skipped: {exc}")
-
-    return {"enabled": True, "engine": "qwen_tts", "url": _serve_url(name),
-            "voice": voice, "cached": False, "characters": chars, "cost": cost}
+    # ── 5. Stale paid id (no opt-in) / unknown id -> persona free voice ───
+    free = synthesize_free(text, key, voice=free_voice_for_profile(key))
+    if free.get("enabled"):
+        return free
+    return _browser_fallback("free tts unavailable", voice)
 
 
 def _qwen_synth(text: str, voice: str):
@@ -276,17 +367,17 @@ def _qwen_synth(text: str, voice: str):
 # path, so the overlay gets a real MP3 whose amplitude the browser can analyse
 # for genuine lip-sync.
 #
-# This is additive: the default /api/tts behaviour (Qwen) is unchanged. Callers
-# opt in with engine:"free" (or persona:"companion").
+# This is now the zero-cost PERSONA fallback for every free voice: Marcus keeps
+# Guy, Angelina uses Aria, Elena uses Jenny. The companion keeps Jenny, matching
+# the Settings dropdown default. Qwen is opt-in only (see qwen_tts_available).
 
 FREE_ENGINE = "edge_tts_free"
 FREE_VOICE_MAP = {
     "marcus":   "en-US-GuyNeural",
-    "angelina": "en-US-JennyNeural",
-    "elena":    "en-US-AriaNeural",
-    # The companion is a natural female persona by default. Legacy callers that
-    # still say "companion" now resolve to Elena's Edge voice, never Christopher.
-    "companion": "en-US-AriaNeural",
+    "angelina": "en-US-AriaNeural",
+    "elena":    "en-US-JennyNeural",
+    # Settings' Companion row defaults to Jenny; keep server and dropdown aligned.
+    "companion": "en-US-JennyNeural",
 }
 FREE_DEFAULT_KEY = "companion"
 FREE_MAX_CHARS = int(os.getenv("TTS_FREE_MAX_CHARS", "1200"))
@@ -311,8 +402,8 @@ def free_tts_available() -> bool:
 
 
 def _free_cache_name(voice: str, text: str) -> str:
-    h = hashlib.sha256(f"{FREE_ENGINE}|{voice}|{text}".encode("utf-8")).hexdigest()
-    return f"{h}.mp3"
+    # Shared with Piper/R2 cache namespace so an R2 hit is engine-independent.
+    return _tts_cache_name(voice, text, "mp3")
 
 
 async def _edge_save(text: str, output_path: Path, voice: str):
@@ -341,18 +432,15 @@ def _edge_synth_to_bytes(text: str, voice: str) -> "bytes | None":
     return b"".join(parts) if parts else None
 
 
-def synthesize_free(text: str, profile: str = FREE_DEFAULT_KEY) -> dict:
+def synthesize_free(text: str, profile: str = FREE_DEFAULT_KEY, voice: str = "") -> dict:
     """Speak *text* with the free edge-tts engine in the chosen profile.
 
-    Returns a dict the frontend plays:
-      success -> {engine:'edge_tts_free', url, voice, profile, cached, characters}
-      failure -> {engine:'none', reason}
-
-    No cost gating: edge-tts is free. Audio is cached on local disk by a hash of
-    engine+voice+text, so repeated lines are never re-synthesised.
+    ``voice`` optionally pins the exact Edge voice (used when a user assigned a
+    specific free voice to a persona). Audio is cached locally AND mirrored to
+    R2 assets/tts so repeat lines cost nothing on a fresh Render instance.
     """
-    voice = free_voice_for_profile(profile)
     key = (profile or "").strip().lower() or FREE_DEFAULT_KEY
+    voice = str(voice or "").strip() or free_voice_for_profile(key)
     text = _clean_text(text)
     if not text:
         return {"enabled": False, "engine": "none", "reason": "empty text", "voice": voice}
@@ -362,10 +450,18 @@ def synthesize_free(text: str, profile: str = FREE_DEFAULT_KEY) -> dict:
     text = text[:FREE_MAX_CHARS]
     name = _free_cache_name(voice, text)
     local_path = TTS_FOLDER / name
+    r2_key = _r2_tts_key(name)
 
     if local_path.exists() and local_path.stat().st_size > 0:
+        _cache_to_r2(name, local_path, "audio/mpeg")
         return {"enabled": True, "engine": FREE_ENGINE, "url": _serve_url(name),
                 "voice": voice, "profile": key, "cached": True, "characters": 0}
+    try:
+        if r2_storage.available() and r2_storage.object_exists(r2_key):
+            return {"enabled": True, "engine": FREE_ENGINE, "url": _serve_url(name),
+                    "voice": voice, "profile": key, "cached": True, "characters": 0}
+    except Exception as exc:
+        print(f"[TTS] R2 cache lookup skipped for {name}: {exc}")
 
     audio = _edge_synth_to_bytes(text, voice)
     if not audio:
@@ -377,17 +473,16 @@ def synthesize_free(text: str, profile: str = FREE_DEFAULT_KEY) -> dict:
     except Exception as exc:
         print(f"[TTS] free cache write failed: {exc}")
         return {"enabled": False, "engine": "none", "reason": "cache write failed", "voice": voice}
+    _cache_to_r2(name, local_path, "audio/mpeg")
 
     return {"enabled": True, "engine": FREE_ENGINE, "url": _serve_url(name),
             "voice": voice, "profile": key, "cached": False, "characters": len(text)}
 
 
-# ── Local Piper personas (opt-in, per-persona) ─────────────────────────────
-# A persona whose saved selection is a supported local Piper voice is spoken by
-# the local Piper engine (core/piper_tts.py) instead of the paid Qwen path.
-# This NEVER calls Qwen: if Piper is unavailable or fails, it falls back to the
-# free edge-tts engine and reports which engine actually produced the audio.
-# Callers that have not selected Piper are unaffected — they never reach here.
+# ── Local Piper personas (free, per-persona) ───────────────────────────────
+# Piper is the primary free engine. If its model cannot load (missing on disk /
+# R2 / official source), the free edge-tts voice assigned to that persona takes
+# over. This path NEVER calls Qwen, even when a paid key is configured.
 
 def synthesize_persona_local(text: str, persona: str, voice_id: str) -> dict:
     """Speak *text* for *persona* using the selected local Piper *voice_id*.
@@ -395,8 +490,6 @@ def synthesize_persona_local(text: str, persona: str, voice_id: str) -> dict:
     Piper success -> {engine:'piper_local', ...}
     Piper failure -> free edge fallback {engine:'edge_tts_free', ...}, or
                      {engine:'none', reason} if edge is also unavailable.
-
-    Qwen is never invoked on this path, including when Piper fails.
     """
     from core import piper_tts
     key = (persona or "").strip().lower() or FREE_DEFAULT_KEY
@@ -406,8 +499,8 @@ def synthesize_persona_local(text: str, persona: str, voice_id: str) -> dict:
             return result
         reason = result.get("reason", "piper unavailable")
         print(f"[TTS] piper unavailable for {key} ({reason}); free fallback")
-    # Piper unavailable/failed — fall back to the FREE engine only.
-    fallback = synthesize_free(text, key)
+    # Piper unavailable/failed — fall back to this persona's FREE Edge voice.
+    fallback = synthesize_free(text, key, voice=free_voice_for_profile(key))
     if fallback.get("enabled"):
         fallback["fallback_from"] = "piper_local"
         return fallback

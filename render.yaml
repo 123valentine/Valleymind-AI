@@ -172,6 +172,18 @@ services:
       - key: R2_BUCKET
         value: valleymind-media
 
+      # ── Free TTS (Piper primary, edge-tts backup) ─────────────────────
+      # Models are fetched lazily to /tmp/piper from assets/piper-models in this
+      # bucket and then from pinned rhasspy/piper-voices v1.0.0 if absent.
+      - key: PIPER_MODEL_PREFIX
+        value: assets/piper-models
+      - key: PIPER_ALLOW_OFFICIAL_DOWNLOAD
+        value: "1"
+      # Paid Qwen is OFF unless this is explicitly flipped AND a user selects a
+      # legacy Qwen voice. Never enable it for the zero-bill free deployment.
+      - key: TTS_QWEN_OPT_IN
+        value: "0"
+
       # ── Email via Resend API (transactional: verification, password-reset, OTP;
       #    promotional: newsletters, product updates) ──────────────────────────
       - key: RESEND_API_KEY               # https://resend.com/api-keys

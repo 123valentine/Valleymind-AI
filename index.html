@@ -99,7 +99,7 @@
   .vm-switch input:focus-visible + .vm-switch-track { box-shadow: 0 0 0 2px rgba(0,212,255,0.45); }
 </style>
 <script src="/static/companion_presentation.js?v=1"></script>
-<script src="/static/settings.js?v=26"></script>
+<script src="/static/settings.js?v=27"></script>
 <script src="/static/vm_richrender.js?v=1"></script>
 <script src="/static/pref_setup_model.js?v=3"></script>
 <script src="/static/onboarding.js?v=3"></script>
@@ -9502,6 +9502,8 @@ window.toggleVoicePlayback = async function (btn) {
     }
     _stopMsgAudio();
     unlockPersonaAudio();
+    // A Settings preview must not keep talking over this Read Aloud click.
+    try { if (typeof window._vmStopVoicePreview === "function") window._vmStopVoicePreview(); } catch (e) {}
 
     var wrapper = btn && btn.closest ? btn.closest('.assistant-message') : null;
     var bubble = wrapper ? wrapper.querySelector('.bubble') : null;
@@ -13006,21 +13008,33 @@ function unlockPersonaAudio() {
 // Play a persona's reply in their fixed, server-generated voice (identical
 // on every device). Plays piper_local/edge_tts_free/qwen_tts; on failure shows
 // "voice not available" and falls back to a saved Edge voice. Never silences.
-function _vmDefaultCompanionVoiceId() { return "jenny"; } // Jenny else Aria; never override saved choice
+function _vmDefaultCompanionVoiceId() { return "jenny"; } // matches Settings dropdown
+var _VM_FREE_VOICE_IDS = {
+    joe_piper: 1, kristin_piper: 1, ljspeech_piper: 1,
+    guy: 1, aria: 1, jenny: 1, christopher: 1
+};
+var _VM_PERSONA_FREE_DEFAULT = {
+    marcus: "joe_piper", angelina: "kristin_piper",
+    elena: "ljspeech_piper", companion: "jenny"
+};
 function _vmSavedPersonaVoiceId(persona) {
+    var p = String(persona || (typeof currentPersona !== 'undefined' ? currentPersona : 'marcus') || 'marcus').toLowerCase();
     try {
-        var p = String(persona || (typeof currentPersona !== 'undefined' ? currentPersona : 'marcus') || 'marcus');
         var saved = JSON.parse(localStorage.getItem("vmPersonaVoices") || "{}") || {};
-        var vid = String(saved[p] || "");
-        if (!vid && p === "companion") vid = _vmDefaultCompanionVoiceId();
-        return vid;
-    } catch (e) { return (String(persona||"") === "companion") ? _vmDefaultCompanionVoiceId() : ""; }
+        // Use the same migration as Settings so a stale paid id never reaches TTS.
+        if (typeof window._vmNormalizePersonaVoices === "function") {
+            saved = window._vmNormalizePersonaVoices(saved) || {};
+        }
+        var vid = String(saved[p] || "").trim().toLowerCase();
+        if (_VM_FREE_VOICE_IDS[vid]) return vid;
+        return _VM_PERSONA_FREE_DEFAULT[p] || "joe_piper";
+    } catch (e) { return _VM_PERSONA_FREE_DEFAULT[p] || "joe_piper"; }
 }
 function _savedVoiceProfile(persona) {
     try {
         var voiceId = _vmSavedPersonaVoiceId(persona);
         if (!voiceId) return "";
-        var map = { guy: "marcus", aria: "elena", jenny: "angelina", christopher: "companion" };
+        var map = { guy: "marcus", aria: "angelina", jenny: "elena", christopher: "companion" };
         return map[voiceId] || "";
     } catch (e) { return ""; }
 }
@@ -13028,7 +13042,7 @@ function _vmTtsPayload(text, persona) {
     var p = String(persona || 'marcus');
     var vid = _vmSavedPersonaVoiceId(p);
     var body = { text: String(text || ""), persona: p }; // v55: full text; caller chunks server-side
-    if (vid) body.voice = vid; // all 6 incl kristin_piper/ljspeech_piper
+    if (vid) body.voice = vid; // exact picked id: 3 Piper + 4 Edge
     try { var prof = _savedVoiceProfile(p); if (prof) body.profile = prof; } catch (e) {}
     return body;
 }
@@ -13071,13 +13085,15 @@ function _vmPlayTtsAudio(url, hooks) {
     });
 }
 /* Map a voice id to the engine that /api/tts will use for it, for diagnostics.
-   Piper voice ids (joe_piper / kristin_piper / ljspeech_piper) route to the
-   local Piper engine; everything else routes to Qwen/edge/browser. */
+   Piper ids route to local Piper; Guy/Aria/Jenny/Christopher to free edge-tts.
+   No browser diagnostic ever claims Qwen now — it is opt-in only. */
 var _vmPIPER_VOICE_IDS = { joe_piper: 1, kristin_piper: 1, ljspeech_piper: 1 };
+var _vmEDGE_VOICE_IDS = { guy: 1, aria: 1, jenny: 1, christopher: 1 };
 function _vmTtsEngineName(voiceId) {
     var v = String(voiceId || "").toLowerCase();
     if (_vmPIPER_VOICE_IDS[v]) return "piper_local";
-    return "qwen_tts";
+    if (_vmEDGE_VOICE_IDS[v]) return "edge_tts_free";
+    return "browser";
 }
 
 /* v55: read 100% of the message through the server engine. Qwen/edge/Piper each
@@ -13108,7 +13124,8 @@ function _vmSpeakServerChunks(text, persona, hooks, opts) {
             resolve(!!ok);
         }
         if (!chunks.length) { done(false, "empty"); return; }
-        _vmTtsLog("start " + (opts.mode || "server") + " engine=" + _vmTtsEngineName(body && body.voice ? body.voice : "") + " persona=" + String(persona || "") + " " + chunks.length + " chunks (" + String(text || "").length + " chars)");
+        var firstVoice = _vmSavedPersonaVoiceId(persona);
+        _vmTtsLog("start " + (opts.mode || "server") + " engine=" + _vmTtsEngineName(firstVoice) + " persona=" + String(persona || "") + " voice=" + firstVoice + " " + chunks.length + " chunks (" + String(text || "").length + " chars)");
         function playChunk(i) {
             if (myToken !== _vmServerTtsToken) { done(started, "user stop"); return; }
             if (i >= chunks.length) { done(started, "complete"); return; }
@@ -13200,7 +13217,7 @@ function _vmSpeakServerChunks(text, persona, hooks, opts) {
 async function _vmEdgeFallbackPlay(text, persona, hooks) {
     try {
         var p = String(persona || 'marcus');
-        var emap = { marcus: 'guy', angelina: 'jenny', elena: 'aria', companion: 'jenny' };
+        var emap = { marcus: 'guy', angelina: 'aria', elena: 'jenny', companion: 'jenny' };
         var vid = _vmSavedPersonaVoiceId(p);
         var edgeVid = (vid && /^(guy|aria|jenny|christopher)$/.test(vid)) ? vid : (emap[p] || (p === 'companion' ? _vmDefaultCompanionVoiceId() : 'jenny'));
         var res = await apiFetch("/api/tts", { method: "POST", credentials: "include", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ text: String(text||""), persona: p, voice: edgeVid }) });
@@ -13213,6 +13230,8 @@ async function _vmEdgeFallbackPlay(text, persona, hooks) {
 async function speakPersona(text, persona) {
     if (!text) return;
     unlockPersonaAudio();
+    // Read Aloud immediately takes over from any Settings preview.
+    try { if (typeof window._vmStopVoicePreview === "function") window._vmStopVoicePreview(); } catch (e) {}
     try { if (window.speechSynthesis) try { window.speechSynthesis.cancel(); } catch (e) {} } catch (e) {}
     var p = String(persona || (typeof currentPersona !== 'undefined' ? currentPersona : 'marcus') || 'marcus');
     try {

@@ -26,6 +26,9 @@ gradio_client
 boto3
 psutil
 edge-tts
+# Free local TTS. 1.9.2 ships a Linux manylinux wheel (cp39-abi3), so Render's
+# Python 3.11 free instance installs it without a compiler.
+piper-tts==1.9.2
 # Document extraction (optional at runtime if unavailable, but declared for deployment)
 pypdf
 python-docx

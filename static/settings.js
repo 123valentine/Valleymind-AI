@@ -1077,17 +1077,14 @@ var VM_COMPANION_PERMS = [
 
 // ΓöÇΓöÇ Persona voice catalogue ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 // The four speaking personas of the Round Table / companion. Each keeps its own
-// independently selectable voice. The local downloaded Piper engine is the
-// permanent #1 TTS priority, so the three downloaded local voices (Joe = male,
-// Kristin = female #1, LJSpeech = female #2) are now the DEFAULT voices for
-// Marcus / Angelina / Elena. Every voice below is playable through /api/tts;
-// Piper ids route to the local offline engine, everything else routes to the
-// existing default engine (never silently to Qwen/Edge when a local voice is
-// selected).
+// independently selectable voice. v58a defaults: Marcus=Joe (Piper),
+// Angelina=Kristin (Piper), Elena=LJSpeech (Piper), Companion=Jenny (Edge).
+// All seven choices are FREE and playable through /api/tts with the EXACT id the
+// user picked. Piper ids synthesise locally (R2/official model fetched on Render);
+// Edge ids use edge-tts. Neither path ever calls a paid provider.
 //
 // `id` is what gets stored; `label` is what the user reads; `server` is the
-// existing online reference voice id (used only for the reference preview);
-// `piper` is the local model id (routes to the local Piper engine).
+// full Edge voice name; `piper` is the local model basename.
 var VM_PERSONA_VOICES = {
   personas: [
     { key: "marcus", label: "Marcus", defaultVoice: "joe_piper" },
@@ -1154,9 +1151,16 @@ function _vmDefaultCompanionPersonaVoice() {
   return "jenny";
 }
 
-// Voice ids that route to the local downloaded Piper engine. Anything else
-// (Edge/Guy/Aria/Jenny/Christopher or legacy Qwen ids like Elias/Ethan/
-// Katerina/Chelsie) is stale for the local-first engine.
+// Every id in the catalog is valid — 3 local Piper + 4 free Edge voices.
+function _vmValidVoiceIds() {
+  var ids = {};
+  for (var i = 0; i < VM_PERSONA_VOICES.voices.length; i++) {
+    ids[VM_PERSONA_VOICES.voices[i].id] = true;
+  }
+  return ids;
+}
+
+// Kept for callers that only care about local Piper models (orb styling).
 function _vmLocalVoiceIds() {
   var ids = {};
   for (var i = 0; i < VM_PERSONA_VOICES.voices.length; i++) {
@@ -1174,20 +1178,22 @@ function _vmDefaultVoiceFor(personaKey) {
   return "";
 }
 
-// v57 stale-voice migration: if a saved voice preference holds a stale or
-// invalid non-local id (old Edge/Qwen id or a missing id), migrate it back to
-// that persona's default local voice. Never overwrites a valid user-chosen
-// local voice id. Persists the cleaned map back to localStorage.
+// v58a migration: preserve ANY valid free choice (Piper or Edge) for every
+// persona. Only genuinely stale paid ids (Elias/Ethan/Katerina/Chelsie) and
+// unknown strings are reset, to that persona's free default. Companion's
+// default is Jenny, exactly as shown in the dropdown.
 function _vmMigratePersonaVoices(map) {
-  var local = _vmLocalVoiceIds();
+  var valid = _vmValidVoiceIds();
   var changed = false;
   for (var i = 0; i < VM_PERSONA_VOICES.personas.length; i++) {
     var per = VM_PERSONA_VOICES.personas[i];
-    var cur = String(map[per.key] || "");
-    if (cur && !local[cur]) {
-      map[per.key] = _vmDefaultVoiceFor(per.key);
-      changed = true;
+    var cur = String(map[per.key] || "").trim().toLowerCase();
+    if (cur && valid[cur]) {
+      if (map[per.key] !== cur) { map[per.key] = cur; changed = true; }
+      continue;
     }
+    var def = _vmDefaultVoiceFor(per.key) || cur;
+    if (map[per.key] !== def) { map[per.key] = def; changed = true; }
   }
   if (changed) _writePersonaVoices(map);
   return changed;
@@ -1290,6 +1296,7 @@ function _vmVoiceCatalogueEntry(v) {
           '<div style="margin:0 0 6px;">' + _SH.badge(engineLabel, isPiper ? "#00d4ff" : "#64748b") + '</div>' +
           '<p style="color:#94a3b8;font-size:12px;margin:0 0 4px;">' + detail + '</p>' +
           '<p style="color:#64748b;font-size:11px;margin:0;">' + whoTxt + '</p>' +
+          '<p id="vmPvStatus-' + v.id + '" style="color:#64748b;font-size:11px;margin:6px 0 0;"></p>' +
         '</div>' +
         _SH.btn("Preview", "vmVoicePreview('" + v.id + "')") +
       '</div>');
@@ -1513,9 +1520,9 @@ function vmCompanionSetVoiceKey(v) {
 }
 
 // ΓöÇΓöÇ Per-persona voice selection ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
-// One row per persona, each independently selectable. This is purely additive:
-// the existing shared "Voice" select above still works and the server default
-// (Qwen) is untouched. The two local Piper voices are opt-in previews.
+// One row per persona, each independently selectable. All 3 Piper + 4 Edge
+// voices can be assigned to any persona and are persisted locally + to cloud
+// persona_voices. Read Aloud uses the picked id immediately. No paid provider.
 function vmPersonaVoicesCard() {
   var saved = _vmNormalizePersonaVoices(_readPersonaVoices());
 
@@ -1567,7 +1574,7 @@ function vmPersonaVoicesCard() {
       '<div style="display:flex;gap:8px;align-items:center;">' +
         _SH.select(_personaVoiceOptions(), "vmPersonaVoice-" + per.key, sel,
           "vmPersonaSetVoice('" + per.key + "', this.value)") +
-        _SH.btn("Preview", "vmPersonaPreviewVoice('" + per.key + "')") +
+        _SH.btn("Preview", "vmPersonaPreviewVoice('" + per.key + "', document.getElementById('vmPersonaVoice-" + per.key + "').value)") +
       '</div>',
       isCompanion ? "Companion keeps its own voice independently." : "Main chat persona keeps its own voice independently.");
   }).join("");
@@ -1647,13 +1654,26 @@ function vmAssignVoiceDestination(destination) {
   });
 }
 
-// Preview the selected voice through the EXISTING /api/tts route. The server
-// reads the saved per-persona selection: a Piper voice is synthesised by the
-// local Piper engine, a reference voice by the existing default engine. Either
-// way the returned url is played and the ACTUAL engine is reported (never
-// mislabelled).
+// Preview the EXACT picked voice through /api/tts. The server allowlist-validates
+// the id and runs the same free-first chain as Read Aloud. The returned url is
+// played and the ACTUAL engine is reported (never mislabelled).
 var VM_PERSONA_PREVIEW_TEXT = "Hey, it's good to see you again. This is a quick preview of how I sound.";
 var _personaPreviewPlayer = null;
+
+// A preview must never overlap Read Aloud (or a previous preview). Cancel the
+// server chunk queue, the persona <audio>, and device speech before playing.
+function _vmStopActiveSpeech() {
+  try { window._vmServerTtsToken = (window._vmServerTtsToken || 0) + 1; } catch (e) {}
+  try { if (typeof window._vmActiveServerTtsCancel === "function") window._vmActiveServerTtsCancel(); } catch (e) {}
+  try { var el = document.getElementById("personaPlayer"); if (el) { el.pause(); el.currentTime = 0; } } catch (e) {}
+  try { if (window.speechSynthesis) window.speechSynthesis.cancel(); } catch (e) {}
+  try { if (_personaPreviewPlayer) { _personaPreviewPlayer.pause(); _personaPreviewPlayer.currentTime = 0; } } catch (e) {}
+  try { if (typeof window._vmStopVoicePreview === "function") window._vmStopVoicePreview(); } catch (e) {}
+}
+// Called from index.html before Read Aloud starts.
+window._vmStopVoicePreview = function () {
+  try { if (_personaPreviewPlayer) { _personaPreviewPlayer.pause(); _personaPreviewPlayer.currentTime = 0; } } catch (e) {}
+};
 
 function _personaEngineLabel(engine) {
   if (engine === "piper_local") return "local Piper";
@@ -1698,16 +1718,18 @@ function _vmPreviewSaveHtml(voiceId, prefix) {
     '</div>';
 }
 
-function vmPersonaPreviewVoice(personaKey) {
+function vmPersonaPreviewVoice(personaKey, explicitVoiceId) {
   try {
     var saved = _vmNormalizePersonaVoices(_readPersonaVoices());
-    // Preview the clicked/selected voice (falls back to saved/default).
-    var voiceId = (typeof vmSelectedVoice !== "undefined" && vmSelectedVoice) ? vmSelectedVoice : (saved[personaKey] || (VM_PERSONA_VOICES.personas.filter(function (p) { return p.key === personaKey; })[0] || {}).defaultVoice);
+    // Preview the EXACT picked voice: row dropdown first, chip second, saved fallback last.
+    var voiceId = String(explicitVoiceId || "").trim().toLowerCase() ||
+      ((typeof vmSelectedVoice !== "undefined" && vmSelectedVoice) ? vmSelectedVoice :
+        (saved[personaKey] || (VM_PERSONA_VOICES.personas.filter(function (p) { return p.key === personaKey; })[0] || {}).defaultVoice));
     var entry = _personaVoiceById(voiceId);
     if (!entry) return;
     var st = document.getElementById("vmPersonaVoiceStatus");
     if (st) st.textContent = "Preparing preview\u2026";
-    try { if (_personaPreviewPlayer) { _personaPreviewPlayer.pause(); _personaPreviewPlayer.currentTime = 0; } } catch (e) {}
+    _vmStopActiveSpeech();
     try { if (_vmVoiceOrb) _vmVoiceOrb.setState("loading"); } catch (e) {}
     var label = (entry && entry.label) ? entry.label : voiceId;
     // Send the explicit clicked voice id so the preview plays that voice.
@@ -1748,6 +1770,7 @@ function vmVoicePreview(voiceId) {
     if (!entry) return;
     var st = document.getElementById("vmPvStatus-" + voiceId);
     if (st) st.textContent = "Loading\u2026";
+    _vmStopActiveSpeech();
     try { if (window.vmVrmCompanion && window.vmVrmCompanion.setExpression) window.vmVrmCompanion.setExpression("happy", 0.5); } catch (e) {}
     try { if (_vmVoiceOrb) _vmVoiceOrb.setState("loading"); } catch (e) {}
     var label = (entry && entry.label) ? entry.label : voiceId;
