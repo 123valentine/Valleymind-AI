@@ -874,6 +874,22 @@ def normalize_persona(value: str) -> str:
     return p if p in VALID_PERSONAS else "marcus"
 
 
+_VOICE_GENDER = {
+    "joe_piper": "male", "guy": "male", "christopher": "male",
+    "kristin_piper": "female", "ljspeech_piper": "female", "aria": "female", "jenny": "female",
+}
+_PERSONA_ALLOWED_GENDER = {
+    "marcus": "male", "elena": "female", "angelina": "female", "companion": "female",
+}
+_PERSONA_DEFAULT_FREE_VOICE = {
+    "marcus": "joe_piper", "elena": "ljspeech_piper", "angelina": "kristin_piper", "companion": "jenny",
+}
+
+def _voice_allowed_for_persona(persona: str, voice_id: str) -> bool:
+    vid = str(voice_id or "").strip().lower()
+    expected = _PERSONA_ALLOWED_GENDER.get(str(persona or "").strip().lower())
+    return bool(vid) and expected is not None and _VOICE_GENDER.get(vid) == expected
+
 def _persona_voice_selection(user_id: str, persona: str) -> str:
     """Saved FREE voice id for *persona*: Piper or Edge, else "".
 
@@ -882,6 +898,7 @@ def _persona_voice_selection(user_id: str, persona: str) -> str:
     trusts a client-supplied path/URL/model name and never wipes a valid Edge
     assignment just because it isn't Piper. Legacy paid ids normalize to "" and
     the free persona default is used instead (Qwen is opt-in only).
+    Wrong-gender assignments are ignored and reset to the persona default.
     """
     try:
         section = _get_section_settings(user_id, "cloud")
@@ -893,7 +910,11 @@ def _persona_voice_selection(user_id: str, persona: str) -> str:
         print(f"[TTS] could not read persona_voices: {exc}")
         return ""
     from core.tts import normalize_voice_id
-    return normalize_voice_id(voice_id)
+    vid = normalize_voice_id(voice_id)
+    if vid and not _voice_allowed_for_persona(persona, vid):
+        print(f"[TTS] ignoring wrong-gender voice persona={persona} voice={vid}")
+        return ""
+    return vid
 
 
 def load_persona_brain(user_id: str, persona: str = "marcus"):

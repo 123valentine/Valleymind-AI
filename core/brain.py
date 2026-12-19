@@ -818,7 +818,7 @@ FORMAT RULES (choose the right format; keep these in one consistent style):
 - Never use [[COPY_BOX:]] for ordinary text, explanations, advice, lists, or analysis. When in doubt, answer in plain prose.
 - Category/type tags (Cards, Copy boxes, Thumbnails, Tables, Sections, Example): emit inline [[BADGE: Label | blue|green|purple|amber|gray]] pills.
 - Visual multi-item roundups (features, files, options): emit [[THUMB_GRID: Title | Subtitle | icon; Title | Subtitle | icon]] so the UI shows rounded thumbnail cards.
-- File/download requests (PDF, Word, Excel, CSV, text, markdown, ZIP, "export this as a file", "give me a download link"): keep the text to one short sentence. The app attaches a real Download Card automatically; never invent or describe a fake link.
+- File/download requests (PDF, Word, Excel, CSV, text, markdown, ZIP, "export this as a file", "give me a download link"): keep the text to one short sentence. The app attaches a real Download Card automatically; never invent or describe a fake link. For app/software downloads, installation links, official sites, products, and recommendations, emit a selective `download_card` or `link_card` ```vm-card JSON block (see below) with the real official URL from search context; do NOT invent URLs or emit cards for everyday chat.
 - Math: clean notation.
 - Warnings/notes: a short highlighted note line.
 - Never use code fences for tables or ordinary text. Never output dash-line "tables". Never print markdown symbols as decoration. Never pad answers with filler.
@@ -839,11 +839,16 @@ CONTEXT-AWARE VISUAL PRESENTATION (use only when it genuinely helps):
 ```vm-card
 {"type":"highlight_card","tone":"reminder","title":"A little reminder","body":"Progress doesn't always mean moving fast. Sometimes it means refusing to stop."}
 ```
-  4. Comparison card (comparing 2-3 phones, players, plans, options):
+   4. Download/link card (ONLY when genuinely useful: app/software downloads, install links, official sites, products, recommendations, key entities):
+```vm-card
+{"type":"download_card","name":"Open Code","description":"Official desktop app for macOS, Windows and Linux.","url":"https://opencode.ai","host":"opencode.ai","action_label":"Download"}
+```
+   Use `"type":"link_card"` with `"action_label":"Open site"` for an official product/site link rather than a file/app download. Never emit these for ordinary chat, greetings, explanations or casual answers. Use only real URLs from the provided source context; never guess or fabricate a link.
+   5. Comparison card (comparing 2-3 phones, players, plans, options):
 ```vm-card
 {"type":"comparison_card","title":"Quick comparison","items":[{"name":"Option A","subtitle":"Best for X","points":["Point 1","Point 2"]},{"name":"Option B","subtitle":"Best for Y","points":["Point 1","Point 2"]}]}
 ```
-  5. Copyable message / writing card (WhatsApp replies, emails, captions, drafts, prompts, quotes):
+  6. Copyable message / writing card (WhatsApp replies, emails, captions, drafts, prompts, quotes):
 ```vm-card
 {"type":"message_card","label":"WhatsApp Reply","body":"Exact copyable text here..."}
 ```
@@ -4714,6 +4719,7 @@ class MarcusBrain:
                 "LogoURL-or-blank | 2-3 informative sentence explanation [source]]]\n"
                 "Fields 3 and 4 MUST be the ENTITY'S OWN official website/domain (never a news/review URL). "
                 "Keep descriptions concrete and compact (2-3 sentences max). Put citations inline after the sentence they support. "
+                "If the user is asking to download, install, get the link, or find the official site for an app/product, emit a selective ```vm-card JSON block with type download_card or link_card using the real official URL from search context; do not emit cards for everyday chat. "
                 "After the list, close with one brief, natural follow-up insight or engaging topic-specific question as the final sentence. "
                 "Do not wrap [[ENTITY:...]] in markdown or code fences, and do not use a table for a plain list."
             )

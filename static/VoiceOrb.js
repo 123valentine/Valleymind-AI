@@ -18,6 +18,23 @@ export const VOICE_PRESETS = {
   fresh:  { colors: [[0.35, 1.00, 0.15], [0.00, 0.95, 0.85], [0.15, 0.45, 1.00]], speed: 1.00, swirl: 1.1, gain: 1.0 },
 };
 
+// Per-voice metallic palettes (v59). Male voices: cyan/blue/steel; female
+// voices: magenta/violet/rose/teal - glossy iridescent liquid metal.
+export const VOICE_ORB_PALETTES = {
+  joe_piper:      { colors: [[0.06, 0.86, 1.00], [0.18, 0.42, 1.00], [0.78, 0.90, 1.00]], speed: 0.72, swirl: 0.90, gain: 1.05, idle: 0.11 },
+  guy:            { colors: [[0.00, 0.95, 0.88], [0.00, 0.72, 1.00], [0.62, 0.96, 1.00]], speed: 0.82, swirl: 1.00, gain: 1.00, idle: 0.11 },
+  christopher:    { colors: [[0.16, 0.30, 1.00], [0.30, 0.14, 0.92], [0.62, 0.72, 0.98]], speed: 0.68, swirl: 0.85, gain: 1.00, idle: 0.10 },
+  kristin_piper:  { colors: [[1.00, 0.18, 0.62], [0.72, 0.22, 1.00], [0.35, 0.88, 1.00]], speed: 0.88, swirl: 1.10, gain: 1.05, idle: 0.11 },
+  ljspeech_piper: { colors: [[0.52, 0.22, 1.00], [0.00, 0.86, 0.72], [0.84, 0.74, 1.00]], speed: 0.80, swirl: 1.05, gain: 1.02, idle: 0.11 },
+  aria:           { colors: [[1.00, 0.42, 0.42], [1.00, 0.20, 0.62], [0.78, 0.36, 1.00]], speed: 0.92, swirl: 1.12, gain: 1.02, idle: 0.11 },
+  jenny:          { colors: [[0.92, 0.34, 0.96], [1.00, 0.62, 0.72], [0.78, 0.62, 1.00]], speed: 0.95, swirl: 1.15, gain: 1.00, idle: 0.11 },
+};
+
+export function paletteForVoice(voiceId) {
+  const id = String(voiceId || '').trim().toLowerCase();
+  return VOICE_ORB_PALETTES[id] || VOICE_PRESETS.deep;
+}
+
 const VERT = `
 attribute vec2 aPos;
 varying vec2 vUv;
@@ -186,10 +203,18 @@ export class VoiceOrb {
 
   // ---------- public API ----------
   setPreset(nameOrObj) {
-    const p = typeof nameOrObj === 'string' ? VOICE_PRESETS[nameOrObj] : nameOrObj;
-    if (!p) return;
+    const p = typeof nameOrObj === 'string'
+      ? (VOICE_ORB_PALETTES[nameOrObj] || VOICE_PRESETS[nameOrObj])
+      : nameOrObj;
+    if (!p) return false;
     this.preset = p;
     if (this.reduceMotion) this._draw();
+    return true;
+  }
+
+  // v59: apply the per-voice metallic palette by voice id (joe_piper, guy, ...).
+  setVoice(voiceId) {
+    return this.setPreset(paletteForVoice(voiceId));
   }
 
   setState(state) {
@@ -341,6 +366,7 @@ export class VoiceOrb {
     d.style.cssText = 'width:100%;height:100%;border-radius:50%;background:radial-gradient(circle at 35% 35%,#00e5ff,#2a1bff 45%,#05050a 75%);box-shadow:0 0 40px #4a3cff88;';
     this.container.appendChild(d);
     this.setPreset = this.setState = this.setLevel = this.connectAudio = this.disconnectAudio = () => false;
+    this.setVoice = (id) => this.setPreset(paletteForVoice(id));
     this.destroy = () => d.remove();
   }
 }

@@ -1107,6 +1107,33 @@ var _vmVoiceOrb = null;
 var _vmVoiceOrbContainer = null;
 var _vmVoiceOrbCurrentVoiceId = null;
 
+function _vmVoiceGender(voiceId) {
+  var v = _personaVoiceById(voiceId);
+  var g = String((v && v.gender) || "").toLowerCase();
+  if (g === "male" || g === "female") return g;
+  var id = String(voiceId || "").toLowerCase();
+  if (id === "guy" || id === "christopher" || id === "joe_piper") return "male";
+  return "female";
+}
+
+function _vmPersonaGender(personaKey) {
+  var k = String(personaKey || "").toLowerCase();
+  return k === "marcus" ? "male" : "female";
+}
+
+function _vmAllowedVoicesForPersona(personaKey) {
+  var gender = _vmPersonaGender(personaKey);
+  return VM_PERSONA_VOICES.voices.filter(function (v) {
+    return _vmVoiceGender(v.id) === gender;
+  });
+}
+
+function _vmVoiceAllowedForPersona(personaKey, voiceId) {
+  var v = _personaVoiceById(String(voiceId || "").trim().toLowerCase());
+  if (!v) return false;
+  return _vmVoiceGender(v.id) === _vmPersonaGender(personaKey);
+}
+
 function _vmGetVoicePreset(voiceId) {
   var v = _personaVoiceById(voiceId);
   if (v && v.preset) return v.preset;
@@ -1119,9 +1146,32 @@ function _vmGetVoicePreset(voiceId) {
   return "deep";
 }
 
-function _personaVoiceOptions() {
-  return VM_PERSONA_VOICES.voices.map(function (v) {
-    return { value: v.id, label: v.label };
+function _vmApplyOrbVoice(voiceId, opts) {
+  try {
+    _vmInitVoiceOrb();
+    if (!_vmVoiceOrb) return;
+    var id = String(voiceId || "");
+    if (opts && opts.selectedPulse) {
+      if (_vmVoiceOrb.setVoice) _vmVoiceOrb.setVoice(id);
+      else if (_vmVoiceOrb.setPreset) _vmVoiceOrb.setPreset(_vmGetVoicePreset(id));
+      if (_vmVoiceOrb.setState) _vmVoiceOrb.setState("selected");
+      setTimeout(function () {
+        try { if (_vmVoiceOrb && _vmVoiceOrb.setState) _vmVoiceOrb.setState("idle"); } catch (e) {}
+      }, 800);
+      return;
+    }
+    var state = (opts && opts.state) || "idle";
+    if (_vmVoiceOrb.setVoice) _vmVoiceOrb.setVoice(id);
+    else if (_vmVoiceOrb.setPreset) _vmVoiceOrb.setPreset(_vmGetVoicePreset(id));
+    if (_vmVoiceOrb.setState) _vmVoiceOrb.setState(state);
+  } catch (e) {}
+}
+
+function _personaVoiceOptions(personaKey) {
+  var list = personaKey ? _vmAllowedVoicesForPersona(personaKey) : VM_PERSONA_VOICES.voices;
+  return list.map(function (v) {
+    var gender = _vmVoiceGender(v.id) === "male" ? "Male" : "Female";
+    return { value: v.id, label: v.label + " (" + gender + ")" };
   });
 }
 
@@ -1178,21 +1228,21 @@ function _vmDefaultVoiceFor(personaKey) {
   return "";
 }
 
-// v58a migration: preserve ANY valid free choice (Piper or Edge) for every
-// persona. Only genuinely stale paid ids (Elias/Ethan/Katerina/Chelsie) and
-// unknown strings are reset, to that persona's free default. Companion's
-// default is Jenny, exactly as shown in the dropdown.
+// v59 migration: preserve only valid, gender-matching free choices.
+// Wrong-gender saved voices (e.g. aria on marcus) reset to that persona's
+// default. Unknown/paid/stale ids also reset. Never overwrites a valid
+// same-gender pick.
 function _vmMigratePersonaVoices(map) {
   var valid = _vmValidVoiceIds();
   var changed = false;
   for (var i = 0; i < VM_PERSONA_VOICES.personas.length; i++) {
     var per = VM_PERSONA_VOICES.personas[i];
     var cur = String(map[per.key] || "").trim().toLowerCase();
-    if (cur && valid[cur]) {
+    var def = _vmDefaultVoiceFor(per.key) || "";
+    if (cur && valid[cur] && _vmVoiceAllowedForPersona(per.key, cur)) {
       if (map[per.key] !== cur) { map[per.key] = cur; changed = true; }
       continue;
     }
-    var def = _vmDefaultVoiceFor(per.key) || cur;
     if (map[per.key] !== def) { map[per.key] = def; changed = true; }
   }
   if (changed) _writePersonaVoices(map);
@@ -1250,6 +1300,25 @@ function _vmHydratePersonaVoices(opts) {
   return _vmPersonaVoicesHydrating;
 }
 
+function _vmCurrentOrbVoiceId() {
+  try {
+    var saved = _vmNormalizePersonaVoices(_readPersonaVoices());
+    // Prefer the persona the user is interacting with; fall back to Marcus.
+    var focus = (typeof vmSelectedVoice === "string" && vmSelectedVoice) ? vmSelectedVoice : "";
+    if (focus && _personaVoiceById(focus)) return focus;
+    return saved.marcus || _vmDefaultVoiceFor("marcus") || "joe_piper";
+  } catch (e) { return "joe_piper"; }
+}
+
+function _vmSetOrbIdleForPersona(personaKey) {
+  try {
+    var saved = _vmNormalizePersonaVoices(_readPersonaVoices());
+    var key = String(personaKey || "marcus");
+    var vid = saved[key] || _vmDefaultVoiceFor(key) || "joe_piper";
+    _vmApplyOrbVoice(vid, { state: "idle" });
+  } catch (e) {}
+}
+
 function _vmInitVoiceOrb() {
   try {
     var c = document.getElementById("vmVoiceOrb");
@@ -1260,10 +1329,9 @@ function _vmInitVoiceOrb() {
     }
     _vmVoiceOrbContainer = c;
     if (typeof window.VoiceOrb === "undefined") {
-      // Try to load module
       var s = document.createElement("script");
       s.type = "module";
-      s.textContent = "import('/static/VoiceOrb.js').then(m=>{window.VoiceOrb=m.VoiceOrb;window.VOICE_PRESETS=m.VOICE_PRESETS; if(window._vmInitVoiceOrbRetry) window._vmInitVoiceOrbRetry();}).catch(()=>{});";
+      s.textContent = "import('/static/VoiceOrb.js?v=59').then(m=>{window.VoiceOrb=m.VoiceOrb;window.VOICE_PRESETS=m.VOICE_PRESETS;window.VOICE_ORB_PALETTES=m.VOICE_ORB_PALETTES;window.paletteForVoice=m.paletteForVoice; if(window._vmInitVoiceOrbRetry) window._vmInitVoiceOrbRetry();}).catch(()=>{});";
       document.head.appendChild(s);
       window._vmInitVoiceOrbRetry = function () {
         _vmInitVoiceOrb();
@@ -1271,7 +1339,9 @@ function _vmInitVoiceOrb() {
       };
       return;
     }
-    _vmVoiceOrb = new window.VoiceOrb(c, { preset: "deep", ariaLabel: "Voice animation" });
+    var initialVoice = _vmCurrentOrbVoiceId();
+    _vmVoiceOrb = new window.VoiceOrb(c, { preset: initialVoice, ariaLabel: "Voice animation" });
+    if (_vmVoiceOrb.setVoice) _vmVoiceOrb.setVoice(initialVoice, { immediate: true });
     _vmVoiceOrb.setState("idle");
   } catch (e) {
     console.warn("[VoiceOrb] init failed", e);
@@ -1281,24 +1351,30 @@ function _vmInitVoiceOrb() {
 // Build one catalogue entry for a voice definition from VM_PERSONA_VOICES.
 function _vmVoiceCatalogueEntry(v) {
     var isPiper = !!v.piper;
-    var engineLabel = isPiper ? "Local Piper model" : "Free Edge voice";
+    var engineLabel = isPiper ? "Free Piper voice" : "Free Edge voice";
     var detail = isPiper
-      ? ('On-device model \u00b7 ' + v.piper + ' \u00b7 no cloud, no per-character cost')
-      : ('Online reference voice \u00b7 ' + v.server + ' \u00b7 free');
+      ? ('Free Piper voice · server / R2 · ' + v.piper)
+      : ('Online reference voice · ' + v.server + ' · free');
+    var gender = _vmVoiceGender(v.id) === "male" ? "Male" : "Female";
     var who = [];
     VM_PERSONA_VOICES.personas.forEach(function (per) {
       if (per.defaultVoice === v.id) who.push(per.label);
     });
-    var whoTxt = who.length ? ("Default for " + who.join(", ")) : "Opt-in alternative";
+    var whoTxt = who.length ? ("Default for " + who.join(", ")) : "Available option";
     return _SH.card(v.label,
-      '<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">' +
-        '<div style="flex:1;">' +
-          '<div style="margin:0 0 6px;">' + _SH.badge(engineLabel, isPiper ? "#00d4ff" : "#64748b") + '</div>' +
-          '<p style="color:#94a3b8;font-size:12px;margin:0 0 4px;">' + detail + '</p>' +
-          '<p style="color:#64748b;font-size:11px;margin:0;">' + whoTxt + '</p>' +
-          '<p id="vmPvStatus-' + v.id + '" style="color:#64748b;font-size:11px;margin:6px 0 0;"></p>' +
+      '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">' +
+        '<div style="flex:1;min-width:0;">' +
+          '<div style="margin:0 0 6px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
+            _SH.badge(engineLabel, isPiper ? "#00d4ff" : "#64748b") +
+            _SH.badge(gender, gender === "Male" ? "#60a5fa" : "#f472b6") +
+          '</div>' +
+          '<p style="color:#94a3b8;font-size:12px;margin:0 0 4px;line-height:1.45;">' + detail + '</p>' +
+          '<p style="color:#64748b;font-size:11px;margin:0;line-height:1.45;">' + whoTxt + '</p>' +
         '</div>' +
-        _SH.btn("Preview", "vmVoicePreview('" + v.id + "')") +
+        '<div style="display:flex;flex-direction:column;align-items:flex-start;gap:6px;flex:0 0 auto;">' +
+          _SH.btn("Preview", "vmVoicePreview('" + v.id + "')") +
+          '<p id="vmPvStatus-' + v.id + '" style="color:#94a3b8;font-size:11px;margin:0;line-height:1.35;max-width:220px;min-height:1.2em;white-space:normal;overflow-wrap:anywhere;"></p>' +
+        '</div>' +
       '</div>');
   }
 
@@ -1520,138 +1596,84 @@ function vmCompanionSetVoiceKey(v) {
 }
 
 // ΓöÇΓöÇ Per-persona voice selection ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
-// One row per persona, each independently selectable. All 3 Piper + 4 Edge
-// voices can be assigned to any persona and are persisted locally + to cloud
-// persona_voices. Read Aloud uses the picked id immediately. No paid provider.
+// One row per persona, each independently selectable. Strict gender lock:
+// Marcus = male voices only; Angelina/Elena/Companion = female voices only.
+// All 7 free voices remain available across the matching personas.
 function vmPersonaVoicesCard() {
   var saved = _vmNormalizePersonaVoices(_readPersonaVoices());
 
-  // Voice assignment buttons ΓÇö clickable chips with gender labels
-  var voiceButtons = VM_PERSONA_VOICES.voices.map(function (v) {
-    var genderIcon = v.gender === "male" ? "ΓÖé" : "ΓÖÇ";
-    var isMainSelected = VM_PERSONA_VOICES.personas
-      .filter(function (p) { return p.key !== "companion"; })
-      .some(function (p) { return saved[p.key] === v.id; });
-    var isCompanionSelected = saved.companion === v.id;
-    var selected = isMainSelected || isCompanionSelected;
-    return '<button onclick="vmAssignVoice(\'' + v.id + '\')" ' +
-      'style="display:inline-block;margin:4px 4px 4px 0;padding:8px 12px;' +
-      'border:1px solid ' + (selected ? "rgba(0,212,255,0.4)" : "rgba(255,255,255,0.1)") + ';' +
-      'background:' + (selected ? "rgba(0,212,255,0.15)" : "rgba(15,23,42,0.5)") + ';' +
-      'border-radius:8px;color:#e2e8f0;cursor:pointer;font-size:12px;font-family:\'Inter\',sans-serif;">' +
-      v.label + ' <span style="font-size:10px;opacity:0.7;">' + genderIcon + '</span>' +
-      '</button>';
+  var summary = VM_PERSONA_VOICES.personas.map(function (per) {
+    var vid = saved[per.key] || per.defaultVoice;
+    var entry = _personaVoiceById(vid);
+    var label = entry ? entry.label : vid;
+    var gender = entry ? (_vmVoiceGender(entry.id) === "male" ? "Male" : "Female") : "";
+    return '<div style="display:flex;justify-content:space-between;gap:10px;font-size:12px;color:#94a3b8;padding:4px 0;">' +
+      '<span>' + per.label + '</span>' +
+      '<span style="color:#e2e8f0;font-weight:600;">' + label + (gender ? ' <span style="color:#64748b;font-weight:500;">(' + gender + ')</span>' : '') + '</span>' +
+    '</div>';
   }).join("");
 
-  // Current assignments
-  var mainVoiceId = saved.marcus || saved.elena || saved.angelina || "guy";
-  var companionVoiceId = saved.companion || _vmDefaultCompanionPersonaVoice();
-  var mainEntry = _personaVoiceById(mainVoiceId);
-  var compEntry = _personaVoiceById(companionVoiceId);
-
-  var assignmentBox = '<div style="background:rgba(0,212,255,0.08);border:1px solid rgba(0,212,255,0.2);border-radius:12px;padding:16px;margin-bottom:16px;">' +
-    '<p style="color:#00d4ff;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;margin:0 0 12px;">Tap to use in chats or speak aloud</p>' +
-    '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;">' + voiceButtons + '</div>' +
-    '<div style="display:flex;gap:8px;margin-bottom:12px;">' +
-    '<button onclick="vmAssignVoiceDestination(\'main\')" style="flex:1;padding:10px;background:rgba(0,212,255,0.1);border:1px solid rgba(0,212,255,0.3);border-radius:8px;color:#00d4ff;cursor:pointer;font-size:12px;font-weight:600;">Use in Main Chat</button>' +
-    '<button onclick="vmAssignVoiceDestination(\'companion\')" style="flex:1;padding:10px;background:rgba(0,212,255,0.1);border:1px solid rgba(0,212,255,0.3);border-radius:8px;color:#00d4ff;cursor:pointer;font-size:12px;font-weight:600;">Use in Companion</button>' +
-    '</div>' +
-    '<div style="display:flex;flex-direction:column;gap:4px;">' +
-    '<div style="display:flex;justify-content:space-between;font-size:12px;color:#94a3b8;">' +
-    '<span>Main Chat voice:</span> <span style="color:#e2e8f0;font-weight:600;">' + (mainEntry ? mainEntry.label : mainVoiceId) + '</span>' +
-    '</div>' +
-    '<div style="display:flex;justify-content:space-between;font-size:12px;color:#94a3b8;">' +
-    '<span>Companion voice:</span> <span style="color:#e2e8f0;font-weight:600;">' + (compEntry ? compEntry.label : companionVoiceId) + '</span>' +
-    '</div>' +
-    '</div>' +
-  '</div>';
-
-  // Per-persona rows (fine-grained control)
   var rows = VM_PERSONA_VOICES.personas.map(function (per) {
     var sel = saved[per.key] || per.defaultVoice;
-    var isCompanion = per.key === "companion";
-    return _SH.row(per.label + (isCompanion ? " (Companion)" : " (Main Chat)"),
-      '<div style="display:flex;gap:8px;align-items:center;">' +
-        _SH.select(_personaVoiceOptions(), "vmPersonaVoice-" + per.key, sel,
+    var gender = _vmPersonaGender(per.key);
+    var note = gender === "male"
+      ? "Male voices only. Marcus can use Joe, Guy, or Christopher."
+      : "Female voices only. Choose any free female voice for this persona.";
+    return _SH.row(per.label,
+      '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">' +
+        _SH.select(_personaVoiceOptions(per.key), "vmPersonaVoice-" + per.key, sel,
           "vmPersonaSetVoice('" + per.key + "', this.value)") +
         _SH.btn("Preview", "vmPersonaPreviewVoice('" + per.key + "', document.getElementById('vmPersonaVoice-" + per.key + "').value)") +
       '</div>',
-      isCompanion ? "Companion keeps its own voice independently." : "Main chat persona keeps its own voice independently.");
+      note);
   }).join("");
 
   return _SH.card("Persona voices",
-    '<p style="color:#94a3b8;font-size:12px;margin:0 0 12px;line-height:1.5;">Give each speaker its own voice. Preview any voice, assign it to Main Chat or Companion. Selections persist independently and never leak between destinations.</p>' +
-    assignmentBox +
+    '<p style="color:#94a3b8;font-size:12px;margin:0 0 12px;line-height:1.5;">Give each speaker its own voice. Previews and assignments are gender-locked per persona (Marcus = male, Angelina/Elena/Companion = female). Each save updates that persona only.</p>' +
+    '<div style="margin:0 0 14px;padding:10px 12px;border-radius:10px;background:rgba(0,0,0,0.2);border:1px solid rgba(255,255,255,0.05);">' + summary + '</div>' +
     '<div style="display:flex;flex-direction:column;">' + rows + '</div>' +
-    '<p style="color:#475569;font-size:11px;margin:10px 0 0;" id="vmPersonaVoiceStatus"></p>');
+    '<p style="color:#475569;font-size:11px;margin:10px 0 0;min-height:1.2em;" id="vmPersonaVoiceStatus"></p>');
 }
 
 function vmPersonaSetVoice(personaKey, voiceId) {
-  if (!_personaVoiceById(voiceId)) return;
-  var saved = _readPersonaVoices();
-  saved[personaKey] = voiceId;
-  _writePersonaVoices(saved);
+  var vid = String(voiceId || "").trim().toLowerCase();
+  var entry = _personaVoiceById(vid);
   var st = document.getElementById("vmPersonaVoiceStatus");
-  if (st) { st.textContent = "Saving " + personaKey + " \u2026"; }
-  // Persist through the EXISTING generic settings route (cloud section) ΓÇö no
+  if (!entry) return;
+  if (!_vmVoiceAllowedForPersona(personaKey, vid)) {
+    if (st) { st.textContent = "That voice is not available for " + personaKey + " (gender-locked)."; setTimeout(function(){ st.textContent = ""; }, 2800); }
+    return;
+  }
+  var saved = _vmNormalizePersonaVoices(_readPersonaVoices());
+  saved[personaKey] = vid;
+  _writePersonaVoices(saved);
+  try { if (window && window.vmPersonaVoicesSync) window.vmPersonaVoicesSync(saved); } catch (e) {}
+  if (st) { st.textContent = "Saving " + personaKey + " ..."; }
+  // Persist through the EXISTING generic settings route (cloud section) -- no
   // second settings controller, no new endpoint. Merge-flagged so this partial
   // save cannot delete unrelated cloud keys (accent/personality_style/...).
   settingsApiSave("cloud", { persona_voices: saved }, { merge: true }).then(function () {
-    if (st) { st.textContent = "Saved " + personaKey + " ΓåÆ " + voiceId; setTimeout(function () { st.textContent = ""; }, 2500); }
-  }).catch(function () {
-    if (st) { st.textContent = "Save failed for " + personaKey; setTimeout(function () { st.textContent = ""; }, 2500); }
-  });
-  try {
-    _vmInitVoiceOrb();
-    if (_vmVoiceOrb) {
-      _vmVoiceOrb.setPreset(_vmGetVoicePreset(voiceId));
-      _vmVoiceOrb.setState("selected");
-      setTimeout(function () { try { if (_vmVoiceOrb) _vmVoiceOrb.setState("idle"); } catch (e) {} }, 800);
-    }
-  } catch (e) {}
-}
-
-// Assign a voice to a destination (main or companion) from the assignment box.
-// vmSelectedVoice tracks the voice last tapped in the assignment box chips.
-var vmSelectedVoice = null;
-
-function vmAssignVoice(voiceId) {
-  if (!_personaVoiceById(voiceId)) return;
-  vmSelectedVoice = voiceId;
-  // Highlight the selected chip visually
-  document.querySelectorAll('button[onclick^="vmAssignVoice"]').forEach(function (b) {
-    b.style.borderColor = "rgba(255,255,255,0.1)";
-    b.style.background = "rgba(15,23,42,0.5)";
-  });
-  var btn = document.querySelector('button[onclick="vmAssignVoice(\'' + voiceId + '\')"]');
-  if (btn) {
-    btn.style.borderColor = "rgba(0,212,255,0.4)";
-    btn.style.background = "rgba(0,212,255,0.15)";
-  }
-}
-
-function vmAssignVoiceDestination(destination) {
-  if (!vmSelectedVoice) return;
-  var saved = _readPersonaVoices();
-  var st = document.getElementById("vmPersonaVoiceStatus");
-  if (destination === "main") {
-    // Apply to all main-chat personas so they stay consistent
-    ["marcus", "elena", "angelina"].forEach(function (key) {
-      saved[key] = vmSelectedVoice;
-    });
-  } else if (destination === "companion") {
-    saved.companion = vmSelectedVoice;
-  }
-  _writePersonaVoices(saved);
-  settingsApiSave("cloud", { persona_voices: saved }, { merge: true }).then(function () {
-    if (st) { st.textContent = "Saved " + vmSelectedVoice + " ΓåÆ " + destination; setTimeout(function () { st.textContent = ""; }, 2500); }
-    // Re-render to reflect updated selections
-    if (typeof renderSettingsContent === "function" && document.getElementById("settingsContent")) {
+    if (st) { st.textContent = "Saved " + personaKey + " -> " + entry.label; setTimeout(function () { st.textContent = ""; }, 2500); }
+    // Re-render so summary/dropdowns/orb idle reflect the saved persona voice.
+    if (typeof renderSettingsContent === "function" && document.getElementById("settingsContent") && _settingsCurrentSection === "voice") {
       renderSettingsContent("voice");
     }
   }).catch(function () {
-    if (st) { st.textContent = "Save failed"; setTimeout(function () { st.textContent = ""; }, 2500); }
+    if (st) { st.textContent = "Save failed for " + personaKey; setTimeout(function () { st.textContent = ""; }, 2500); }
   });
+  _vmApplyOrbVoice(vid, { selectedPulse: true });
+}
+// Legacy no-op: old "Apply to Main Chat / Companion" buttons removed.
+// Keep symbol so stale cached markup cannot throw.
+function vmAssignVoice(voiceId) {
+  var vid = String(voiceId || "").trim().toLowerCase();
+  if (!_personaVoiceById(vid)) return;
+  vmSelectedVoice = vid;
+  _vmApplyOrbVoice(vid, { selectedPulse: true });
+}
+function vmAssignVoiceDestination() {
+  var st = document.getElementById("vmPersonaVoiceStatus");
+  if (st) st.textContent = "Use each persona row to assign a voice.";
 }
 
 // Preview the EXACT picked voice through /api/tts. The server allowlist-validates
@@ -1683,26 +1705,31 @@ function _personaEngineLabel(engine) {
   return engine || "voice";
 }
 
-// Post-Preview Save controls (Main Chat vs Companion, never overwrite each other).
-// States: Saving... / Saved / Save failed
-function _vmPreviewSaveVoice(voiceId, destination, btnId) {
+// Post-Preview Save controls: explicit per-persona targets only.
+// Never "Save to Main Chat" (which used to overwrite all main personas).
+function _vmPreviewSaveVoice(voiceId, personaKey, btnId) {
   var btn = document.getElementById(btnId);
   var setS = function (t, ok) { try { if (btn) { btn.textContent = t; btn.disabled = (t === "Saving..."); btn.style.opacity = (t === "Saving...") ? "0.7" : "1"; if (ok === true) btn.style.borderColor = "rgba(34,197,94,0.5)"; if (ok === false) btn.style.borderColor = "rgba(239,68,68,0.5)"; } } catch (e) {} };
-  if (!_personaVoiceById(voiceId)) { setS("Save failed", false); return; }
+  var vid = String(voiceId || "").trim().toLowerCase();
+  var pkey = String(personaKey || "").trim().toLowerCase();
+  var entry = _personaVoiceById(vid);
+  if (!entry) { setS("Save failed", false); return; }
+  if (!_vmVoiceAllowedForPersona(pkey, vid)) { setS("Not allowed", false); return; }
   setS("Saving...", null);
   try {
-    var saved = _readPersonaVoices();
-    if (destination === "main") {
-      ["marcus", "elena", "angelina"].forEach(function (k) { saved[k] = voiceId; });
-    } else if (destination === "companion") {
-      saved.companion = voiceId; // only companion key
-    } else { setS("Save failed", false); return; }
+    var saved = _vmNormalizePersonaVoices(_readPersonaVoices());
+    saved[pkey] = vid;
     _writePersonaVoices(saved);
     if (typeof settingsApiSave === "function") {
       settingsApiSave("cloud", { persona_voices: saved }, { merge: true }).then(function () {
         setS("Saved", true);
         try { if (window && window.vmPersonaVoicesSync) window.vmPersonaVoicesSync(saved); } catch (e) {}
-        setTimeout(function () { setS(destination === "main" ? "Save to Main Chat" : "Save to Companion", null); }, 1800);
+        _vmApplyOrbVoice(vid, { selectedPulse: true });
+        if (typeof renderSettingsContent === "function" && document.getElementById("settingsContent") && _settingsCurrentSection === "voice") {
+          renderSettingsContent("voice");
+        } else {
+          setTimeout(function () { setS("Save to " + pkey.charAt(0).toUpperCase() + pkey.slice(1), null); }, 1600);
+        }
       }).catch(function () { setS("Save failed", false); });
     } else { setS("Save failed", false); }
   } catch (e) { setS("Save failed", false); }
@@ -1710,52 +1737,61 @@ function _vmPreviewSaveVoice(voiceId, destination, btnId) {
 
 function _vmPreviewSaveHtml(voiceId, prefix) {
   var safe = String(voiceId || "").replace(/[^a-zA-Z0-9_\-]/g, "");
-  var mId = "vmPvSaveMain_" + prefix + "_" + safe;
-  var cId = "vmPvSaveComp_" + prefix + "_" + safe;
-  return '<div class="vm-pv-save-row" style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">' +
-    '<button id="' + mId + '" type="button" onclick="_vmPreviewSaveVoice(\'' + safe + '\',\'main\',\'' + mId + '\')" style="padding:6px 10px;background:rgba(0,212,255,0.12);border:1px solid rgba(0,212,255,0.35);border-radius:8px;color:#cbd5e1;cursor:pointer;font-size:11px;">Save to Main Chat</button>' +
-    '<button id="' + cId + '" type="button" onclick="_vmPreviewSaveVoice(\'' + safe + '\',\'companion\',\'' + cId + '\')" style="padding:6px 10px;background:rgba(148,163,184,0.1);border:1px solid rgba(148,163,184,0.25);border-radius:8px;color:#cbd5e1;cursor:pointer;font-size:11px;">Save to Companion</button>' +
-    '</div>';
+  var gender = _vmVoiceGender(safe);
+  var personas = VM_PERSONA_VOICES.personas.filter(function (per) { return _vmPersonaGender(per.key) === gender; });
+  var buttons = personas.map(function (per) {
+    var id = "vmPvSave_" + prefix + "_" + per.key + "_" + safe;
+    return '<button id="' + id + '" type="button" onclick="_vmPreviewSaveVoice(\'' + safe + '\',\'' + per.key + '\',\'' + id + '\')" style="padding:6px 10px;background:rgba(0,212,255,0.10);border:1px solid rgba(0,212,255,0.28);border-radius:8px;color:#cbd5e1;cursor:pointer;font-size:11px;">Save to ' + per.label + '</button>';
+  }).join("");
+  return '<div class="vm-pv-save-row" style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start;">' + buttons + '</div>';
 }
 
 function vmPersonaPreviewVoice(personaKey, explicitVoiceId) {
   try {
     var saved = _vmNormalizePersonaVoices(_readPersonaVoices());
-    // Preview the EXACT picked voice: row dropdown first, chip second, saved fallback last.
-    var voiceId = String(explicitVoiceId || "").trim().toLowerCase() ||
-      ((typeof vmSelectedVoice !== "undefined" && vmSelectedVoice) ? vmSelectedVoice :
-        (saved[personaKey] || (VM_PERSONA_VOICES.personas.filter(function (p) { return p.key === personaKey; })[0] || {}).defaultVoice));
+    var key = String(personaKey || "marcus");
+    var voiceId = String(explicitVoiceId || "").trim().toLowerCase() || (saved[key] || _vmDefaultVoiceFor(key) || "");
     var entry = _personaVoiceById(voiceId);
-    if (!entry) return;
     var st = document.getElementById("vmPersonaVoiceStatus");
-    if (st) st.textContent = "Preparing preview\u2026";
+    if (!entry) return;
+    if (!_vmVoiceAllowedForPersona(key, voiceId)) {
+      if (st) st.textContent = "That voice is not available for " + key + " (gender-locked).";
+      return;
+    }
+    if (st) st.textContent = "Preparing preview...";
     _vmStopActiveSpeech();
-    try { if (_vmVoiceOrb) _vmVoiceOrb.setState("loading"); } catch (e) {}
+    _vmApplyOrbVoice(voiceId, { state: "loading" });
     var label = (entry && entry.label) ? entry.label : voiceId;
-    // Send the explicit clicked voice id so the preview plays that voice.
     apiFetch("/api/tts", {
       method: "POST", credentials: "include",
       headers: typeof authHeaders === "function" ? authHeaders({ "Content-Type": "application/json" }) : { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: VM_PERSONA_PREVIEW_TEXT, persona: personaKey, voice: voiceId })
+      body: JSON.stringify({ text: VM_PERSONA_PREVIEW_TEXT, persona: key, voice: voiceId })
     }).then(function (res) {
       if (!res.ok) throw new Error("Request failed (" + res.status + ")");
       return res.json();
     }).then(function (data) {
       if (!data || !data.url) throw new Error((data && data.message) ? data.message : "No audio returned");
-      var done = function (ok, errMsg) {
-        try { if (_vmVoiceOrb) _vmVoiceOrb.setState("idle"); } catch (e) {}
-        if (!st) return;
-        if (ok) {
-          st.innerHTML = 'Playing ' + label + ' \u2014 ' + _personaEngineLabel(data.engine) + (data.fallback_from ? ' (fallback)' : '') + _vmPreviewSaveHtml(voiceId, "persona_" + personaKey);
-        } else {
-          st.textContent = "Preview error: " + (errMsg || "could not play audio");
+      _vmPlayPreviewUrl(data.url, function (err) {
+        _vmApplyOrbVoice(voiceId, { state: "idle" });
+        if (st) st.textContent = "Preview error: " + (err || "could not play audio");
+      });
+      try {
+        var el = _personaPreviewPlayer;
+        if (el) {
+          el.onplay = function () { try { if (_vmVoiceOrb && _vmVoiceOrb.connectAudio) _vmVoiceOrb.connectAudio(el); _vmApplyOrbVoice(voiceId, { state: "playing" }); } catch (e) {} };
+          el.onended = function () { _vmApplyOrbVoice(voiceId, { state: "idle" }); };
+          el.onpause = function () { _vmApplyOrbVoice(voiceId, { state: "idle" }); };
+          el.onerror = function () { _vmApplyOrbVoice(voiceId, { state: "idle" }); };
         }
-      };
-      _vmPlayPreviewUrl(data.url, function (err) { done(false, err); });
-      // optimistic label; _vmPlayPreviewUrl callback handles failure. Mark playing after play attempt.
-      setTimeout(function () { if (st && st.textContent.indexOf("Preparing") === 0) { st.innerHTML = 'Playing ' + label + ' \u2014 ' + _personaEngineLabel(data.engine) + _vmPreviewSaveHtml(voiceId, "persona_" + personaKey); } }, 250);
+      } catch (e) {}
+      if (st) {
+        var note = (data.fallback_from === "piper_local" && data.engine !== "piper_local")
+          ? (label + " unavailable - played " + _personaEngineLabel(data.engine) + " instead")
+          : ("Playing " + label + " - " + _personaEngineLabel(data.engine));
+        st.innerHTML = '<div style="line-height:1.45;">' + note + '</div>' + _vmPreviewSaveHtml(voiceId, "persona_" + key);
+      }
     }).catch(function (err) {
-      try { if (_vmVoiceOrb) _vmVoiceOrb.setState("idle"); } catch (e) {}
+      _vmApplyOrbVoice(voiceId, { state: "idle" });
       if (st) st.textContent = "Preview error: " + (err && err.message ? err.message : "request failed");
     });
   } catch (e) {
@@ -1769,10 +1805,10 @@ function vmVoicePreview(voiceId) {
     var entry = _personaVoiceById(voiceId);
     if (!entry) return;
     var st = document.getElementById("vmPvStatus-" + voiceId);
-    if (st) st.textContent = "Loading\u2026";
+    if (st) st.textContent = "Loading...";
     _vmStopActiveSpeech();
     try { if (window.vmVrmCompanion && window.vmVrmCompanion.setExpression) window.vmVrmCompanion.setExpression("happy", 0.5); } catch (e) {}
-    try { if (_vmVoiceOrb) _vmVoiceOrb.setState("loading"); } catch (e) {}
+    _vmApplyOrbVoice(voiceId, { state: "loading" });
     var label = (entry && entry.label) ? entry.label : voiceId;
     apiFetch("/api/tts", {
       method: "POST", credentials: "include",
@@ -1783,24 +1819,27 @@ function vmVoicePreview(voiceId) {
       return res.json();
     }).then(function (data) {
       if (!data || !data.url) throw new Error((data && data.message) ? data.message : "No audio returned");
-      // Single play path (no double-play). Show errors if playback fails.
       _vmPlayPreviewUrl(data.url, function (err) {
-        try { if (_vmVoiceOrb) _vmVoiceOrb.setState("idle"); } catch (e) {}
+        _vmApplyOrbVoice(voiceId, { state: "idle" });
         if (st) st.textContent = "Preview error: " + (err || "could not play audio");
       });
       try {
         var el = _personaPreviewPlayer;
         if (el) {
-          el.onplay = function () { try { if (_vmVoiceOrb) _vmVoiceOrb.attachAnalyser(el); _vmVoiceOrb.setState("speaking"); } catch (e) {} };
-          el.onended = function () { try { if (_vmVoiceOrb) _vmVoiceOrb.setState("idle"); } catch (e) {} };
+          el.onplay = function () { try { if (_vmVoiceOrb && _vmVoiceOrb.connectAudio) _vmVoiceOrb.connectAudio(el); _vmApplyOrbVoice(voiceId, { state: "playing" }); } catch (e) {} };
+          el.onended = function () { _vmApplyOrbVoice(voiceId, { state: "idle" }); };
+          el.onpause = function () { _vmApplyOrbVoice(voiceId, { state: "idle" }); };
+          el.onerror = function () { _vmApplyOrbVoice(voiceId, { state: "idle" }); };
         }
       } catch (e) {}
       if (st) {
-        var note = (data.fallback_from === "piper_local" && data.engine !== "piper_local") ? (label + " unavailable \u2014 played " + _personaEngineLabel(data.engine) + " instead") : ("Playing " + label + " \u2014 " + _personaEngineLabel(data.engine));
-        st.innerHTML = note + _vmPreviewSaveHtml(voiceId, "cat_" + voiceId);
+        var note = (data.fallback_from === "piper_local" && data.engine !== "piper_local")
+          ? (label + " unavailable - played " + _personaEngineLabel(data.engine) + " instead")
+          : ("Playing " + label + " - " + _personaEngineLabel(data.engine));
+        st.innerHTML = '<div style="line-height:1.45;">' + note + '</div>' + _vmPreviewSaveHtml(voiceId, "cat_" + voiceId);
       }
     }).catch(function (err) {
-      try { if (_vmVoiceOrb) _vmVoiceOrb.setState("idle"); } catch (e) {}
+      _vmApplyOrbVoice(voiceId, { state: "idle" });
       if (st) st.textContent = "Preview error: " + (err && err.message ? err.message : "request failed");
     });
   } catch (e) {
@@ -3460,7 +3499,9 @@ window.VMRichRender = (function () {
     "mistral": "mistral.ai",
     "deepseek": "deepseek.com",
     "cohere": "cohere.com",
-    "perplexity": "perplexity.ai"
+    "perplexity": "perplexity.ai",
+    "opencode": "opencode.ai",
+    "open code": "opencode.ai"
   };
 
   function inferOfficialEntityDomain(name) {
@@ -3956,9 +3997,19 @@ window.VMRichRender = (function () {
       return icons[kind] || icons.takeaway;
     }
     function _vmInitials(name) {
-      var parts = String(name || "").trim().split(/\s+/).filter(Boolean);
-      var out = ((parts[0] || "?").charAt(0) + (parts[1] ? parts[1].charAt(0) : (parts[0] || "").charAt(1) || "")).toUpperCase();
-      return _vmEsc(out || "?");
+      var _SKIP = {van:1,de:1,da:1,la:1,von:1,bin:1,al:1,del:1,der:1,den:1,di:1,du:1,le:1,el:1,dos:1,das:1,do:1,the:1,of:1,st:1};
+      var parts = String(name || "").trim().split(/\s+/).filter(function(p){ return p && p.length > 1; });
+      var sig = parts.filter(function(p){
+        var bare = p.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "").toLowerCase();
+        return bare && !_SKIP[bare];
+      });
+      if (!sig.length) sig = parts;
+      if (!sig.length) return _vmEsc("?");
+      if (sig.length === 1) {
+        var one = String(sig[0] || "").replace(/[^A-Za-z0-9]/g, "");
+        return _vmEsc((one.slice(0,2) || "?").toUpperCase());
+      }
+      return _vmEsc(((sig[0].charAt(0) || "?") + (sig[sig.length - 1].charAt(0) || "")).toUpperCase() || "?");
     }
     function _vmRenderVmCard(obj) {
       if (!obj || typeof obj !== "object") return "";
@@ -4030,6 +4081,38 @@ window.VMRichRender = (function () {
         return '<div class="vm-card vm-card-comparison" data-vm-card="comparison_card">' +
           '<div class="vm-card-comparison-title">' + cTitle + '</div>' +
           '<div class="vm-card-comparison-grid">' + cols + '</div>' +
+        '</div>';
+      }
+      if (type === "download_card" || type === "link_card") {
+        var isDownload = type === "download_card";
+        var name = _vmEsc(obj.name || obj.title || (isDownload ? "Download" : "Link"));
+        var description = _vmEsc(obj.description || obj.body || "");
+        var urlRaw = String(obj.url || obj.link || "").trim();
+        var hostRaw = String(obj.host || obj.domain || "").trim();
+        if (!hostRaw && urlRaw) {
+          try { hostRaw = new URL(urlRaw).hostname.replace(/^www\./i, ""); } catch (e) { hostRaw = urlRaw.replace(/^https?:\/\//i, "").split(/[\/?#]/)[0].replace(/^www\./i, ""); }
+        }
+        var host = _vmEsc(hostRaw);
+        var safeUrl = /^https?:\/\//i.test(urlRaw) ? _vmEsc(urlRaw).replace(/"/g, "&quot;") : "";
+        var action = _vmEsc(obj.action_label || (isDownload ? "Download" : "Open site"));
+        var note = _vmEsc(obj.note || obj.subtitle || "");
+        var q = String(obj.image_query || obj.name || obj.title || "").trim();
+        var h = String(obj.host || obj.domain || "").trim();
+        var actionHtml = safeUrl
+          ? '<a class="vm-card-link-action" href="' + safeUrl + '" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">' + action + ' \u2197</a>'
+          : '';
+        return '<div class="vm-card vm-card-entity vm-card-' + (isDownload ? 'download' : 'link') + '" data-vm-card="' + type + '" data-vm-image-query="' + _vmEsc(q) + '" data-vm-image-hint="' + _vmEsc(h) + '">' +
+          '<div class="vm-card-entity-media">' +
+            '<div class="vm-card-entity-fallback" aria-hidden="true">' + _vmInitials(obj.name || obj.title || "") + '</div>' +
+            '<img class="vm-card-entity-img" alt="' + name + '" loading="lazy" decoding="async" />' +
+          '</div>' +
+          '<div class="vm-card-entity-body">' +
+            '<div class="vm-card-entity-name">' + name + '</div>' +
+            (note ? '<div class="vm-card-entity-sub">' + note + '</div>' : '') +
+            (description ? '<div class="vm-card-entity-desc">' + description + '</div>' : '') +
+            (host ? '<div class="vm-card-link-host">' + host + '</div>' : '') +
+            (actionHtml ? '<div class="vm-card-link-actions">' + actionHtml + '</div>' : '') +
+          '</div>' +
         '</div>';
       }
       if (type === "message_card") {
@@ -4134,7 +4217,7 @@ window.VMRichRender = (function () {
   var _vmImageCache = (window.__vmEntityImageCache = window.__vmEntityImageCache || new Map());
   function hydrateVmCards(rootEl) {
     if (!rootEl || !rootEl.querySelectorAll) return;
-    var nodes = rootEl.querySelectorAll('.vm-card-entity[data-vm-image-query]');
+    var nodes = rootEl.querySelectorAll('.vm-card-entity[data-vm-image-query], .vm-card-download[data-vm-image-query], .vm-card-link[data-vm-image-query]');
     for (var i = 0; i < nodes.length; i++) {
       (function (node) {
         if (!node || node.getAttribute('data-vm-image-done') === '1') return;
@@ -4146,9 +4229,13 @@ window.VMRichRender = (function () {
         if (!img) { node.setAttribute('data-vm-image-done', '1'); return; }
         function apply(url) {
           node.setAttribute('data-vm-image-done', '1');
-          if (!url || typeof url !== 'string' || url.indexOf('https://') !== 0) return;
+          if (!url || typeof url !== 'string' || url.indexOf('https://') !== 0) {
+            // Monogram stays visible for download/link cards when no image exists.
+            return;
+          }
           img.onload = function () { node.classList.add('has-image'); };
           img.onerror = function () { node.classList.remove('has-image'); img.removeAttribute('src'); };
+          img.referrerPolicy = 'no-referrer';
           img.src = url;
           if (img.complete && img.naturalWidth > 0) node.classList.add('has-image');
         }

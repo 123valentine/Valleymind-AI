@@ -646,7 +646,16 @@ _SEARCH_STOP_TOKENS = {
     "could", "would", "should", "please", "list", "name", "show", "give", "find", "search",
     "tell", "what", "whats", "who", "whos", "when", "where", "why", "how", "which",
 }
-_SEARCH_KEEP_TERMS = {"latest", "current", "newest", "recent", "today", "now", "model", "models", "price", "prices", "release", "released", "version", "vs", "versus", "review", "reviews", "specs", "comparison"}
+_SEARCH_KEEP_TERMS = {"latest", "current", "newest", "recent", "today", "now", "model", "models", "price", "prices", "release", "released", "version", "vs", "versus", "review", "reviews", "specs", "comparison", "download", "install", "official", "site", "link", "desktop", "app", "opencode", "code"}
+# Tier-1 official domains for download/install queries. These outrank wrappers,
+# mirrors and unofficial clones in ranked search results.
+_OFFICIAL_TIER1_DOMAINS = {
+    "opencode.ai", "github.com", "openai.com", "anthropic.com", "google.com",
+    "microsoft.com", "apple.com", "nvidia.com", "meta.com", "x.ai", "mistral.ai",
+    "deepseek.com", "cohere.com", "perplexity.ai", "hmh.io",
+}
+# Official entity aliases: preserve brand names and map casual "open code" -> "opencode".
+_OFFICIAL_ENTITY_ALIASES = {"open code": "opencode", "open-code": "opencode"}
 
 
 def clean_search_query(query: str, max_terms: int = 8) -> str:
@@ -674,6 +683,11 @@ def clean_search_query(query: str, max_terms: int = 8) -> str:
     text = re.sub(r"\s+", " ", text).strip(" ?.!,:;-")
     if not text:
         text = re.sub(r"\s+", " ", str(query or "")).strip()
+    # Preserve casual brand spellings as their canonical official name while
+    # keeping both forms searchable ("open code" -> opencode open code).
+    for alias, canonical in _OFFICIAL_ENTITY_ALIASES.items():
+        if re.search(r"\b" + re.escape(alias) + r"\b", text, re.IGNORECASE):
+            text = re.sub(r"\b" + re.escape(alias) + r"\b", canonical + " " + alias, text, flags=re.IGNORECASE)
 
     tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9.+_-]*", text)
     meaningful = [t for t in tokens if (t.lower() not in _SEARCH_STOP_TOKENS or t.lower() in _SEARCH_KEEP_TERMS) and len(t) > 1]
@@ -710,6 +724,43 @@ def _trim(text: str, limit: int = 240) -> str:
     if len(text) <= limit:
         return text
     return text[: limit - 3].rstrip() + "..."
+
+
+def _result_host(url: str) -> str:
+    try:
+        return (urlparse(str(url or "")).netloc or "").replace("www.", "").lower()
+    except Exception:
+        return ""
+
+
+def _rank_results_official_first(results: list) -> list:
+    """Rank official root/GitHub releases above wrappers and unofficial clones.
+
+    Stable: preserves provider order within the same rank band. Only used for
+    download/install/official-site intent so ordinary research is unaffected.
+    """
+    ranked = []
+    for idx, r in enumerate(results or []):
+        url = str(r.get("url") or "")
+        host = _result_host(url)
+        path = urlparse(url).path.lower() if url else ""
+        score = 0
+        is_root = path in ("", "/")
+        # The product's own official root outranks even GitHub releases.
+        if host in _OFFICIAL_TIER1_DOMAINS and host != "github.com" and is_root:
+            score += 140
+        elif host in _OFFICIAL_TIER1_DOMAINS:
+            score += 60
+        if host == "github.com" and ("/releases" in path or "/releases/" in path):
+            score += 20
+        if host and not any(bad in host for bad in ("snapcraft.io", "aur.archlinux.org", "sourceforge.net", "softonic.com", "download.cnet.com")):
+            score += 5
+        # Root pages beat deep articles/blogs on the same host.
+        if is_root:
+            score += 10
+        ranked.append((-score, idx, r))
+    ranked.sort(key=lambda x: (x[0], x[1]))
+    return [x[2] for x in ranked]
 
 
 def _format_items(source: str, items: list) -> str:
@@ -1235,6 +1286,10 @@ def _search_tinyfish(query: str, site: str = "") -> str:
     results = data.get("results") or []
     if not results:
         raise RuntimeError("TinyFish returned no results")
+
+    # Download/install/official-site queries: rank official domains first.
+    if re.search(r"\b(?:download|install|get\s+the\s+link|official\s+(?:site|website)|desktop\s+app)\b", str(query or ""), re.IGNORECASE):
+        results = _rank_results_official_first(results)
 
     items = []
     for r in results[:5]:

@@ -549,6 +549,16 @@ def plan_search(message: str, directed_site: str = "", research_domain: str = ""
         plan.intent_description = f"User directed search to {directed_site}"
         return plan
 
+    # Download/install intent: bias toward official download pages and GitHub releases.
+    _download_intent = re.search(
+        r"\b(?:download|install|get\s+the\s+link|official\s+site|official\s+website|desktop\s+app|download\s+link)\b",
+        lower,
+    )
+    if _download_intent:
+        plan.source_type = "official_download"
+        plan.intent_description = "Find the official download/install source"
+        plan.target_domains.extend(["github.com", "opencode.ai"])
+
     # Check for domain mentions in the message
     for keyword, strategy in _DOMAIN_STRATEGIES.items():
         if keyword in lower:
@@ -563,8 +573,11 @@ def plan_search(message: str, directed_site: str = "", research_domain: str = ""
     except Exception:
         cleaned = text
     plan.queries.append(cleaned)
+    if _download_intent:
+        plan.queries.append(cleaned + " official download")
+        plan.queries.append(cleaned + " site:github.com releases")
 
-# Generate supplementary queries based on domain and question type
+    # Generate supplementary queries based on domain and question type
     from datetime import datetime as _dt
     _current_year = str(_dt.now().year)
     if plan.domain == "tech":

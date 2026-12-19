@@ -25,7 +25,7 @@ huggingface_hub
 gradio_client
 boto3
 psutil
-edge-tts
+edge-tts>=7.4.2
 # Free local TTS. 1.9.2 ships a Linux manylinux wheel (cp39-abi3), so Render's
 # Python 3.11 free instance installs it without a compiler.
 piper-tts==1.9.2

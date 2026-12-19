@@ -262,6 +262,13 @@ _MEDIA_INQUIRY_RE = re.compile(
     r"about|based\s+on|starring|played\s+by|appeared\s+in)\b",
     re.IGNORECASE,
 )
+_DOWNLOAD_INSTALL_RE = re.compile(
+    r"\b(?:download|install|get\s+the\s+link|get\s+(?:me\s+)?(?:a\s+)?link|"
+    r"official\s+site|official\s+website|desktop\s+app|download\s+link|"
+    r"where\s+(?:can\s+i|to)\s+(?:download|get|install)|"
+    r"how\s+(?:do\s+i|can\s+i)\s+(?:download|get|install))\b",
+    re.IGNORECASE,
+)
 _AUTO_SEARCH_EXCLUDE_RE = re.compile(
     r"^\s*(?:how\s+are\s+you|how'?s\s+it\s+going|what'?s\s+up|who\s+are\s+you|"
     r"what\s+are\s+you|thanks?|thank\s+you|good\s+(?:morning|afternoon|evening))\b",
@@ -399,8 +406,9 @@ def _auto_web_search(message: str, history=None) -> dict:
         # "I won my match" is personal news, not a lookup.
         sports = False
     media = bool(_MEDIA_LOOKUP_RE.search(text)) and bool(_MEDIA_INQUIRY_RE.search(text))
+    download = bool(_DOWNLOAD_INSTALL_RE.search(text))
 
-    if not (claim or sports or media):
+    if not (claim or sports or media or download):
         return {"needs_search": False, "search_query": "", "reason": ""}
 
     query = text
@@ -411,7 +419,9 @@ def _auto_web_search(message: str, history=None) -> dict:
     ):
         query = f"{topic} {text}"
 
-    if claim:
+    if download:
+        reason = "Download/install request needs official source"
+    elif claim:
         reason = "Fact-checkable claim needs live verification"
     elif sports:
         reason = "Sports result/fixture lookup needs live data"
