@@ -296,6 +296,10 @@ function buildSettingsNav() {
 var _settingsCurrentSection = "account";
 
 function switchSettingsSection(id) {
+  // Leaving the Voice tab must stop audio and clear preview state immediately.
+  if (id !== "voice" && typeof window._vmVoicePreviewStop === "function") {
+    try { window._vmVoicePreviewStop(); } catch (e) {}
+  }
   _settingsCurrentSection = id;
   document.querySelectorAll(".settings-nav-item").forEach(function (el) {
     el.classList.remove("active");
@@ -314,6 +318,8 @@ function switchSettingsSection(id) {
 }
 
 function renderSettingsContent(id) {
+  // Any re-render destroys the owning status/save nodes, so stop first.
+  try { if (typeof window._vmVoicePreviewStop === "function") window._vmVoicePreviewStop(); } catch (e) {}
   var container = document.getElementById("settingsContent");
   container.innerHTML = "";
   switch (id) {
@@ -1348,7 +1354,15 @@ function _vmInitVoiceOrb() {
   }
 }
 
+// Preview/Stop button shared by catalogue and persona rows. The label is owned
+// by VMVoicePreviewController (Preview / Loading... / Stop).
+function _vmPreviewButtonHtml(id, onclick) {
+  return '<button id="' + id + '" type="button" class="vm-voice-preview-btn" onclick="' + onclick + '" style="border:none;border-radius:8px;background:rgba(0,212,255,0.12);color:#00d4ff;font-weight:600;padding:9px 16px;cursor:pointer;font-size:12px;font-family:\'Inter\',sans-serif;min-height:40px;flex-shrink:0;transition:all .2s;" onmouseover="this.style.opacity=\'0.85\'" onmouseout="this.style.opacity=\'1\'">Preview</button>';
+}
+
 // Build one catalogue entry for a voice definition from VM_PERSONA_VOICES.
+// Top row = metadata (flex:1, min-width:0) + fixed-size Preview/Stop button;
+// second row = status + Save buttons rendered only by the owning card.
 function _vmVoiceCatalogueEntry(v) {
     var isPiper = !!v.piper;
     var engineLabel = isPiper ? "Free Piper voice" : "Free Edge voice";
@@ -1361,9 +1375,10 @@ function _vmVoiceCatalogueEntry(v) {
       if (per.defaultVoice === v.id) who.push(per.label);
     });
     var whoTxt = who.length ? ("Default for " + who.join(", ")) : "Available option";
+    var safe = String(v.id).replace(/[^a-zA-Z0-9_-]/g, "");
     return _SH.card(v.label,
-      '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">' +
-        '<div style="flex:1;min-width:0;">' +
+      '<div class="vm-voice-card-top">' +
+        '<div class="vm-voice-card-main">' +
           '<div style="margin:0 0 6px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
             _SH.badge(engineLabel, isPiper ? "#00d4ff" : "#64748b") +
             _SH.badge(gender, gender === "Male" ? "#60a5fa" : "#f472b6") +
@@ -1371,10 +1386,13 @@ function _vmVoiceCatalogueEntry(v) {
           '<p style="color:#94a3b8;font-size:12px;margin:0 0 4px;line-height:1.45;">' + detail + '</p>' +
           '<p style="color:#64748b;font-size:11px;margin:0;line-height:1.45;">' + whoTxt + '</p>' +
         '</div>' +
-        '<div style="display:flex;flex-direction:column;align-items:flex-start;gap:6px;flex:0 0 auto;">' +
-          _SH.btn("Preview", "vmVoicePreview('" + v.id + "')") +
-          '<p id="vmPvStatus-' + v.id + '" style="color:#94a3b8;font-size:11px;margin:0;line-height:1.35;max-width:220px;min-height:1.2em;white-space:normal;overflow-wrap:anywhere;"></p>' +
+        '<div class="vm-voice-preview-control">' +
+          _vmPreviewButtonHtml("vmPvBtn-" + safe, "vmVoicePreview('" + v.id + "')") +
         '</div>' +
+      '</div>' +
+      '<div class="vm-voice-preview-row">' +
+        '<p id="vmPvStatus-' + safe + '" class="vm-voice-preview-status" aria-live="polite"></p>' +
+        '<div id="vmPvSave-' + safe + '" class="vm-voice-save-row"></div>' +
       '</div>');
   }
 
@@ -1619,13 +1637,25 @@ function vmPersonaVoicesCard() {
     var note = gender === "male"
       ? "Male voices only. Marcus can use Joe, Guy, or Christopher."
       : "Female voices only. Choose any free female voice for this persona.";
-    return _SH.row(per.label,
-      '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">' +
-        _SH.select(_personaVoiceOptions(per.key), "vmPersonaVoice-" + per.key, sel,
-          "vmPersonaSetVoice('" + per.key + "', this.value)") +
-        _SH.btn("Preview", "vmPersonaPreviewVoice('" + per.key + "', document.getElementById('vmPersonaVoice-" + per.key + "').value)") +
-      '</div>',
-      note);
+    var safeKey = String(per.key).replace(/[^a-zA-Z0-9_-]/g, "");
+    return '<div class="vm-persona-voice-row">' +
+        '<div class="vm-persona-voice-info">' +
+          '<span class="vm-persona-voice-label">' + per.label + '</span>' +
+          '<p class="vm-persona-voice-note">' + note + '</p>' +
+        '</div>' +
+        '<div class="vm-persona-voice-controls">' +
+          '<div class="vm-persona-voice-select">' +
+            _SH.select(_personaVoiceOptions(per.key), "vmPersonaVoice-" + per.key, sel,
+              "vmPersonaSetVoice('" + per.key + "', this.value)") +
+          '</div>' +
+          _vmPreviewButtonHtml("vmPvBtn-persona-" + safeKey,
+            "vmPersonaPreviewVoice('" + per.key + "', document.getElementById('vmPersonaVoice-" + per.key + "').value)") +
+        '</div>' +
+        '<div class="vm-persona-voice-preview-row">' +
+          '<p id="vmPvStatus-persona-' + safeKey + '" class="vm-voice-preview-status" aria-live="polite"></p>' +
+          '<div id="vmPvSave-persona-' + safeKey + '" class="vm-voice-save-row"></div>' +
+        '</div>' +
+      '</div>';
   }).join("");
 
   return _SH.card("Persona voices",
@@ -1680,6 +1710,7 @@ function vmAssignVoiceDestination() {
 // the id and runs the same free-first chain as Read Aloud. The returned url is
 // played and the ACTUAL engine is reported (never mislabelled).
 var VM_PERSONA_PREVIEW_TEXT = "Hey, it's good to see you again. This is a quick preview of how I sound.";
+// Legacy alias: previews now use the ONE shared element in the controller.
 var _personaPreviewPlayer = null;
 
 // A preview must never overlap Read Aloud (or a previous preview). Cancel the
@@ -1690,10 +1721,12 @@ function _vmStopActiveSpeech() {
   try { var el = document.getElementById("personaPlayer"); if (el) { el.pause(); el.currentTime = 0; } } catch (e) {}
   try { if (window.speechSynthesis) window.speechSynthesis.cancel(); } catch (e) {}
   try { if (_personaPreviewPlayer) { _personaPreviewPlayer.pause(); _personaPreviewPlayer.currentTime = 0; } } catch (e) {}
-  try { if (typeof window._vmStopVoicePreview === "function") window._vmStopVoicePreview(); } catch (e) {}
+  // The controller aborts the in-flight fetch and resets the owning card.
+  try { if (typeof window._vmVoicePreviewStop === "function") window._vmVoicePreviewStop(); } catch (e) {}
 }
 // Called from index.html before Read Aloud starts.
 window._vmStopVoicePreview = function () {
+  try { if (typeof window._vmVoicePreviewStop === "function") window._vmVoicePreviewStop(); } catch (e) {}
   try { if (_personaPreviewPlayer) { _personaPreviewPlayer.pause(); _personaPreviewPlayer.currentTime = 0; } } catch (e) {}
 };
 
@@ -1746,11 +1779,22 @@ function _vmPreviewSaveHtml(voiceId, prefix) {
   return '<div class="vm-pv-save-row" style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start;">' + buttons + '</div>';
 }
 
+// All preview requests go through the ONE centralized controller. These two
+// wrappers only supply the owning slot ids; status/save/button updates happen
+// strictly on that slot, so text from another card can never leak across rows.
+function _vmPreviewCtrl() {
+  return (typeof window !== "undefined" && window.VMVoicePreviewController)
+    ? window.VMVoicePreviewController : null;
+}
+
 function vmPersonaPreviewVoice(personaKey, explicitVoiceId) {
+  var ctrl = _vmPreviewCtrl();
+  if (!ctrl) return;
   try {
     var saved = _vmNormalizePersonaVoices(_readPersonaVoices());
-    var key = String(personaKey || "marcus");
-    var voiceId = String(explicitVoiceId || "").trim().toLowerCase() || (saved[key] || _vmDefaultVoiceFor(key) || "");
+    var key = String(personaKey || "marcus").toLowerCase();
+    var voiceId = String(explicitVoiceId || "").trim().toLowerCase() ||
+      (saved[key] || _vmDefaultVoiceFor(key) || "");
     var entry = _personaVoiceById(voiceId);
     var st = document.getElementById("vmPersonaVoiceStatus");
     if (!entry) return;
@@ -1758,42 +1802,20 @@ function vmPersonaPreviewVoice(personaKey, explicitVoiceId) {
       if (st) st.textContent = "That voice is not available for " + key + " (gender-locked).";
       return;
     }
-    if (st) st.textContent = "Preparing preview...";
-    _vmStopActiveSpeech();
-    _vmApplyOrbVoice(voiceId, { state: "loading" });
-    var label = (entry && entry.label) ? entry.label : voiceId;
-    apiFetch("/api/tts", {
-      method: "POST", credentials: "include",
-      headers: typeof authHeaders === "function" ? authHeaders({ "Content-Type": "application/json" }) : { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: VM_PERSONA_PREVIEW_TEXT, persona: key, voice: voiceId })
-    }).then(function (res) {
-      if (!res.ok) throw new Error("Request failed (" + res.status + ")");
-      return res.json();
-    }).then(function (data) {
-      if (!data || !data.url) throw new Error((data && data.message) ? data.message : "No audio returned");
-      _vmPlayPreviewUrl(data.url, function (err) {
-        _vmApplyOrbVoice(voiceId, { state: "idle" });
-        if (st) st.textContent = "Preview error: " + (err || "could not play audio");
-      });
-      try {
-        var el = _personaPreviewPlayer;
-        if (el) {
-          el.onplay = function () { try { if (_vmVoiceOrb && _vmVoiceOrb.connectAudio) _vmVoiceOrb.connectAudio(el); _vmApplyOrbVoice(voiceId, { state: "playing" }); } catch (e) {} };
-          el.onended = function () { _vmApplyOrbVoice(voiceId, { state: "idle" }); };
-          el.onpause = function () { _vmApplyOrbVoice(voiceId, { state: "idle" }); };
-          el.onerror = function () { _vmApplyOrbVoice(voiceId, { state: "idle" }); };
-        }
-      } catch (e) {}
-      if (st) {
-        var note = (data.fallback_from === "piper_local" && data.engine !== "piper_local")
-          ? (label + " unavailable - played " + _personaEngineLabel(data.engine) + " instead")
-          : ("Playing " + label + " - " + _personaEngineLabel(data.engine));
-        st.innerHTML = '<div style="line-height:1.45;">' + note + '</div>' + _vmPreviewSaveHtml(voiceId, "persona_" + key);
-      }
-    }).catch(function (err) {
-      _vmApplyOrbVoice(voiceId, { state: "idle" });
-      if (st) st.textContent = "Preview error: " + (err && err.message ? err.message : "request failed");
+    var safeKey = key.replace(/[^a-zA-Z0-9_-]/g, "");
+    var started = ctrl.preview({
+      key: "persona:" + key,
+      voiceId: voiceId,
+      persona: key,
+      label: entry.label || voiceId,
+      statusId: "vmPvStatus-persona-" + safeKey,
+      saveId: "vmPvSave-persona-" + safeKey,
+      buttonId: "vmPvBtn-persona-" + safeKey,
+      savePrefix: "persona_" + key
     });
+    if (started) {
+      try { if (window.vmVrmCompanion && window.vmVrmCompanion.setExpression) window.vmVrmCompanion.setExpression("happy", 0.5); } catch (e) {}
+    }
   } catch (e) {
     var st2 = document.getElementById("vmPersonaVoiceStatus");
     if (st2) st2.textContent = "Preview error: request failed";
@@ -1801,66 +1823,47 @@ function vmPersonaPreviewVoice(personaKey, explicitVoiceId) {
 }
 
 function vmVoicePreview(voiceId) {
+  var ctrl = _vmPreviewCtrl();
+  if (!ctrl) return;
   try {
     var entry = _personaVoiceById(voiceId);
     if (!entry) return;
-    var st = document.getElementById("vmPvStatus-" + voiceId);
-    if (st) st.textContent = "Loading...";
-    _vmStopActiveSpeech();
-    try { if (window.vmVrmCompanion && window.vmVrmCompanion.setExpression) window.vmVrmCompanion.setExpression("happy", 0.5); } catch (e) {}
-    _vmApplyOrbVoice(voiceId, { state: "loading" });
-    var label = (entry && entry.label) ? entry.label : voiceId;
-    apiFetch("/api/tts", {
-      method: "POST", credentials: "include",
-      headers: typeof authHeaders === "function" ? authHeaders({ "Content-Type": "application/json" }) : { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: VM_PERSONA_PREVIEW_TEXT, voice: voiceId })
-    }).then(function (res) {
-      if (!res.ok) throw new Error("Request failed (" + res.status + ")");
-      return res.json();
-    }).then(function (data) {
-      if (!data || !data.url) throw new Error((data && data.message) ? data.message : "No audio returned");
-      _vmPlayPreviewUrl(data.url, function (err) {
-        _vmApplyOrbVoice(voiceId, { state: "idle" });
-        if (st) st.textContent = "Preview error: " + (err || "could not play audio");
-      });
-      try {
-        var el = _personaPreviewPlayer;
-        if (el) {
-          el.onplay = function () { try { if (_vmVoiceOrb && _vmVoiceOrb.connectAudio) _vmVoiceOrb.connectAudio(el); _vmApplyOrbVoice(voiceId, { state: "playing" }); } catch (e) {} };
-          el.onended = function () { _vmApplyOrbVoice(voiceId, { state: "idle" }); };
-          el.onpause = function () { _vmApplyOrbVoice(voiceId, { state: "idle" }); };
-          el.onerror = function () { _vmApplyOrbVoice(voiceId, { state: "idle" }); };
-        }
-      } catch (e) {}
-      if (st) {
-        var note = (data.fallback_from === "piper_local" && data.engine !== "piper_local")
-          ? (label + " unavailable - played " + _personaEngineLabel(data.engine) + " instead")
-          : ("Playing " + label + " - " + _personaEngineLabel(data.engine));
-        st.innerHTML = '<div style="line-height:1.45;">' + note + '</div>' + _vmPreviewSaveHtml(voiceId, "cat_" + voiceId);
-      }
-    }).catch(function (err) {
-      _vmApplyOrbVoice(voiceId, { state: "idle" });
-      if (st) st.textContent = "Preview error: " + (err && err.message ? err.message : "request failed");
+    var safe = String(voiceId).replace(/[^a-zA-Z0-9_-]/g, "");
+    var started = ctrl.preview({
+      key: "catalog:" + (entry.server || entry.id),
+      voiceId: voiceId,
+      persona: "marcus",
+      label: entry.label || voiceId,
+      statusId: "vmPvStatus-" + safe,
+      saveId: "vmPvSave-" + safe,
+      buttonId: "vmPvBtn-" + safe,
+      savePrefix: "cat_" + safe
     });
+    if (started) {
+      try { if (window.vmVrmCompanion && window.vmVrmCompanion.setExpression) window.vmVrmCompanion.setExpression("happy", 0.5); } catch (e) {}
+    }
   } catch (e) {
     var st2 = document.getElementById("vmPvStatus-" + voiceId);
     if (st2) st2.textContent = "Preview error: request failed";
   }
 }
-// One hidden <audio> reused for every preview so a new preview always stops the
-// previous one (no overlapping playback). Returns nothing; reports play errors
-// through the optional callback.
+
+// Legacy symbol for stale cached markup. New previews are fully owned by the
+// controller; this only plays a URL on the shared element when called directly.
 function _vmPlayPreviewUrl(url, onError) {
-  if (!_personaPreviewPlayer) {
-    _personaPreviewPlayer = document.createElement("audio");
-    _personaPreviewPlayer.style.display = "none";
-    (document.body || document.documentElement).appendChild(_personaPreviewPlayer);
-  }
-  try { _personaPreviewPlayer.pause(); } catch (e) { /* not playing */ }
-  _personaPreviewPlayer.currentTime = 0;
-  _personaPreviewPlayer.src = url;
-  var pr = _personaPreviewPlayer.play();
-  if (pr && pr.catch) pr.catch(function () { if (onError) onError("(tap to allow audio)"); });
+  var ctrl = _vmPreviewCtrl();
+  if (!ctrl) return;
+  try {
+    var el = ctrl.ensureAudio();
+    if (!el) return;
+    el.pause();
+    el.currentTime = 0;
+    el.src = url;
+    var pr = el.play();
+    if (pr && typeof pr.catch === "function") {
+      pr.catch(function (err) { if (onError) onError(err); });
+    }
+  } catch (e) { if (onError) onError(e); }
 }
 
 
@@ -2900,6 +2903,8 @@ window.openSettingsSection = function (id) {
 };
 
 window.closeSettings = function () {
+  // Closing Settings stops preview audio and clears every card's state.
+  try { if (typeof window._vmVoicePreviewStop === "function") window._vmVoicePreviewStop(); } catch (e) {}
   var overlay = document.getElementById("settingsOverlay");
   if (overlay) overlay.style.display = "none";
 };

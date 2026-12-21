@@ -27,7 +27,8 @@ from pathlib import Path
 
 from core.config import PROJECT_ROOT
 from core.tts import (
-    TTS_FOLDER, _cache_to_r2, _clean_text, _r2_tts_key, _serve_url, _tts_cache_name,
+    TTS_FOLDER, _atomic_write_bytes, _cache_to_r2, _clean_text, _is_valid_wav,
+    _r2_tts_key, _serve_url, _tts_cache_name,
 )
 
 
@@ -382,11 +383,10 @@ def synthesize_piper(text: str, voice_id: str) -> dict:
         print(f"[PIPER] R2 clip lookup skipped for {name}: {exc}")
 
     audio = _synth_to_bytes(vid, text)
-    if not audio:
+    if not audio or not _is_valid_wav(audio):
         return {"enabled": False, "engine": "none", "reason": "piper synthesis failed", "voice": vid}
     try:
-        TTS_FOLDER.mkdir(parents=True, exist_ok=True)
-        local_path.write_bytes(audio)
+        _atomic_write_bytes(local_path, audio)
     except Exception as exc:
         print(f"[PIPER] cache write failed: {exc}")
         return {"enabled": False, "engine": "none", "reason": "cache write failed", "voice": vid}

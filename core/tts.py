@@ -13,6 +13,44 @@ from core.cost_control import provider_blocked, record_error, record_success
 TTS_FOLDER = PROJECT_ROOT / "memory_data" / "tts"
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write *data* to *path* atomically (temp file + os.replace)."""
+    import tempfile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".part")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _is_valid_mp3(data: bytes) -> bool:
+    """Minimal MP3 sanity check: an ID3 tag or an MPEG audio frame sync.
+
+    edge-tts can fail/rate-limit and still leave a zero-byte or HTML file; never
+    cache or return such bytes as audio.
+    """
+    if not data or len(data) < 4:
+        return False
+    if data[:3] == b"ID3":
+        return len(data) >= 11
+    # 11 sync bits; version bits 01 are reserved and never valid MPEG audio.
+    return data[0] == 0xFF and (data[1] & 0xE0) == 0xE0 and (data[1] & 0x18) != 0x08
+
+
+def _is_valid_wav(data: bytes) -> bool:
+    """Minimal RIFF/WAVE header check for Piper/Qwen output."""
+    return bool(data) and len(data) >= 44 and data[:4] == b"RIFF" and data[8:12] == b"WAVE"
+
+
 def _safe_filename() -> str:
     return f"marcus_{int(time.time() * 1000)}.mp3"
 
@@ -429,7 +467,10 @@ def _edge_synth_to_bytes(text: str, voice: str) -> "bytes | None":
             if not out.exists() or out.stat().st_size == 0:
                 return None
             parts.append(out.read_bytes())
-    return b"".join(parts) if parts else None
+    if not parts:
+        return None
+    audio = b"".join(parts)
+    return audio if _is_valid_mp3(audio) else None
 
 
 def synthesize_free(text: str, profile: str = FREE_DEFAULT_KEY, voice: str = "") -> dict:
@@ -464,12 +505,11 @@ def synthesize_free(text: str, profile: str = FREE_DEFAULT_KEY, voice: str = "")
         print(f"[TTS] R2 cache lookup skipped for {name}: {exc}")
 
     audio = _edge_synth_to_bytes(text, voice)
-    if not audio:
+    if not audio or not _is_valid_mp3(audio):
         return {"enabled": False, "engine": "none", "reason": "free tts failed", "voice": voice}
 
     try:
-        TTS_FOLDER.mkdir(parents=True, exist_ok=True)
-        local_path.write_bytes(audio)
+        _atomic_write_bytes(local_path, audio)
     except Exception as exc:
         print(f"[TTS] free cache write failed: {exc}")
         return {"enabled": False, "engine": "none", "reason": "cache write failed", "voice": voice}

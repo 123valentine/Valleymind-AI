@@ -4442,6 +4442,29 @@ class MarcusBrain:
         time_anchor = f"Current date and time: {now.strftime('%A, %B %d, %Y at %I:%M %p %Z')}"
 
         # ── build recent session history text ────────────────────────
+        # Defensive prompt dedup: a rapid double-send or a stream -> /chat retry
+        # can persist the same user row twice even though the visible thread
+        # dedups it in renderChatHistory(). Feeding both rows to the model makes
+        # it answer twice ("You said that already"). Collapse consecutive
+        # identical rows here, keeping the newest copy, before building context.
+        _dedup_history = []
+        for _msg in history:
+            if not isinstance(_msg, dict):
+                continue
+            _role = str(_msg.get("role") or "user").strip()
+            _content = str(_msg.get("content") or "").strip()
+            _media_key = (
+                str(_msg.get("image_url") or ""),
+                str(_msg.get("video_url") or ""),
+                str(_msg.get("image_data") or "")[:80],
+            ) if not _content else ("", "", "")
+            _key = (_role, _content, _media_key)
+            if _dedup_history and _dedup_history[-1][0] == _key:
+                _dedup_history[-1] = (_key, _msg)
+                continue
+            _dedup_history.append((_key, _msg))
+        history = [m for _, m in _dedup_history]
+
         recent = history[-20:]
         if recent and recent[-1].get("role") == "user":
             recent = recent[:-1]

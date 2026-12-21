@@ -1227,9 +1227,16 @@ def suggestions():
 
 @app.route("/tts/<path:filename>", methods=["GET"])
 def tts_file(filename):
+    # Clip names come from a hash (or the legacy local-speech prefix). Reject
+    # separators/traversal before touching the filesystem.
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", filename) or ".." in filename:
+        return ("not found", 404)
     local = _tts_folder / filename
-    if local.exists():
-        return send_from_directory(_tts_folder, filename)
+    if local.is_file() and local.stat().st_size > 0:
+        mimetype = "audio/mpeg" if filename.lower().endswith(".mp3") else "audio/wav"
+        # conditional=True adds ETag/Last-Modified, honours If-None-Match and
+        # sets Content-Length; send_file also streams Range requests.
+        return send_file(local, mimetype=mimetype, conditional=True)
     # Persona TTS audio is cached in R2 under assets/tts/<filename>; hand back a
     # short-lived presigned link so the bytes stream straight from Cloudflare.
     try:
@@ -1307,15 +1314,24 @@ def api_tts():
         if not chosen:
             return jsonify({"status": "error", "message": "unsupported voice"}), 400
         result = synthesize_persona(text, persona, voice_override=chosen)
+        if not (result and result.get("enabled")):
+            msg = (result or {}).get("reason") or "tts failed"
+            return jsonify({"status": "error", "message": msg}), 502
         return jsonify({"status": "success", **result})
     if engine in ("free", "edge", "edge_tts", "edge_tts_free") or profile:
         result = synthesize_free(text, profile or persona)
+        if not (result and result.get("enabled")):
+            msg = (result or {}).get("reason") or "tts failed"
+            return jsonify({"status": "error", "message": msg}), 502
         return jsonify({"status": "success", **result})
     # Normal persona playback: the server's saved selection wins (Piper or Edge),
     # then the free cache -> Piper -> edge-tts -> browser cascade runs. Qwen can
     # only be reached by an explicit legacy id plus TTS_QWEN_OPT_IN=1.
     saved_voice = _persona_voice_selection(user_id, persona)
     result = synthesize_persona(text, persona, voice_override=saved_voice)
+    if not (result and result.get("enabled")):
+        msg = (result or {}).get("reason") or "tts failed"
+        return jsonify({"status": "error", "message": msg}), 502
     return jsonify({"status": "success", **result})
 
 
@@ -2618,23 +2634,21 @@ def chat():
         source = str(data.get("source") or "").strip() or None
         persona = normalize_persona(data.get("persona"))
         dedup_id = str(data.get("_vm_dedup_id", "")).strip()
+        _request_id = str(data.get("request_id") or data.get("turn_id") or "").strip()
+        _attempt_id = str(data.get("attempt_id") or _request_id).strip()
 
         # ── Request-scoped activity session ──
         activity_session = create_activity_session(user_id=user_id, persona=persona)
 
         try:
-            # ── vm-fix22 dedup: match on _vm_dedup_id + chat_id, not message text ──
-            if dedup_id and chat_id:
-                try:
-                    from core.memory import MemorySystem
-                    _mem = MemorySystem(memory_file="")
-                    recent = _mem.get_chat(chat_id) or []
-                    for m in recent[-5:]:
-                        if m.get("dedup_id") == dedup_id:
-                            print(f"[DEDUP] Skipping duplicate _vm_dedup_id={dedup_id} chat_id={chat_id}")
-                            return jsonify({"status": "ok", "dedup": True, "chat_id": chat_id}), 200
-                except Exception as exc:
-                    print(f"[DEDUP] Dedup check failed (non-fatal): {exc}")
+            # ── vm-fix22 dedup: match on _vm_dedup_id, not message text.
+            # A first turn has no chat_id yet but still resolves to the main
+            # chat in Marcus, so it must be deduped there too.
+            if not _vm_claim_request_slot(user_id, "chat", _attempt_id):
+                return jsonify({"status": "ok", "dedup": True, "chat_id": chat_id}), 200
+            if _vm_turn_already_persisted(user_id, persona, chat_id, dedup_id):
+                print(f"[DEDUP] Skipping duplicate _vm_dedup_id={dedup_id} chat_id={chat_id or 'main'}")
+                return jsonify({"status": "ok", "dedup": True, "chat_id": chat_id}), 200
 
             # ── Route ─────────────────────────────────────────────────────
             router = get_router()
@@ -2818,6 +2832,48 @@ def _persist_chat_message(
         marcus.memory.add_message(resolved, role, content, **persist_kwargs)
     except Exception as exc:
         print(f"[Dispatch] Failed to persist {role} message: {exc}")
+
+
+# One logical browser attempt may only own one live request. Retries rotate the
+# attempt_id, so a duplicate frame/send with the same attempt is a stale replay
+# and is answered with the same quiet dedup response a persisted duplicate gets.
+_VM_REQUEST_CLAIMS = {}
+_VM_REQUEST_CLAIM_TTL_S = 300
+_VM_REQUEST_CLAIM_LOCK = threading.Lock()
+
+
+def _vm_claim_request_slot(user_id: str, endpoint: str, attempt_id: str) -> bool:
+    attempt_id = str(attempt_id or "").strip()
+    if not attempt_id:
+        return True
+    now = time.time()
+    key = (str(user_id or ""), str(endpoint or ""), attempt_id)
+    with _VM_REQUEST_CLAIM_LOCK:
+        for old_key, claimed_at in list(_VM_REQUEST_CLAIMS.items()):
+            if now - float(claimed_at) > _VM_REQUEST_CLAIM_TTL_S:
+                _VM_REQUEST_CLAIMS.pop(old_key, None)
+        if key in _VM_REQUEST_CLAIMS:
+            print(f"[DEDUP] Duplicate in-flight {endpoint} attempt rejected: {attempt_id}")
+            return False
+        _VM_REQUEST_CLAIMS[key] = now
+        return True
+
+
+def _vm_turn_already_persisted(user_id: str, persona: str, chat_id: str, dedup_id: str) -> bool:
+    """Check the effective chat (including the first-turn main-chat default)."""
+    dedup_id = str(dedup_id or "").strip()
+    if not dedup_id:
+        return False
+    try:
+        brain = load_persona_brain(user_id, persona)
+        if not brain:
+            return False
+        resolved = chat_id or f"{getattr(brain.profile, 'key', 'marcus')}_main_chat"
+        recent = brain.memory.get_chat(resolved) or []
+        return any(str(msg.get("dedup_id") or "") == dedup_id for msg in recent[-5:])
+    except Exception as exc:
+        print(f"[DEDUP] Persisted-turn check failed (non-fatal): {exc}")
+        return False
 
 
 def _asset_chat_history(user_id: str, chat_id: str) -> list:
@@ -4389,18 +4445,13 @@ def chat_stream():
         turn_id = str(data.get("turn_id") or request_id).strip() or request_id
         attempt_id = str(data.get("attempt_id") or request_id).strip() or request_id
 
-        # ── vm-fix22 dedup: match on _vm_dedup_id + chat_id, not message text ──
-        if dedup_id and chat_id:
-            try:
-                from core.memory import MemorySystem
-                _mem = MemorySystem(memory_file="")
-                recent = _mem.get_chat(chat_id) or []
-                for m in recent[-5:]:
-                    if m.get("dedup_id") == dedup_id:
-                        print(f"[DEDUP] Skipping duplicate _vm_dedup_id={dedup_id} chat_id={chat_id}")
-                        return jsonify({"status": "ok", "dedup": True, "chat_id": chat_id}), 200
-            except Exception as exc:
-                print(f"[DEDUP] Dedup check failed (non-fatal): {exc}")
+        # ── vm-fix22 dedup: match on _vm_dedup_id, not message text. A first
+        # turn has no chat_id yet, so check the default main chat as well.
+        if not _vm_claim_request_slot(user_id, "stream", attempt_id):
+            return jsonify({"status": "ok", "dedup": True, "chat_id": chat_id}), 200
+        if _vm_turn_already_persisted(user_id, persona, chat_id, dedup_id):
+            print(f"[DEDUP] Skipping duplicate _vm_dedup_id={dedup_id} chat_id={chat_id or 'main'}")
+            return jsonify({"status": "ok", "dedup": True, "chat_id": chat_id}), 200
 
         # ── Request-scoped activity session ──
         activity_session = create_activity_session(user_id=user_id, persona=persona)
@@ -10536,6 +10587,29 @@ def api_template_project_delete(pid):
 
 
 
+@app.route("/api/health", methods=["GET", "OPTIONS"])
+def api_health():
+    """Lightweight liveness probe for the web app and Android WebView.
+
+    Deliberately touches no database, R2 bucket, model or external API: it only
+    proves that the Flask process itself is serving requests.
+    """
+    if request.method == "OPTIONS":
+        resp = app.response_class(status=204)
+    else:
+        resp = jsonify({"status": "ok"})
+
+    # Global flask-cors is intentionally disabled in this deployment, so the
+    # health route publishes its own narrow CORS contract.
+    origin = request.headers.get("Origin", "")
+    resp.headers["Access-Control-Allow-Origin"] = origin or "*"
+    resp.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Session-Token, Authorization"
+    resp.headers["Access-Control-Max-Age"] = "600"
+    resp.headers["Vary"] = "Origin"
+    return resp
+
+
 # ── Response middleware: security headers, browser caching, gzip ───────────
 # All three run via Flask after_request hooks so every route benefits without
 # touching per-route code.
@@ -10559,7 +10633,14 @@ def _add_cache_headers(resp):
     # it is safe (static assets / marketing pages) and never cache dynamic
     # JSON/SSE/API responses.
     path = request.path
-    if path.startswith("/static/"):
+    if path == "/api/health":
+        # Connectivity probe: never cached by the browser, proxy or WebView.
+        resp.headers["Cache-Control"] = "no-store"
+    elif path.startswith("/tts/"):
+        # Hash-named, immutable TTS/preview clips: safe for a day. Conditional
+        # requests still revalidate via the ETag/Last-Modified set by send_file.
+        resp.headers["Cache-Control"] = "public, max-age=86400"
+    elif path.startswith("/static/"):
         # Brand images, icons and static assets — safe for a day (Last-Modified
         # + ETag conditional requests still let browsers revalidate after).
         resp.headers["Cache-Control"] = "public, max-age=86400"

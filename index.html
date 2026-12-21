@@ -97,8 +97,37 @@
   .vm-switch input:checked + .vm-switch-track { background: rgba(0,212,255,0.7); }
   .vm-switch input:checked ~ .vm-switch-knob { left: 18px; }
   .vm-switch input:focus-visible + .vm-switch-track { box-shadow: 0 0 0 2px rgba(0,212,255,0.45); }
+
+  /* Settings -> Voice: catalogue cards and persona rows.
+     The left side takes the remaining width; the Preview/Stop button keeps its
+     natural size. Status + Save buttons live in a full-width row below so
+     metadata never wraps one word per line. */
+  .vm-voice-card-top { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; flex-wrap:nowrap; }
+  .vm-voice-card-main { flex:1 1 auto; min-width:0; }
+  .vm-voice-preview-control { flex:0 0 auto; flex-shrink:0; }
+  .vm-voice-preview-btn { min-height:40px; white-space:nowrap; }
+  .vm-voice-preview-row { width:100%; display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; align-items:center; }
+  .vm-voice-preview-status { flex:1 1 220px; min-width:0; margin:0; color:#94a3b8; font-size:11px; line-height:1.45; white-space:normal; overflow-wrap:anywhere; }
+  .vm-voice-save-row { display:flex; flex-wrap:wrap; gap:8px; }
+  .vm-persona-voice-row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 0; border-bottom:1px solid rgba(255,255,255,0.04); }
+  .vm-persona-voice-info { flex:1 1 auto; min-width:0; }
+  .vm-persona-voice-label { color:#e2e8f0; font-size:13px; font-family:'Inter',sans-serif; font-weight:600; }
+  .vm-persona-voice-note { color:#64748b; font-size:11px; margin:2px 0 0; line-height:1.45; font-family:'Inter',sans-serif; }
+  .vm-persona-voice-controls { display:flex; align-items:center; gap:8px; flex:0 0 auto; }
+  .vm-persona-voice-select { min-width:170px; }
+  .vm-persona-voice-preview-row { width:100%; display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; align-items:center; }
+  @media (max-width:640px) {
+    .vm-voice-card-top { flex-direction:column; align-items:stretch; }
+    .vm-voice-preview-control { align-self:flex-start; }
+    .vm-persona-voice-row { flex-direction:column; align-items:stretch; }
+    .vm-persona-voice-controls { width:100%; flex-direction:column; align-items:stretch; }
+    .vm-persona-voice-controls select, .vm-persona-voice-controls button { width:100%; min-height:40px; }
+    .vm-voice-preview-row, .vm-persona-voice-preview-row { width:100%; }
+    .vm-voice-save-row button { min-height:40px; }
+  }
 </style>
 <script src="/static/companion_presentation.js?v=1"></script>
+<script src="/static/vm_voice_preview_controller.js?v=1"></script>
 <script src="/static/settings.js?v=28"></script>
 <script src="/static/vm_richrender.js?v=1"></script>
 <script src="/static/pref_setup_model.js?v=3"></script>
@@ -115,6 +144,7 @@
 <script src="/static/cloud_anim.js?v=2"></script>
 <script src="/static/vm_wave.js?v=11" defer></script>
 <script src="/static/vm_activity.js"></script>
+<script src="/static/vm_chat_errors.js?v=1"></script>
 <script id="tailwind-config">
   tailwind.config = {
     darkMode: "class",
@@ -2180,6 +2210,34 @@
      the same right/left split in ordinary block flow. */
   #messages > .user-message{ align-self:flex-end; margin-left:auto; margin-right:0; width:-moz-fit-content;width:fit-content; max-width:100%; }
   #messages > .assistant-message{ align-self:flex-start; margin-left:0; margin-right:0; width:-moz-fit-content;width:fit-content; max-width:100%; }
+  /* Failed chat requests are NOT AI replies: no reaction/regenerate/read-aloud
+     toolbar and no AI disclaimer, just a tinted error card with one Retry. */
+  .assistant-message.vm-chat-request-error .bubble.vm-chat-error-bubble{
+    display:flex; align-items:flex-start; gap:9px; max-width:100%;
+    background:rgba(255,94,122,0.09); border:1px solid rgba(255,94,122,0.38);
+    border-radius:12px; padding:11px 13px; box-shadow:none;
+  }
+  .vm-chat-error-icon{ flex:0 0 auto; display:flex; color:#ff8fa6; line-height:1.2; padding-top:1px; }
+  .vm-chat-error-text{ flex:1 1 auto; min-width:0; color:#ffd9de; font-size:13px; line-height:1.5; white-space:normal; }
+  .vm-chat-error-retry{
+    flex:0 0 auto; align-self:center; cursor:pointer; border-radius:999px;
+    border:1px solid rgba(255,143,166,0.55); background:rgba(255,94,122,0.16);
+    color:#ffd9de; font-size:12px; font-weight:700; padding:6px 12px;
+    transition:background .15s,border-color .15s;
+  }
+  .vm-chat-error-retry:hover{ background:rgba(255,94,122,0.28); border-color:#ff8fa6; }
+  .vm-chat-error-retry:disabled{ opacity:.55; cursor:default; }
+  /* Defensive: if any generic assistant-toolbar hook runs later, it still
+     never exposes reactions, regenerate, read-aloud, copy, overflow or the
+     AI disclaimer on a failed-request bubble. */
+  .assistant-message.vm-chat-request-error .msg-toolbar,
+  .assistant-message.vm-chat-request-error .vm-ai-disclaimer,
+  .assistant-message.vm-chat-request-error .message-options-btn{ display:none !important; }
+  /* A reply is only interactive after its single final winner is rendered.
+     While a turn is pending (Thinking/streaming/retry/regenerate), hide the
+     whole feedback bar and disclaimer so no stale reactions or actions show. */
+  .assistant-message[data-vm-pending="1"] .msg-toolbar,
+  .assistant-message[data-vm-pending="1"] .vm-ai-disclaimer{ display:none !important; }
   /* Assistant-side indicators (thinking dots, activity pill) are left-aligned
      even when they are appended as standalone children of #messages. */
   .self-start{ align-self:flex-start; margin-right:auto; }
@@ -6261,11 +6319,117 @@ async function apiFetch(path, options = {}) {
             pageOrigin: window.location.origin,
             message: err && err.message ? err.message : String(err)
         });
-        throw new Error(networkErrorMessage(err, url));
+        var _wrapped = new Error(networkErrorMessage(err, url));
+        // Preserve the original DOM error type so the chat failure classifier
+        // can distinguish a dropped connection (TypeError/AbortError) from a
+        // backend response without showing the raw "Failed to fetch" text.
+        _wrapped.name = (err && err.name) ? err.name : "Error";
+        _wrapped.cause = err;
+        throw _wrapped;
     } finally {
         window.clearTimeout(timeout);
     }
 }
+
+/* Chat failures get a classified, retryable bubble. Probes are owned by the
+   standalone helper so neither streaming nor JSON fallback can show a raw
+   browser error such as "Failed to fetch". */
+function vmChatHealthUrl() {
+    return apiUrl("/api/health");
+}
+
+async function vmClassifyChatFailure(input) {
+    var opts = Object.assign({}, input || {}, { healthUrl: vmChatHealthUrl() });
+    try {
+        var result = await window.VMChatErrors.classifyChatRequestFailure(opts);
+        if (result && result.message) return result;
+    } catch (e) {
+        console.warn("[chat-error] classifier failed:", e);
+    }
+    return { kind: "server_error", message: "The server ran into an issue. Please try again." };
+}
+
+function vmRemoveAssistantPlaceholder(wrapper) {
+    var raw = wrapper && wrapper.dataset ? wrapper.dataset.vmMsgIndex
+        : (wrapper && wrapper.getAttribute ? wrapper.getAttribute("data-vm-msg-index") : null);
+    var index = Number(raw);
+    if (!isFinite(index) || index < 0) return;
+    var entry = messageStore[index];
+    if (entry && entry.role === "assistant" && !String(entry.content || "").trim()) {
+        messageStore.splice(index, 1);
+    }
+}
+
+function vmRenderChatRequestError(failure, options) {
+    options = options || {};
+    var container = document.getElementById("messages");
+    var replaceWrapper = options.replaceWrapper || null;
+    // A live stream bubble registers an empty assistant slot in messageStore;
+    // an error must never become a persisted assistant turn.
+    vmRemoveAssistantPlaceholder(replaceWrapper);
+    var rendered = window.VMChatErrors.renderErrorBubble({
+        container: container,
+        replaceWrapper: replaceWrapper,
+        message: failure && failure.message,
+        kind: failure && failure.kind,
+        prompt: options.prompt || "",
+        displayMessage: options.displayMessage || "",
+        persona: options.persona || (typeof currentPersona !== "undefined" ? currentPersona : "marcus"),
+        chatId: options.chatId || currentChatId,
+        requestContext: options.requestContext || "",
+        confirmGeneration: !!options.confirmGeneration,
+        attachments: options.attachments || [],
+        onRetry: window.VMRetryFailedChatRequest
+    });
+    if (rendered && _activeTurnBubble === replaceWrapper) _activeTurnBubble = null;
+    return rendered;
+}
+
+window.VMRetryFailedChatRequest = function (wrapper, context) {
+    if (!wrapper || (wrapper.dataset && wrapper.dataset.vmRetrying === "1")) return;
+    if (wrapper.dataset) wrapper.dataset.vmRetrying = "1";
+    context = context || {};
+    var retryId = wrapper.dataset ? wrapper.dataset.vmErrorId : "";
+
+    // Remove the failed bubble first, then re-send the captured prompt. The
+    // user bubble from the original attempt stays in the thread, so the retry
+    // explicitly skips adding a second one.
+    if (wrapper.parentNode) wrapper.parentNode.removeChild(wrapper);
+    if (_activeTurnBubble === wrapper) _activeTurnBubble = null;
+    window.VMChatErrors.clearRetryContext(retryId);
+
+    if (context.persona && typeof currentPersona !== "undefined") currentPersona = String(context.persona);
+    if (context.chatId) currentChatId = String(context.chatId);
+    var prompt = String(context.message || context.prompt || "");
+    if (!prompt) return;
+    var retryOpts = {
+        message: prompt,
+        displayMessage: context.displayMessage || prompt,
+        context: context.requestContext || "",
+        confirmGeneration: !!context.confirmGeneration,
+        attachments: Array.isArray(context.attachments) ? context.attachments : [],
+        skipUserBubble: true
+    };
+    function sendRetryOnce() {
+        window.send(retryOpts);
+    }
+    // An SSE error bubble can appear before send() releases its synchronous
+    // lock. Wait for that lock instead of letting the retry vanish silently.
+    if (typeof _isSending !== "undefined" && _isSending) {
+        var waited = 0;
+        var retryTimer = window.setInterval(function () {
+            waited += 50;
+            if (!_isSending) {
+                window.clearInterval(retryTimer);
+                sendRetryOnce();
+            } else if (waited >= 5000) {
+                window.clearInterval(retryTimer);
+            }
+        }, 50);
+    } else {
+        sendRetryOnce();
+    }
+};
 
 function getAuthToken() {
     return sessionStorage.getItem(AUTH_TOKEN_KEY) || "";
@@ -9176,6 +9340,12 @@ function regenerateResponse(btn) {
     }
     if (!text) text = window._lastUserText || "";
     if (!text) { _vmToast("Nothing to regenerate yet."); return; }
+    // A regeneration reuses this exact wrapper. Reset finalization/reaction
+    // state and hide its toolbar/disclaimer before the new turn starts, so the
+    // new answer replaces the old one instead of concatenating beside it.
+    if (wrapper && typeof VMResetAssistantWrapperForTurn === "function") {
+        VMResetAssistantWrapperForTurn(wrapper);
+    }
     // Replace this AI bubble's content in-place via send()'s streaming path.
     window._regenCtx = { wrapper: wrapper, userText: text };
     try { window.send(); } catch (e) { window._regenCtx = null; }
@@ -10984,6 +11154,7 @@ function addMessage(text, type = "ai", imageData, mediaUrl, videoUrl, images, so
 
     const wrapper = document.createElement("div");
     wrapper.className = type === "user" ? "user-message" : "assistant-message";
+    try { wrapper.dataset.vmMsgIndex = String(msgIndex); } catch (e) {}
 
     const bubble = document.createElement("div");
     bubble.className = "bubble";
@@ -12361,6 +12532,55 @@ function VMCollapseThinkingIndicator(indicator) {
     } catch (e) {}
 }
 
+/* A pending assistant wrapper owns the current turn but has not produced its
+   final reply yet. The feedback bar and AI disclaimer stay hidden until
+   VMFinalizeStreamedAssistant publishes the single winning reply. */
+function VMSetAssistantWrapperPending(wrapper, pending) {
+    if (!wrapper || !wrapper.dataset) return;
+    if (pending) wrapper.dataset.vmPending = "1";
+    else delete wrapper.dataset.vmPending;
+}
+
+/* Prepare an existing assistant bubble for a Regenerate/retry turn: clear the
+   old reply text and reaction state, and reset completion flags so the new
+   stream can REPLACE the content instead of appending or being ignored. */
+function VMResetAssistantWrapperForTurn(wrapper) {
+    if (!wrapper) return wrapper;
+    if (wrapper.dataset) {
+        delete wrapper.dataset._turnFinalized;
+        delete wrapper.dataset.vmFinalized;
+        delete wrapper.dataset.vmToolbarDone;
+        delete wrapper.dataset.vmEnriched;
+        delete wrapper.dataset.vmPendingMedia;
+        VMSetAssistantWrapperPending(wrapper, true);
+        var msgIndex = Number(wrapper.dataset.vmMsgIndex);
+        if (isFinite(msgIndex) && messageStore[msgIndex] && messageStore[msgIndex].role === "assistant") {
+            messageStore[msgIndex].reaction = null;
+        }
+    }
+    var toolbar = wrapper.querySelector ? wrapper.querySelector(".msg-toolbar") : null;
+    if (toolbar && toolbar.querySelectorAll) {
+        var reactionBtns = toolbar.querySelectorAll('[data-reaction="up"], [data-reaction="down"]');
+        for (var i = 0; i < reactionBtns.length; i++) {
+            reactionBtns[i].classList.remove("up-active", "down-active");
+        }
+    }
+    var bubble = wrapper.querySelector ? wrapper.querySelector(".bubble") : null;
+    if (bubble && Array.from) {
+        var keepNode = function (node) {
+            if (!node || node.nodeType !== 1) return false;
+            var cls = String(node.className || "");
+            if (/\bvm-chat-media-slot\b/.test(cls)) return true;
+            if (/\bvm-activity\b|\bvm-activity-inline\b|\bthinking-indicator\b/.test(cls)) return true;
+            return !!(node.getAttribute && node.getAttribute("data-vm-activity") === "true");
+        };
+        Array.from(bubble.childNodes).forEach(function (node) {
+            if (!keepNode(node) && node.parentNode) node.parentNode.removeChild(node);
+        });
+    }
+    return wrapper;
+}
+
 /* Full bottom action bar shared by EVERY assistant reply. Live streamed replies
    are built by VMEnsureLiveAssistantBubble with only a .bubble, so they never
    received the Copy / Speak / Share / reaction / Regenerate buttons that
@@ -12380,6 +12600,9 @@ function VMEnsureAssistantToolbar(wrapper, msgIndex) {
     if (!messageStore[msgIndex]) {
         messageStore[msgIndex] = { role: "assistant", content: "", reaction: null };
     }
+    // Let error rendering remove this empty assistant slot so a failed request
+    // is never persisted as a real assistant turn.
+    try { wrapper.dataset.vmMsgIndex = String(msgIndex); } catch (e) {}
     try { if (window._lastUserText) wrapper.dataset.userText = window._lastUserText; } catch (e) {}
     try { wrapper.dataset.persona = (typeof currentPersona !== 'undefined' && currentPersona) ? String(currentPersona) : 'marcus'; } catch (e) {}
 
@@ -12489,6 +12712,10 @@ function VMEnsureLiveAssistantBubble(thinkingEl, regenCtx, turnId) {
         wrapper.dataset.vmStreamAssistant = "true";
         if (wantedTurn) wrapper.dataset.vmTurnId = wantedTurn;
     }
+    // No feedback UI until a final reply is rendered. The toolbar/disclaimer
+    // are created by the finalizer (or already exist on a Regenerate wrapper,
+    // where they are hidden by this pending state).
+    VMSetAssistantWrapperPending(wrapper, true);
     // Track this as the single active assistant bubble for the current turn so
     // media cards and completion handlers reuse it instead of appending new ones.
     _activeTurnBubble = wrapper;
@@ -12498,9 +12725,6 @@ function VMEnsureLiveAssistantBubble(thinkingEl, regenCtx, turnId) {
         bubble.className = "bubble";
         wrapper.insertBefore(bubble, wrapper.firstChild);
     }
-    // A live streamed reply must have the same full bottom action bar as a
-    // restored/history reply (Copy, Speak, Share, reactions, Regenerate).
-    try { VMEnsureAssistantToolbar(wrapper, messageStore.length); } catch (e) {}
     if (thinkingEl && thinkingEl._vmActivity && thinkingEl._vmActivity.rootEl) {
         var root = thinkingEl._vmActivity.rootEl;
         if (root.parentNode !== bubble) bubble.insertBefore(root, bubble.firstChild);
@@ -12595,7 +12819,25 @@ function VMFinalizeStreamedAssistant(wrapper, text) {
     // _turnFinalized: once this wrapper has received its single final reply for
     // the turn, never render another paragraph into it (prevents a streamed
     // draft + a greeting/follow-up reply from landing in the same bubble).
-    if (wrapper.dataset && wrapper.dataset._turnFinalized === "1") return null;
+    if (wrapper.dataset && wrapper.dataset._turnFinalized === "1") {
+        // Idempotent: a duplicate completion can only observe the existing
+        // winner; it must never mutate it or create a second one.
+        var oldBubble = wrapper.querySelector ? wrapper.querySelector(".bubble") : null;
+        var oldSpan = null;
+        if (oldBubble && oldBubble.children && oldBubble.children.length) {
+            for (var oi = 0; oi < oldBubble.children.length; oi++) {
+                var candidate = oldBubble.children[oi];
+                if (candidate && String(candidate.className || "").indexOf("vm-stream-text") !== -1) {
+                    oldSpan = candidate;
+                    break;
+                }
+            }
+        }
+        if (!oldSpan && oldBubble && oldBubble.querySelector) {
+            try { oldSpan = oldBubble.querySelector(".vm-stream-text"); } catch (e) {}
+        }
+        return { wrapper: wrapper, bubble: oldBubble, span: oldSpan };
+    }
     var bubble = wrapper.querySelector ? wrapper.querySelector(".bubble") : null;
     if (!bubble) {
         bubble = document.createElement("div");
@@ -12604,7 +12846,7 @@ function VMFinalizeStreamedAssistant(wrapper, text) {
     }
     var finalHtml = String(text == null ? "" : text);
     // Inject compact frame thumbnails next to timestamped video breakdown sections.
-    var _frs = window._vmLastVideoFrames;
+    var _frs = (typeof window !== "undefined") ? window._vmLastVideoFrames : null;
     if (_frs && Array.isArray(_frs) && _frs.length) {
         var tsRe = /^(\d{1,2}:\d{2})\s*[–-]\s*(\d{1,2}:\d{2})/;
         var lines = finalHtml.split("\n");
@@ -12643,6 +12885,9 @@ function VMFinalizeStreamedAssistant(wrapper, text) {
     }
     var span = document.createElement("span");
     span.className = "vm-stream-text";
+    // textContent keeps lightweight DOM shims/accessibility in sync; innerHTML
+    // is the authoritative rich-markdown render in a real browser.
+    span.textContent = finalHtml;
     span.innerHTML = finalHtml;
     // Replace any interim streamed prose element already inside the bubble so
     // the finalized markdown reply is the ONLY paragraph rendered — never a
@@ -12653,6 +12898,7 @@ function VMFinalizeStreamedAssistant(wrapper, text) {
     bubble.appendChild(span);
     if (wrapper.dataset) wrapper.dataset.vmFinalized = "1";
     if (wrapper.dataset) wrapper.dataset._turnFinalized = "1";
+    if (wrapper.dataset) wrapper.dataset.vmFinalReply = String(text || "");
 
     // Strip empty ghost bubbles: if the bubble has no non-whitespace text and
     // no media/card attachment, remove the wrapper so no blank bubble with a
@@ -12665,13 +12911,20 @@ function VMFinalizeStreamedAssistant(wrapper, text) {
         var _bubText = String(bubble.textContent || "").trim();
         // Exclude the collapsed steps/thinking header from "real prose" check.
         var _proseText = _bubText.replace(/Researched \u2022 .* sources? ?>/i, "").replace(/^Researched .*$/i, "").trim();
-        var _hasMedia = !!bubble.querySelector("img, video, audio, canvas, .vm-final-media-card, .vm-media-result-frame, .vm-chat-media-card");
-        var _hasAttachRow = !!wrapper.querySelector(".vm-chat-attach-row");
+        var _hasMedia = !!(bubble.querySelector && bubble.querySelector("img, video, audio, canvas, .vm-final-media-card, .vm-media-result-frame, .vm-chat-media-card"));
+        var _hasAttachRow = !!(wrapper.querySelector && wrapper.querySelector(".vm-chat-attach-row"));
         if (!_proseText && !_hasMedia && !_hasAttachRow) {
             try { wrapper.remove(); } catch (e) {}
             if (_activeTurnBubble === wrapper) _activeTurnBubble = null;
             return null;
         }
+    }
+    // The final reply is the only winner for this turn. Only now may the
+    // feedback toolbar and AI disclaimer become visible.
+    if (typeof VMSetAssistantWrapperPending === "function") VMSetAssistantWrapperPending(wrapper, false);
+    if (typeof VMEnsureAssistantToolbar === "function") {
+        var _finalToolbar = VMEnsureAssistantToolbar(wrapper, messageStore.length);
+        if (_finalToolbar && wrapper.dataset) wrapper.dataset.vmToolbarDone = "1";
     }
     return { wrapper: wrapper, bubble: bubble, span: span };
 }
@@ -19550,6 +19803,9 @@ window.send = async function () {
     var _vmDedupId = (typeof crypto !== "undefined" && crypto && typeof crypto.randomUUID === "function")
         ? crypto.randomUUID()
         : "vmd-" + Date.now() + "-" + Math.random().toString(36).slice(2);
+    // Outer-scope handle so finally/catch can clear a pending thinking card
+    // even when the failure happens after the indicator was mounted.
+    var _vmTurnThinking = null;
     try {
     // Bug 2 fix: lock the composer for EVERY send type immediately so a
     // duplicate Enter/click cannot spawn a second in-flight turn. The finally
@@ -19557,6 +19813,9 @@ window.send = async function () {
     // Choice chips may carry the original brief out-of-band. Only the short
     // visible wording is shown/persisted; context/confirmation go to the API.
     var _vmSendOpts = (arguments[0] && typeof arguments[0] === "object") ? arguments[0] : {};
+    // A Retry reuses the user bubble already in the thread; it must not add a
+    // duplicate one when the request is sent again.
+    var _vmSkipUserBubble = !!_vmSendOpts.skipUserBubble;
     var _vmChoiceContext = String(_vmSendOpts.context || "").trim();
     var _vmConfirmGeneration = !!_vmSendOpts.confirmGeneration;
     // The browser owns the authoritative attempt token. Regeneration keeps the
@@ -19637,6 +19896,9 @@ window.send = async function () {
     // Regenerate mode: re-run for an existing AI reply without adding a user message.
     var _regenCtx = window._regenCtx || null;
     window._regenCtx = null;
+    if (_regenCtx && _regenCtx.wrapper && typeof VMResetAssistantWrapperForTurn === "function") {
+        VMResetAssistantWrapperForTurn(_regenCtx.wrapper);
+    }
     if (_regenCtx && _regenCtx.userText) {
         text = String(_regenCtx.userText || "").trim();
         _vmDisplayMessage = text;
@@ -19750,6 +20012,19 @@ window.send = async function () {
     var _fileAtts = [];
     var _videoAtts = [];
     var _audioAtts = [];
+    // Retry reuses the exact failures' structured attachments when available;
+    // no second user bubble is rendered, but the same media context is resent.
+    if (Array.isArray(_vmSendOpts.attachments) && _vmSendOpts.attachments.length) {
+        try {
+            vmChatAttachments = _vmSendOpts.attachments.map(function (a) {
+                var copy = Object.assign({}, a);
+                if (copy.status === "removed" || !copy.status) copy.status = "ready";
+                return copy;
+            });
+        } catch (e) {
+            console.warn("[send] retry attachment restore failed:", e);
+        }
+    }
     try {
         _liveAtts = (typeof vmChatAttachments !== 'undefined' && Array.isArray(vmChatAttachments))
             ? vmChatAttachments.filter(function(a){return a && a.status !== 'removed';})
@@ -19991,7 +20266,7 @@ window.send = async function () {
         _vmStructuredAttachments.push(_entry);
     }
 
-    if (!_regenCtx) {
+    if (!_regenCtx && !_vmSkipUserBubble) {
         try {
             if (_vmDisplayMessage && sentDocs.length) {
                 addMessage(_vmDisplayMessage, "user", sentImage, null, null, null, null, sentDocs, _vmStructuredAttachments);
@@ -20025,20 +20300,25 @@ window.send = async function () {
                 }
             } catch (fallbackErr) {}
         }
-        window._vmLastSendPosted = _vmUserMessageAppended;
-        if (_vmUserMessageAppended) {
-            // Clear the composer immediately so a second tap cannot re-send and the
-            // attachment chip never lingers while the reply is being prepared.
-            input.value = "";
-            clearImageUpload();
-            if (typeof clearDocumentUpload === "function") clearDocumentUpload();
-            if (typeof clearVideoUpload === "function") clearVideoUpload();
-            if (typeof clearAudioUpload === "function") clearAudioUpload();
-            try { vmChatAttachments = []; if (typeof renderComposerChips === 'function') renderComposerChips(); } catch (e) {}
-            resetComposerHeight();
-            updateSendButtonDim();
-            if (currentChatId) clearChatDraft(currentChatId);
-        }
+    } else if (_vmSkipUserBubble) {
+        // Retry: the original user bubble is already in the thread. Keep the
+        // composer-clearing behaviour without rendering a duplicate bubble.
+        _vmUserMessageAppended = true;
+        if (_vmDisplayMessage || text) window._lastUserText = _vmDisplayMessage || text;
+    }
+    window._vmLastSendPosted = _vmUserMessageAppended;
+    if (_vmUserMessageAppended) {
+        // Clear the composer immediately so a second tap cannot re-send and the
+        // attachment chip never lingers while the reply is being prepared.
+        input.value = "";
+        clearImageUpload();
+        if (typeof clearDocumentUpload === "function") clearDocumentUpload();
+        if (typeof clearVideoUpload === "function") clearVideoUpload();
+        if (typeof clearAudioUpload === "function") clearAudioUpload();
+        try { vmChatAttachments = []; if (typeof renderComposerChips === 'function') renderComposerChips(); } catch (e) {}
+        resetComposerHeight();
+        updateSendButtonDim();
+        if (currentChatId) clearChatDraft(currentChatId);
     }
 
     if (!_vmSkipVisionForEdit &&
@@ -20584,6 +20864,7 @@ window.send = async function () {
     text = textToSend;
     setInputPlaceholder("sending");
     const thinking = window.__vmPreThinking || addThinkingIndicator();
+    _vmTurnThinking = thinking;
     window.__vmPreThinking = null;
 
     /* â”€â”€ Client-side media intent â†’ instant vortex + smooth stage timer â”€â”€â”€â”€
@@ -20641,6 +20922,24 @@ window.send = async function () {
     }
 
     var streamError = null;
+    // Classified failure object shared by stream and JSON fallback paths. Once
+    // set, raw err.message is never shown to the user.
+    var streamFailure = null;
+    // Preserved across the automatic stream retry so a dedup-skipped retry can
+    // still show the last classified failure instead of a raw error string.
+    var _vmLastFailure = null;
+    function vmShowFailure(failure, wrapper) {
+        return vmRenderChatRequestError(failure, {
+            replaceWrapper: wrapper || (bubbleEl && _vmWrapperIsCurrent(bubbleEl) ? bubbleEl : _activeTurnBubble),
+            prompt: text,
+            displayMessage: _vmDisplayMessage || text,
+            persona: currentPersona,
+            chatId: currentChatId,
+            requestContext: _vmChoiceContext,
+            confirmGeneration: _vmConfirmGeneration,
+            attachments: _vmStructuredAttachments
+        });
+    }
     // Bug 1 fix: set when the server answers a duplicate _vm_dedup_id with a
     // JSON {"dedup": true} body instead of an SSE stream — finalize quietly.
     var _vmDedupNoop = false;
@@ -20676,6 +20975,7 @@ window.send = async function () {
     try { document.addEventListener("visibilitychange", _vmVisRetryHandler); } catch(e){}
     for (var _vmStreamAttempt = 0; _vmStreamAttempt < _vmStreamRetryMax; _vmStreamAttempt++) {
         streamError = null;
+        streamFailure = null;
         window._vmStreamVisibilityAbort = false;
         _vmStreamTimedOut = false;
         if (_vmStreamAttempt > 0) {
@@ -20755,6 +21055,8 @@ window.send = async function () {
         });
 
         if (!streamRes.ok) {
+            streamFailure = await vmClassifyChatFailure({ response: streamRes });
+            streamError = streamFailure.message;
             // 502/503/504: stream gateway/upstream failure — fall back to the
             // non-streaming /chat endpoint reusing the same payload.
             if ([502, 503, 504].indexOf(streamRes.status) !== -1) {
@@ -20770,6 +21072,17 @@ window.send = async function () {
                     if (!_vmTurnIsActive()) return;
                     var _fbData = await _fbRes.json().catch(function () { return null; });
                     if (!_vmTurnIsActive()) return;
+                    if (!_fbRes.ok) {
+                        streamFailure = await vmClassifyChatFailure({
+                            response: _fbRes,
+                            safeMessage: _fbData && _fbData.message
+                        });
+                        streamError = streamFailure.message;
+                        try { removeImageGenSkeleton(); } catch (e) {}
+                        try { removeThinkingIndicator(thinking); } catch (e) {}
+                        vmShowFailure(streamFailure);
+                        return;
+                    }
                     if (_fbData && _fbData.dedup === true) {
                         try { removeThinkingIndicator(thinking); } catch (e) {}
                         if (currentChatId) saveLastChatId(currentChatId);
@@ -20804,10 +21117,17 @@ window.send = async function () {
                 } catch (_fbErr) {
                     if (!_vmTurnIsActive()) return;
                     console.warn("[stream] /chat fallback after " + streamRes.status + " failed:", _fbErr);
-                    // Fall through to throw the original stream error.
+                    streamFailure = streamFailure && streamFailure.status
+                        ? streamFailure
+                        : await vmClassifyChatFailure({ error: _fbErr });
+                    streamError = streamFailure.message;
+                    try { removeImageGenSkeleton(); } catch (e) {}
+                    try { removeThinkingIndicator(thinking); } catch (e) {}
+                    vmShowFailure(streamFailure);
+                    return;
                 }
             }
-            throw new Error("Stream endpoint returned " + streamRes.status);
+            throw new Error(streamError);
         }
 
         // Bug 1 fix: a duplicate _vm_dedup_id is answered with a JSON
@@ -20823,7 +21143,9 @@ window.send = async function () {
                 _vmDedupNoop = true;
                 break;
             }
-            throw new Error("Stream endpoint returned an unexpected response type");
+            streamFailure = await vmClassifyChatFailure({ safeMessage: "Stream endpoint returned an unexpected response type" });
+            streamError = streamFailure.message;
+            throw new Error(streamError);
         }
 
         setInputPlaceholder("thinking");
@@ -20904,23 +21226,19 @@ window.send = async function () {
                 if (evt.heartbeat) continue;
 
                 if (evt.error) {
-                    streamError = evt.error;
+                    streamFailure = await vmClassifyChatFailure({ safeMessage: evt.error });
+                    streamError = streamFailure.message;
                     // Bug 2 fix: never leave the image shimmer card or status
                     // bubble stuck on screen when the provider fails.
                     try { removeImageGenSkeleton(); } catch (e) {}
                     try { if (statusIndicator && statusIndicator.parentNode) statusIndicator.remove(); } catch (e) {}
-                    // Render any SSE error into a visible assistant bubble so
-                    // plain text ("HI") and media turns alike never fail silently.
+                    // A failed server turn gets the retryable error state, not
+                    // an AI reply with reactions/read-aloud/disclaimer.
                     try {
                         var _emWrapper = _vmWrapperIsCurrent(bubbleEl)
                             ? bubbleEl
                             : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : _activeTurnBubble);
-                        var _emText = String(evt.error || "").trim() || "I'm having trouble processing your request. Please try again.";
-                        if (_emWrapper) {
-                            VMFinalizeStreamedAssistant(_emWrapper, _emText);
-                        } else {
-                            addMessage(_emText, "ai");
-                        }
+                        vmShowFailure(streamFailure, _emWrapper);
                         _vmMediaErrorRendered = true;
                     } catch (e) {}
                     try { removeThinkingIndicator(thinking); } catch (e) {}
@@ -21643,8 +21961,17 @@ window.send = async function () {
         try { removeImageGenSkeleton(); } catch(e) {}
         try { if (statusIndicator && statusIndicator.parentNode) statusIndicator.remove(); } catch(e) {}
         if (_sendAborted) { streamError = streamError || "aborted"; }
-        else if (_vmStreamTimedOut || (err && err.message === '__vm_stream_timeout__')) { if (!streamError) streamError = 'Stream timed out. Retrying failed - please try again.'; }
-        else { if (!streamError) streamError = (err && err.message) ? err.message : "Connection error"; }
+        else if (!streamFailure) {
+            if (_vmStreamTimedOut || (err && err.message === '__vm_stream_timeout__')) {
+                streamFailure = await vmClassifyChatFailure({
+                    error: { name: "AbortError", message: "__vm_stream_timeout__" }
+                });
+            } else {
+                streamFailure = await vmClassifyChatFailure({ error: err });
+            }
+            streamError = streamFailure.message;
+        }
+        if (!streamError && streamFailure) streamError = streamFailure.message;
         // Mobile WebView can throw when SSE drops early; recover saved assistant reply before retry/error.
         if (!_sendAborted && !streamDone && !fullReply && !bubbleEl && currentChatId && typeof _vmTurnIsActive === "function" && _vmTurnIsActive()) {
             try {
@@ -21672,8 +21999,10 @@ window.send = async function () {
         var _vmCanRetry = !_sendAborted && (_vmStreamAttempt < _vmStreamRetryMax - 1) && !fullReply && !bubbleEl;
         if (_vmCanRetry) {
             console.warn("[stream] transient failure, will retry once:", streamError);
-            _vmLastAttemptError = streamError;
+            _vmLastAttemptError = streamFailure ? streamFailure.message : streamError;
+            _vmLastFailure = streamFailure;
             streamError = null;
+            streamFailure = null;
             continue;
         }
     }
@@ -21686,6 +22015,10 @@ window.send = async function () {
     // A newer send may have taken ownership while this stream was finishing.
     // Do not render a JSON fallback or error into its bubble.
     if (!_vmTurnIsActive()) return;
+    // User cancellation is not a request failure: cancelSend already removed
+    // the pending user bubble and restored the prompt.
+    if (_sendAborted) return;
+    if (streamFailure) _vmLastFailure = streamFailure;
 
     // An image/video SSE error was already rendered directly into the
     // assistant bubble — never re-run the slow provider chain as a fallback.
@@ -21697,16 +22030,18 @@ window.send = async function () {
         // A dedup-skipped retry may have no SSE stream at all. If the first
         // attempt already failed, surface that real error instead of leaving
         // the user with a frozen empty bubble.
-        var _dnErr = streamError || _vmLastAttemptError;
-        if (_dnErr) {
+        var _dnFailure = _vmLastFailure || (streamError ? {
+            kind: "server_error",
+            message: streamError
+        } : null);
+        if (_dnFailure) {
             try { removeImageGenSkeleton(); } catch (e) {}
             try { removeThinkingIndicator(thinking); } catch (e) {}
-            var _dnWrapper = _vmWrapperIsCurrent(bubbleEl)
-                ? bubbleEl
-                : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : _activeTurnBubble);
             try {
-                if (_dnWrapper) VMFinalizeStreamedAssistant(_dnWrapper, _dnErr);
-                else addMessage(_dnErr, "ai");
+                var _dnWrapper = _vmWrapperIsCurrent(bubbleEl)
+                    ? bubbleEl
+                    : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : _activeTurnBubble);
+                vmShowFailure(_dnFailure, _dnWrapper);
             } catch (e) {}
         }
         return;
@@ -21751,14 +22086,13 @@ window.send = async function () {
                 removeThinkingIndicator(thinking);
                 // The stream attempt failed and the fallback was dedup-skipped:
                 // show the original failure instead of a silent empty thread.
-                var _fdErr = streamError || _vmLastAttemptError;
-                if (_fdErr) {
-                    var _fdWrapper = _vmWrapperIsCurrent(bubbleEl)
-                        ? bubbleEl
-                        : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : _activeTurnBubble);
+                var _fdFailure = _vmLastFailure || (streamError ? {
+                    kind: "server_error",
+                    message: streamError
+                } : null);
+                if (_fdFailure) {
                     try {
-                        if (_fdWrapper) VMFinalizeStreamedAssistant(_fdWrapper, _fdErr);
-                        else addMessage(_fdErr, "ai");
+                        vmShowFailure(_fdFailure);
                     } catch (e) {}
                 }
                 if (currentChatId) saveLastChatId(currentChatId);
@@ -21776,6 +22110,17 @@ window.send = async function () {
                 var errorEl = document.getElementById("loginError");
                 if (errorEl) errorEl.textContent = "Please log in to continue";
                 setThinkingState(false); return;
+            }
+            if (!fallbackRes.ok) {
+                streamFailure = await vmClassifyChatFailure({
+                    response: fallbackRes,
+                    safeMessage: fallbackData && fallbackData.message
+                });
+                streamError = streamFailure.message;
+                try { removeImageGenSkeleton(); } catch (e) {}
+                removeThinkingIndicator(thinking);
+                vmShowFailure(streamFailure);
+                return;
             }
             var reply = fallbackData.reply || fallbackData.message || "No response";
             if (fallbackData.chat_id && !currentChatId) currentChatId = fallbackData.chat_id;
@@ -21862,26 +22207,20 @@ window.send = async function () {
             // and show the real error instead of leaving the UI locked.
             try { removeImageGenSkeleton(); } catch (e) {}
             removeThinkingIndicator(thinking);
-            var _errMsg = streamError || fallbackErr.message || "Connection error. Please try again.";
-            var _ebWrapper = _vmWrapperIsCurrent(bubbleEl)
-                ? bubbleEl
-                : (_vmWrapperIsCurrent(_regenCtx && _regenCtx.wrapper) ? _regenCtx.wrapper : _activeTurnBubble);
-            if (_ebWrapper) {
-                VMFinalizeStreamedAssistant(_ebWrapper, _errMsg);
-            } else {
-                addMessage(_errMsg, "ai");
-                // Keep user's text restorable on failure — but only when the
-                // user bubble was never appended. Once it is in the thread,
-                // dumping the prompt back into the composer is a duplicate.
-                try {
-                    var _ri = document.getElementById("chatInput");
-                    if (!_vmUserMessageAppended && _ri && !_ri.value.trim() &&
-                        (lastSentMessage || _sendOriginalText)) {
-                        _ri.value = lastSentMessage || _sendOriginalText || "";
-                        if (typeof autoGrowInput === "function") autoGrowInput();
-                    }
-                } catch (e) {}
-            }
+            streamFailure = await vmClassifyChatFailure({ error: fallbackErr });
+            streamError = streamFailure.message;
+            vmShowFailure(streamFailure);
+            // Keep the prompt restorable only when it was never painted as a
+            // user bubble. A classified error bubble already owns the Retry
+            // action, so this never duplicates the message in the thread.
+            try {
+                var _ri = document.getElementById("chatInput");
+                if (!_vmUserMessageAppended && _ri && !_ri.value.trim() &&
+                    (lastSentMessage || _sendOriginalText)) {
+                    _ri.value = lastSentMessage || _sendOriginalText || "";
+                    if (typeof autoGrowInput === "function") autoGrowInput();
+                }
+            } catch (e) {}
         }
     }
 
@@ -21963,20 +22302,22 @@ window.send = async function () {
         // (especially on mobile where console errors are invisible).
         try { _isSending = false; } catch (e) {}
         try {
-            var _errInput = document.getElementById("chatInput");
-            var _errMsg = String(err && err.message ? err.message : err || "Send failed.");
-            var _msgs = document.getElementById("messages");
-            if (_msgs && _errMsg) {
-                var _ew = document.createElement("div");
-                _ew.className = "assistant-message";
-                var _eb = document.createElement("div");
-                _eb.className = "bubble";
-                _eb.textContent = _errMsg;
-                _ew.appendChild(_eb);
-                _msgs.appendChild(_ew);
-                _msgs.scrollTop = _msgs.scrollHeight;
-            }
-        } catch (e2) {}
+            var _outerFailure = await vmClassifyChatFailure({ error: err });
+            var _outerPrompt = (typeof text !== "undefined" && text)
+                ? text : (typeof _sendOriginalText !== "undefined" ? _sendOriginalText : "");
+            vmRenderChatRequestError(_outerFailure, {
+                replaceWrapper: (typeof _activeTurnBubble !== "undefined" ? _activeTurnBubble : null),
+                prompt: _outerPrompt,
+                displayMessage: (typeof _vmDisplayMessage !== "undefined" && _vmDisplayMessage) || _outerPrompt,
+                persona: (typeof currentPersona !== "undefined" ? currentPersona : "marcus"),
+                chatId: (typeof currentChatId !== "undefined" ? currentChatId : ""),
+                requestContext: (typeof _vmChoiceContext !== "undefined" ? _vmChoiceContext : ""),
+                confirmGeneration: (typeof _vmConfirmGeneration !== "undefined" && _vmConfirmGeneration),
+                attachments: (typeof _vmStructuredAttachments !== "undefined" ? _vmStructuredAttachments : [])
+            });
+        } catch (e2) {
+            console.warn("[send] could not render classified error:", e2);
+        }
         // Restore composer text so the user doesn't lose their message.
         try { _vmRestoreComposerText(); } catch (e) {}
     } finally {
@@ -22015,9 +22356,12 @@ window.send = async function () {
             try { if (_sendAbortController) _sendAbortController.abort(); } catch (e) {}
             try { _sendAbortController = null; } catch (e) {}
             try { _sendAborted = false; } catch (e) {}
-            // A failed image turn must never leave the shimmer card or a
-            // disabled/dim Send button behind.
+            // A failed image turn must never leave the shimmer card, a pending
+            // thinking indicator, or a disabled/dim Send button behind.
             try { removeImageGenSkeleton(); } catch (e) {}
+            try {
+                if (_vmTurnThinking && _vmTurnThinking.parentNode) removeThinkingIndicator(_vmTurnThinking);
+            } catch (e) {}
             try {
                 if (typeof vmResetComposerAfterTurn === "function") vmResetComposerAfterTurn();
             } catch (e) {}
